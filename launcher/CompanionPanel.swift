@@ -11,6 +11,7 @@ final class CompanionControls: NSObject, NSWindowDelegate {
     private var panel: NSWindow?
     private var response: CheckedContinuation<Bool, Never>?
     private var play = false
+    private var model: CompanionView.Model?
 
     init(root: URL, title: String, required: String, builtInGuide: Bool) {
         self.library = ScriptLibrary(root: root, builtInGuide: builtInGuide)
@@ -38,7 +39,9 @@ final class CompanionControls: NSObject, NSWindowDelegate {
     }
 
     func beforeLaunch() async -> Bool {
-        await withCheckedContinuation { answer in
+        guard response == nil else { return false }
+        panel?.close()
+        return await withCheckedContinuation { answer in
             response = answer
             show()
         }
@@ -46,7 +49,9 @@ final class CompanionControls: NSObject, NSWindowDelegate {
 
     @objc func show() {
         if panel == nil {
-            let settings = CompanionView(library: library, required: required, idle: response != nil) { [weak self] play in
+            let state = CompanionView.Model()
+            model = state
+            let settings = CompanionView(library: library, required: required, idle: response != nil, model: state) { [weak self] play in
                 self?.play = play
                 self?.panel?.close()
             }
@@ -63,6 +68,8 @@ final class CompanionControls: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        model?.download?.cancel()
+        model = nil
         let answer = response
         response = nil
         panel = nil
@@ -75,9 +82,8 @@ private struct CompanionView: View {
     let library: ScriptLibrary
     let required: String
     let idle: Bool
-    let done: (Bool) -> Void
-
-    private final class Model: ObservableObject {
+    @MainActor final class Model: ObservableObject {
+        var download: Task<Void, Never>?
         @Published var rows: [ScriptChoice] = []
         @Published var problems: [UUID: String] = [:]
         @Published var runtime = ScriptRuntime.current
@@ -85,7 +91,8 @@ private struct CompanionView: View {
         @Published var problem: String?
         @Published var locked = false
     }
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
+    let done: (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -129,7 +136,20 @@ private struct CompanionView: View {
             Text("Only add tools you trust. Scripts and their included files can access files on your Mac. Review the tool and the game's rules before using it.")
                 .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
             if let error = model.problem {
-                Text(error).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text(error).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    if model.locked {
+                        Button("Back up & reset") {
+                            do {
+                                try library.archiveUnreadableSettings()
+                                model.rows = try library.load()
+                                model.locked = false
+                                model.problem = nil
+                                refresh()
+                            } catch { model.problem = error.localizedDescription }
+                        }
+                    }
+                }
             }
             Divider()
             HStack {
@@ -151,10 +171,13 @@ private struct CompanionView: View {
             Image(systemName: model.problems[row.id] == nil ? "doc.text" : "exclamationmark.triangle")
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(row.path)
-                Text(model.problems[row.id] ?? "AutoHotkey \(row.runtime.label)  ·  \(row.file.deletingLastPathComponent().lastPathComponent)")
+                Text("AutoHotkey \(row.runtime.label)  ·  " + (model.problems[row.id] ?? row.file.deletingLastPathComponent().lastPathComponent))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer()
+            if model.problems[row.id] != nil {
+                Button("Review") { review(row.file) }.controlSize(.small)
+            }
             Toggle("Start \(row.name)", isOn: Binding(get: { row.enabled }, set: { enabled in
                 var next = model.rows
                 if let index = next.firstIndex(where: { $0.id == row.id }) {
@@ -174,7 +197,17 @@ private struct CompanionView: View {
     }
 
     private func persist(_ next: [ScriptChoice]) {
-        do { try library.save(next); model.rows = next; model.problem = nil; refresh() }
+        do {
+            guard try library.load() == model.rows else {
+                model.rows = try library.load()
+                refresh()
+                throw CompanionError("Settings changed elsewhere. Check the list and retry.")
+            }
+            try library.save(next)
+            model.rows = next
+            model.problem = nil
+            refresh()
+        }
         catch { model.problem = error.localizedDescription }
     }
 
@@ -186,26 +219,35 @@ private struct CompanionView: View {
         panel.canChooseDirectories = false
         if let type = UTType(filenameExtension: "ahk") { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK, let file = panel.url else { return }
+        review(file)
+    }
+
+    private func review(_ file: URL) {
+        let previous = model.rows.first { $0.path == file.standardizedFileURL.resolvingSymlinksInPath().path }
         let choice: ScriptChoice
-        do { choice = try library.choose(file, runtime: model.runtime) }
+        do { choice = try library.choose(file, runtime: model.runtime, replacing: previous) }
         catch { model.problem = error.localizedDescription; return }
 
-        let missing = model.runtime.verified(in: library.drive) == nil
+        let missing = choice.runtime.verified(in: library.drive) == nil
         let alert = NSAlert()
-        alert.messageText = "Start \(choice.name) with the game?"
-        alert.informativeText = "\(choice.path)\n\n" +
-            (missing ? "Download and verify AutoHotkey \(model.runtime.rawValue) from its official GitHub release. " : "") +
+        alert.messageText = choice.enabled ? "Start \(choice.name) with the game?" : "Update \(choice.name) and leave it disabled?"
+        alert.informativeText = "\(choice.path)\n\nAutoHotkey \(choice.runtime.rawValue) · 64-bit\n" +
+            (missing ? "Download and verify the interpreter from its official GitHub release. " : "") +
             "Only approve scripts and dependencies you trust. Wine can access your Mac files."
+        alert.addButton(withTitle: missing ? "Install & Save" : "Save Script")
         alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: missing ? "Install & Add" : "Add Script")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         model.busy = true
-        Task {
-            defer { model.busy = false }
+        model.download = Task {
+            defer { model.busy = false; model.download = nil }
             do {
                 if missing { try await choice.runtime.fetch(in: library.drive) }
+                try Task.checkCancellation()
                 guard library.issue(choice) == nil else { throw CompanionError("The tool changed. Review it again.") }
-                persist(model.rows.filter { $0.path != choice.path } + [choice])
+                var rows = model.rows
+                if let index = rows.firstIndex(where: { $0.id == choice.id }) { rows[index] = choice }
+                else { rows.append(choice) }
+                persist(rows)
             } catch { model.problem = error.localizedDescription }
         }
     }
