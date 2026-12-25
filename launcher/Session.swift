@@ -52,11 +52,20 @@ final class Session {
         }.value
     }
 
+    private(set) var activity = "Starting Wine…"
+
     private func waitForPrefix() async throws {
-        // Wait for MSI children, a restarted patcher or a session successor.
-        // This never kills a process or touches another Wine server.
-        let server = try run(["-w"], log: "Wait", server: true)
-        guard await untilExit(server) == 0 else { throw CompanionError("Wine has not finished closing.") }
+        activity = "Waiting for Wine to close. Finish any prompts in the game or your tools."
+        let waiter = try run(["-w"], log: "Wait", server: true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        while waiter.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        if waiter.isRunning {
+            waiter.terminate() // Only the local -w command. Leave applications and their data alone.
+            throw CompanionError("Wine is still running. Close any remaining installer, game or tool windows before reopening the app.")
+        }
+        guard waiter.terminationStatus == 0 else { throw CompanionError("Wine has not finished closing.") }
         note("Wine session closed.")
     }
 
@@ -74,64 +83,105 @@ final class Session {
         note("Profile ready.")
     }
 
-    func install() async throws {
-        guard profile.client() == nil,
-              FileManager.default.fileExists(atPath: profile.installer.path) else {
-            throw CompanionError("Select an official installer during setup for a new profile.")
+    // The installer can launch the game itself. Pass through the same graphics
+    // environment and take over its client instead of starting a second copy.
+    private func install(env: [String: String]) async throws -> WineClient? {
+        guard FileManager.default.fileExists(atPath: profile.installer.path) else {
+            throw CompanionError("This profile has no standalone installer. Check the installed game folder.")
         }
-        note("Starting the standalone installer. Use its default destination.")
+        activity = "Installing Path of Exile 2. Choose the default folder in the Windows installer."
+        note(activity)
         let child = try run([profile.windows(profile.installer)], log: "Install",
-                            in: profile.installer.deletingLastPathComponent())
+                            in: profile.installer.deletingLastPathComponent(), env: env)
+        while child.isRunning {
+            if profile.client() != nil, let game = try WineClient.find(in: profile.engine) {
+                note("Following the client opened by the installer.")
+                return game
+            }
+            try await Task.sleep(for: .seconds(1))
+        }
         let status = await untilExit(child)
-        try await waitForPrefix()
+        let waiter = try run(["-w"], log: "InstallerWait", server: true)
+        defer { if waiter.isRunning { waiter.terminate() } }
+        // Some installer builds delegate interactive steps to Windows Installer.
+        // Detect a client even if installation is still finishing in the background.
+        while waiter.isRunning {
+            if let game = try WineClient.find(in: profile.engine) {
+                note("Following the client opened by the installer.")
+                return game
+            }
+            try await Task.sleep(for: .seconds(1))
+        }
         guard profile.client() != nil else {
-            throw CompanionError("Installer closed with status \(status). Reopen PoE 2 Wine to retry using the default installation folder.")
+            throw CompanionError("Installer closed with status \(status). Use the default game folder. If it offers only Repair or Remove after a custom install, choose Remove to reinstall in this profile.")
         }
         note("Found the installed client.")
+        return nil
     }
 
-    func play(_ library: ScriptLibrary, trace: Bool, conservative: Bool) async throws {
-        guard let exe = profile.client() else {
-            try await install()
-            return
-        }
-        companions.prepare(library, note: note)
-        let root = exe.deletingLastPathComponent()
-        var signal = GameSignal(at: root.appendingPathComponent("logs/LatestClient.txt"))
+    func play(_ library: ScriptLibrary, trace: Bool, conservative: Bool, installOnly: Bool) async throws {
+        let newInstall = profile.client() == nil
         let metal4 = !conservative && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
         let fast = conservative ? "0" : "1"
-        note("Starting the standalone client. Metal 4 requested \(metal4). Trace \(trace).")
-        let game = try run([profile.windows(exe)], log: "Game", in: root, env: [
+        let env = [
             "POE_WINE_SURFACE": fast, "POE_WINE_WAITS": fast,
             "POE_WINE_TRACE": trace ? "1" : "0", "POE_WINE_TWO": "0",
             "D3DM_MTL4": metal4 ? "1" : "0", "D3DM_ENABLE_METALFX": fast,
-        ])
+        ]
+        companions.prepare(library, note: note)
+        var inherited: WineClient?
+        if newInstall || installOnly {
+            inherited = try await install(env: env)
+            if installOnly && inherited == nil { return }
+        }
+        guard let exe = profile.client() else {
+            throw CompanionError("The game is outside its default folder. Run the installer again to use the default installation.")
+        }
+        let root = exe.deletingLastPathComponent()
+        var signal = GameSignal(at: root.appendingPathComponent("logs/LatestClient.txt"),
+                                newInstallation: newInstall && inherited != nil)
+        activity = "Path of Exile 2 is starting or installing a game update."
+        note("Starting the standalone client. Metal 4 requested \(metal4). Trace \(trace).")
+        var game = try inherited ?? WineClient(run([profile.windows(exe)], log: "Game", in: root, env: env))
         var logged = false
-        while game.isRunning {
+        while true {
+            while game.isRunning {
+                signal.poll()
+                if signal.dx12 && !logged {
+                    note("DirectX 12 swap chain ready.")
+                    logged = true
+                }
+                if signal.ready && (!companions.hasPendingTools || signal.enteredArea) { break }
+                try await Task.sleep(for: .milliseconds(signal.ready ? 900 : 250))
+            }
+            if signal.ready && game.isRunning {
+                activity = "Path of Exile 2 is running."
+                note(signal.enteredArea ? "Game area ready." : "Client scene detected.")
+                companions.start(library, game: game, note: note) { cmd in
+                    try run(cmd.arguments, log: "Tool-\(cmd.id)", in: cmd.directory)
+                }
+            }
+            await game.wait()
             signal.poll()
-            if signal.dx12 && !logged {
-                note("DirectX 12 swap chain ready.")
-                logged = true
-            }
-            if signal.ready && (!companions.hasPendingTools || signal.enteredArea) { break }
-            try await Task.sleep(for: .milliseconds(signal.ready ? 900 : 250))
+            if let status = game.exitStatus { note("Client exited with status \(status).") }
+            else { note("Replacement client closed.") }
+            let successor = signal.ready ? try WineClient.find(in: profile.engine)
+                                         : try await WineClient.successor(in: profile.engine)
+            guard let next = successor else { break }
+            note("Following the client after a game update.")
+            game = next
         }
-        if signal.ready && game.isRunning {
-            note(signal.enteredArea ? "Game area ready." : "Client scene detected.")
-            companions.start(library, game: game, note: note) { cmd in
-                try run(cmd.arguments, log: "Tool-\(cmd.id)", in: cmd.directory)
-            }
-        }
-        let status = await untilExit(game)
-        note("Client exited with status \(status).")
-        // Never send a shutdown message during install, patcher handoff or a
-        // session without our tools. User scripts can veto normal Windows exit.
-        if signal.ready && companions.activeCount > 0 && (try? Profile.hasClient()) == false {
+
+        // Ask only this profile to close normally. A script can veto exit.
+        if signal.ready && companions.activeCount > 0 && (try? profile.hasClient()) == false {
             let end = try run(["wineboot.exe", "-e"], log: "CloseTools")
-            _ = await untilExit(end)
+            let deadline = ProcessInfo.processInfo.systemUptime + 12
+            while end.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(250))
+            }
         }
         try await waitForPrefix()
-        if status != 0 && !signal.ready {
+        if let status = game.exitStatus, status != 0 && !signal.ready {
             throw CompanionError("The client stopped before the first scene. Check Game.log and try Shift-launch for compatibility settings.")
         }
     }

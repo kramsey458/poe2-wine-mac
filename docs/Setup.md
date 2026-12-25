@@ -46,7 +46,7 @@ To record presentation timing for one run, use
 "$HOME/Applications/PoE 2 Wine.app/Contents/MacOS/PoEWine" --trace
 ```
 
-Close the game before opening another profile. If a patch takes over from the client, wait for the patcher's work to finish. A companion starts only after a fresh DirectX 12 swap chain and the first named area. The opening movie and sign-in screen do not count. Companions added mid-session wait for the next launch. Reopen the app after patching if a companion was skipped.
+Close the game before opening another profile. If a patch takes over from the client, wait for the patcher's work to finish. A companion starts only after a fresh DirectX 12 swap chain and the first named area. The opening movie and sign-in screen do not count. Companions added mid-session wait for the next launch. The launcher follows a replacement client under the same Wine engine. Reopening the app while it is busy shows its current activity. If a tool declines a normal shutdown, close it before relaunching. The launcher stops waiting and leaves unsaved work alone.
 
 If the first launch fails, try holding Shift during startup. If initialization was interrupted after setup created the profile, reopen Setup.command with no arguments. Existing game data and settings are preserved. If a build stopped before an engine was produced, look at the last build log in the build directory. Move the incomplete folder aside before starting over.
 

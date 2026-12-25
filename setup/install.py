@@ -142,6 +142,9 @@ def install(args):
     require(size in SIZES, "Unsupported initial window size.")
     print("Verifying the local Apple environment and Windows client…", flush=True)
     mode = client.identify(game)
+    if mode == "import":
+        require((game / "Content.ggpk").stat().st_dev == BASE.parent.stat().st_dev,
+                "Choose a game on the same APFS volume as your home folder or use the Windows installer.")
     graphics.verify(apple, original=True)
     if args.wine:
         engine = args.wine.resolve()
@@ -166,7 +169,10 @@ def install(args):
         client.profile(profile, pwd.getpwuid(os.getuid()).pw_name, width, height)
         client.import_client(game, profile / "Prefix/drive_c")
         copied = profile / "Engine"
-        subprocess.run(["/bin/cp", "-cR", engine, copied], check=True)
+        if engine.stat().st_dev == profile.stat().st_dev:
+            subprocess.run(["/bin/cp", "-cR", engine, copied], check=True)
+        else:
+            shutil.copytree(engine, copied, symlinks=True)
         graphics.stage(apple, copied)
         with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".poe-") as bundle:
             app = Path(bundle) / APP.name
@@ -177,9 +183,10 @@ def install(args):
 
 
 def running_game():
-    names = subprocess.check_output(["/bin/ps", "-x", "-o", "comm="])
+    names = subprocess.check_output(["/bin/ps", "-xww", "-o", "comm="])
     return any(line.replace(b"\\", b"/").strip().rsplit(b"/", 1)[-1].lower() in
-               {b"pathofexile.exe", b"pathofexile_x64.exe", b"pathofexile2installer.exe",
+               {b"pathofexile.exe", b"pathofexile_x64.exe", b"pathofexile2installer.exe", b"pathofexile2.exe",
+                b"pathofexile.tmp", b"pathofexile_x64.tmp",
                 b"pathofexilesteam.exe", b"pathofexile_x64steam.exe"} for line in names.splitlines())
 
 
@@ -210,7 +217,8 @@ def main():
     for dest in (BASE.parent, APP.parent):
         dest.mkdir(parents=True, exist_ok=True)
     require(not running_game(), "Close any running game before setup.")
-    if not BASE.exists() and not APP.exists():
+    fresh = not BASE.exists() and not APP.exists()
+    if fresh:
         install(args)
     else:
         require(not any((args.wine, args.apple_lib, args.game, args.size)),
@@ -226,8 +234,8 @@ def main():
         print("Initializing Wine and the local Windows drive…", flush=True)
         subprocess.run([APP / BINARY, "--prepare"], check=True)
     subprocess.run([APP / BINARY, "--check"], check=True)
-    if (BASE / "Prefix/drive_c" / client.INSTALLER).exists():
-        print("Open PoE 2 Wine and keep the default game destination. Close the installer before launching again.")
+    if fresh and (BASE / "Prefix/drive_c" / client.INSTALLER).exists():
+        print("On first launch choose the default game folder. The app follows the installer into the game.")
     print("Launcher:", APP)
     if not (args.apple_lib or args.game):
         subprocess.run(["/usr/bin/open", "-R", APP], check=True)

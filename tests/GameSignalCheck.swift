@@ -36,6 +36,13 @@ struct GameSignalCheck {
         try append(scene)
         signal.poll()
         precondition(signal.ready && signal.enteredArea)
-        print("Fresh DX12 and scene, incomplete lines, in-place rewrites and rotation passed.")
+        var installed = GameSignal(at: url, newInstallation: true)
+        installed.poll()
+        precondition(installed.ready && installed.enteredArea)
+        let burst = String(repeating: "patch complete\n", count: 50000) + dx + scene
+        try Data(burst.utf8).write(to: url, options: .atomic)
+        signal.poll()
+        precondition(signal.ready && signal.enteredArea)
+        print("Fresh DX12 scenes, install handoff, incomplete lines, bursts and rotation passed.")
     }
 }

@@ -10,7 +10,7 @@ This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The
 2. Get the standalone Windows installer from [Grinding Gear Games](https://pathofexile2.com/) or locate an existing standalone game directory on the same APFS volume as your home folder. Steam installs and the native Mac client are outside this preview.
 3. Obtain the [Evaluation environment for Windows games](https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games) **4.0 beta 4** directly from Apple. Open the disk image and read the enclosed license. Only continue if your use is permitted.
 4. Quit the game. Open **Setup.command** in the source folder. Select the mounted Apple volume and then the installer or the game folder containing `Content.ggpk`. Setup builds the engine and reveals **PoE 2 Wine.app** in your Applications folder.
-5. Open **PoE 2 Wine**. If you selected the installer, follow the publisher's prompts, keep its default game destination and reopen the app after setup. The game manages updates and sign-in.
+5. Open **PoE 2 Wine**. If you selected the installer, follow the publisher's prompts and keep its default game destination. The launcher follows the installer into the game or opens the installed client when setup finishes. The game manages updates and sign-in.
 
 After setup a regular click starts the game. Hold **Option** at launch to choose optional scripts. Hold **Shift** to use Metal 3 and standard Wine wait and layout behavior for this launch. The game can start without any scripts.
 

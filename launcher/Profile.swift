@@ -30,23 +30,8 @@ struct Profile {
         return fd
     }
 
-    static func hasClient() throws -> Bool {
-        let pipe = Pipe()
-        let ps = Process()
-        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-        ps.arguments = ["-x", "-o", "comm="]
-        ps.standardOutput = pipe
-        try ps.run()
-        let names = pipe.fileHandleForReading.readDataToEndOfFile()
-        ps.waitUntilExit()
-        guard ps.terminationStatus == 0 else { throw CompanionError("Unable to check for an existing game.") }
-        let clients: Set = ["pathofexile.exe", "pathofexile_x64.exe", "pathofexilesteam.exe", "pathofexile_x64steam.exe",
-                            "pathofexile2.exe", "pathofexile2installer.exe"]
-        for line in String(decoding: names, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            let name = line.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last ?? ""
-            if clients.contains(name.trimmingCharacters(in: .whitespaces).lowercased()) { return true }
-        }
-        return false
+    func hasClient() throws -> Bool {
+        try WineClient.find(in: engine, includeInstaller: true) != nil
     }
 
     func validate(preparing: Bool) throws {

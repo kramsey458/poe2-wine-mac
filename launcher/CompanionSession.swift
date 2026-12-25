@@ -14,7 +14,7 @@ final class CompanionSession {
     }
     private var children: [Process] = []
 
-    func start(_ library: ScriptLibrary, game: Process, note: (String) -> Void,
+    func start(_ library: ScriptLibrary, game: WineClient, note: (String) -> Void,
                run: (ScriptLibrary.Launch) throws -> Process) {
         guard !started, game.isRunning else { return }
         started = true

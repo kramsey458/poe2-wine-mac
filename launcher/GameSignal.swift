@@ -14,9 +14,9 @@ struct GameSignal {
     private(set) var enteredArea = false
     var ready: Bool { dx12 && scene }
 
-    init(at url: URL) {
+    init(at url: URL, newInstallation: Bool = false) {
         self.url = url
-        try? read(baseline: true)
+        if !newInstallation { try? read(baseline: true) }
     }
 
     mutating func poll() {
@@ -55,7 +55,17 @@ struct GameSignal {
         }
         guard offset < end else { return }
         try log.seek(toOffset: offset)
-        guard let data = try log.read(upToCount: Int(min(512 * 1024, end - offset))) else { return }
+        // Drain a bounded burst per poll. A patch can write several chunks
+        // between a bootstrapper exiting and its successor being discovered.
+        for _ in 0..<8 where offset < end {
+            guard let data = try log.read(upToCount: Int(min(512 * 1024, end - offset))),
+                  !data.isEmpty else { break }
+            ingest(data)
+            if ready && enteredArea { break }
+        }
+    }
+
+    private mutating func ingest(_ data: Data) {
         offset += UInt64(data.count)
         anchor = (anchor + data).suffix(128)
         let block = partial + data
