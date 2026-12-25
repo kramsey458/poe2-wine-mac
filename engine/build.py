@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from assemble import VERSION, assemble, fetch, require
+from receipt import record
 
 HERE = Path(__file__).resolve().parent
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -57,7 +58,7 @@ def bundle(install, deps, support):
     require(tool(install / "bin/wine", "--version") == VERSION, "Unexpected Wine build")
 
 
-def build(work, cache, mirror, jobs):
+def build(work, cache, mirror, jobs, win64_only=False):
     src, deps, native = work / "wine", work / "deps", work / "native"
     install, target = work / "engine", work / "target"
     work.mkdir(mode=0o700)
@@ -123,7 +124,8 @@ def build(work, cache, mirror, jobs):
                ac_cv_lib_soname_freetype="libfreetype.6.dylib", ac_cv_lib_soname_SDL2="libSDL2-2.0.0.dylib")
     print("Building", VERSION, flush=True)
     run(target, "wine", src / "configure", "--prefix=" + str(install),
-        "--build=x86_64-apple-darwin" + os.uname().release, "--enable-win64", "--with-mingw=llvm-mingw",
+        "--build=x86_64-apple-darwin" + os.uname().release,
+        "--enable-win64" if win64_only else "--enable-archs=i386,x86_64", "--with-mingw=llvm-mingw",
         "--disable-tests", "--without-x", "--without-wayland", "--without-alsa", "--without-usb",
         "--without-gstreamer", "--without-cups", "--without-ffmpeg", "--without-pcap", "--without-gphoto",
         "--without-dbus", "--without-sane", "--with-coreaudio", "--with-vulkan", "--with-sdl",
@@ -131,6 +133,7 @@ def build(work, cache, mirror, jobs):
     run(target, "wine", "make", f"-j{jobs}", "-s")
     run(target, "wine", "make", f"-j{jobs}", "-s", "install-lib")
     bundle(install, deps, support)
+    record(install, src)
     print("Engine", install)
 
 
@@ -139,6 +142,7 @@ if __name__ == "__main__":
     parser.add_argument("work", type=Path, help="New build directory without spaces")
     parser.add_argument("--cache", type=Path, default=Path.home() / "Library/Caches/PoE Wine/Sources")
     parser.add_argument("--mirror", type=Path, help="Local source mirror for offline builds")
+    parser.add_argument("--win64-only", action="store_true", help="Smaller build for an installed 64-bit client")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 12))
     args = parser.parse_args()
     os.umask(0o077)
@@ -147,4 +151,4 @@ if __name__ == "__main__":
     require(1 <= args.jobs <= 64, "Invalid job count")
     directory = args.work.resolve()
     require(all(c.isalnum() or c in "/._-" for c in str(directory)), "Use a simple path without spaces")
-    build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None, args.jobs)
+    build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None, args.jobs, args.win64_only)

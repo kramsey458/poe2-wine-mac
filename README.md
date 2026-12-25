@@ -9,7 +9,13 @@ An independent Wine engine for testing the standalone Windows edition of Path of
 - Use an isolated Wine prefix, a dedicated game directory and separate preferences. The standalone client handles login, account prompts and game updates.
 - A companion is an optional, user-selected Windows program. The game must be able to start without a companion.
 
-This preview is in development. Only the source build is available at this checkpoint. No installer or game files are included.
+This preview is in development. The source engine and optional script manager are available at this checkpoint. No installer or game files are included.
+
+## Optional tools
+
+The [companion manager](launcher/CompanionPanel.swift) supports both Unicode x64 AutoHotkey 1.1 and AutoHotkey v2. Users select a local entry script and the correct interpreter for that tool. The manager asks for approval before installing a missing interpreter from [official AutoHotkey releases](https://github.com/AutoHotkey/AutoHotkey/releases). It verifies both the zip and the executable. Downloads and choices remain on the local Mac. A disabled entry never launches. Removing an entry leaves its files alone.
+
+An AutoHotkey tool runs as the user and may access Mac files. Review the whole tool and [the game's third-party app rules](https://www.pathofexile.com/developer/docs). An edited entry script needs renewed approval. Checking that file does not verify included files or other dependencies. Windows APIs, dependencies, game client versions and the script itself all affect compatibility. No script is preselected.
 
 ## Rebuild the engine
 
@@ -19,7 +25,7 @@ Use an Apple silicon Mac with macOS 26 or newer, Rosetta for x86-64 processes an
 /usr/bin/python3 -EsB engine/build.py "$HOME/poe-wine-build"
 ```
 
-The output is in `~/poe-wine-build/engine`. Keep it separate from downloaded game files and Apple’s toolkit. Logs are in the build folder. The build pins Wine 12.0-rc3 and applies the Mac driver changes and the [game patch](engine/poe2.patch). It checks both the upstream revisions and the assembled Git tree, and checks archive hashes before extraction. Optional `--cache` and `--mirror` paths support offline rebuilds from local inputs.
+The build includes 32-bit PE support for the Windows installer alongside the 64-bit game. Use `--win64-only` to build just the x64 engine for an existing game installation. The output is in `~/poe-wine-build/engine`. Keep it separate from downloaded game files and Apple’s toolkit. Logs are in the build folder. The build pins Wine 12.0-rc3 and applies the Mac driver changes and the [game patch](engine/poe2.patch). It checks both the upstream revisions and the assembled Git tree, and checks archive hashes before extraction. Optional `--cache` and `--mirror` paths support offline rebuilds from local inputs.
 
 To verify just the source assembly without compiling Wine, run
 
