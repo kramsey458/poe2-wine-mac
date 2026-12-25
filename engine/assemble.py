@@ -55,10 +55,19 @@ def require(ok, message):
         raise SystemExit(message)
 
 
-def fetch(cache, name, url, expected):
-    path = cache / name
+def fetch(cache, name, url, expected, offline=False):
+    # Several publishers reuse archive names across versions. A new digest must
+    # never overwrite a valid earlier version in the same cache.
+    folder = cache / expected
+    path = folder / name
+    legacy = cache / name
+    if not path.exists() and legacy.is_file() and not legacy.is_symlink():
+        if digest(legacy) == expected:
+            return legacy
     if not path.exists():
-        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as file:
+        require(not offline, "Missing offline source " + name)
+        folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as file:
             tmp = Path(file.name)
         try:
             subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
@@ -71,15 +80,21 @@ def fetch(cache, name, url, expected):
     return path
 
 
-def verify(path, expected):
+def digest(path):
+    require(path.is_file() and not path.is_symlink(), "Expected a regular source file " + path.name)
     h = hashlib.sha256()
     with path.open("rb") as file:
         for piece in iter(lambda: file.read(1 << 20), b""):
             h.update(piece)
-    require(h.hexdigest() == expected, "Bad SHA-256 for " + path.name)
+    return h.hexdigest()
 
 
-def assemble(src, cache, mirror=None):
+def verify(path, expected):
+    require(digest(path) == expected, "Bad SHA-256 for " + path.name)
+
+
+def assemble(src, cache, mirror=None, offline=False):
+    require(not offline or (mirror and mirror.startswith("file:///")), "Offline mode needs a local --mirror.")
     src.mkdir()
     cache.mkdir(parents=True, exist_ok=True)
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL="C", GIT_CONFIG_GLOBAL="/dev/null",
@@ -119,7 +134,7 @@ def assemble(src, cache, mirror=None):
     git("add", "--", "configure", "configure.ac", *RESOLVE)
     transplant(SUPPORT)
     for name, sha in FIXES.items():
-        git("apply", "--index", fetch(cache, name, PATCHES + name, sha))
+        git("apply", "--index", fetch(cache, name, PATCHES + name, sha, offline))
     path = src / "dlls/ntdll/unix/socket.c"
     path.write_text(path.read_text().replace("fill_control_message( WS_IPPROTO_IP, WS_IP_TTL",
                                              "fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL"))
@@ -138,6 +153,8 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, help="New empty build location, created here")
     parser.add_argument("downloads", type=Path)
     parser.add_argument("--mirror", type=Path, help="Local repository containing all three pinned commits")
+    parser.add_argument("--offline", action="store_true", help="Use only --mirror and the local patch cache")
     args = parser.parse_args()
     os.umask(0o077)
-    assemble(args.source.resolve(), args.downloads.resolve(), args.mirror.resolve().as_uri() if args.mirror else None)
+    assemble(args.source.resolve(), args.downloads.resolve(), args.mirror.resolve().as_uri() if args.mirror else None,
+             args.offline)

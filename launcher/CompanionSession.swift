@@ -5,13 +5,21 @@ import Foundation
 @MainActor
 final class CompanionSession {
     private var started = false
+    private var approved: [ScriptChoice] = []
+    var hasPendingTools: Bool { !approved.isEmpty }
+
+    func prepare(_ library: ScriptLibrary, note: (String) -> Void) {
+        do { approved = try library.load().filter(\.enabled) }
+        catch { note("Companion choices unavailable. Optional tools will stay off.") }
+    }
     private var children: [Process] = []
 
     func start(_ library: ScriptLibrary, game: Process, note: (String) -> Void,
                run: (ScriptLibrary.Launch) throws -> Process) {
         guard !started, game.isRunning else { return }
         started = true
-        for command in library.launches(note) {
+        guard hasPendingTools else { return }
+        for command in library.launches(approved: approved, note) {
             guard game.isRunning else { return }
             let key = command.id.uuidString.prefix(8)
             do {

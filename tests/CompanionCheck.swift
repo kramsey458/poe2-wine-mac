@@ -45,6 +45,8 @@ import Foundation
         var two = try library.choose(row2, runtime: .current)
         let duplicate = try library.choose(row1, runtime: .current)
         try library.save([one, two, duplicate])
+        let approved = library.launches(approved: [two]) { problems.append($0) }
+        precondition(approved.count == 1 && approved[0].id == two.id)
         let start = library.launches { problems.append($0) }
         precondition(start.count == 2 && problems.isEmpty)
         precondition(start[0].arguments.last == #"C:\First tool.ahk"# && start[1].arguments.last == #"C:\猫.ahk"#)

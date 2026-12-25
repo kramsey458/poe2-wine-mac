@@ -1,0 +1,59 @@
+# Local setup and recovery
+
+The source includes a Mac launcher and a build recipe. It runs on Apple silicon with Rosetta and the Xcode command line tools. The target is the standalone Windows client and a local evaluation with Apple’s 4.0 beta 4 environment. Check the license in the image you downloaded. Use a build and scripts you trust. Wine can reach Mac files outside the Windows drive.
+
+## Build from a checkout
+
+From the top of a reviewed checkout, run the following to open the two file pickers.
+
+```sh
+./Setup.command
+```
+
+Builds use a new folder named `~/poe-wine-build` and cache the verified source archives in `~/Library/Caches/PoE Wine/Sources`. The tool will reuse a finished local build in that folder. The receipt binds key files to their build version, and does not establish who built them. Avoid using someone else's build. The setup process never needs sudo.
+
+For an existing local engine, substitute the paths to your own inputs in the following example. The Apple path points to the mounted environment's `redist/lib` directory. The game argument can also be the standalone Windows installer.
+
+```sh
+/usr/bin/python3 -IB setup/install.py \
+  --wine "$HOME/poe-wine-build/engine" \
+  --apple-lib "$VOLUME/redist/lib" \
+  --game "$GAME_DIRECTORY" \
+  --size 2560x1440
+```
+
+The initial window size is written once. Subsequent graphics changes belong to the user. The importer uses a copy-on-write clone for the game archive. Both installations may grow as they patch. Use the official installer when the source is on another volume. Setup stops if it cannot make an independent clone.
+
+## What is installed
+
+- `~/Applications/PoE 2 Wine.app` contains the Mac launcher, a local manifest and documentation.
+- `~/Library/Application Support/PoE Wine/Engine` holds the Wine build, the local Apple components and their notices.
+- `Prefix/drive_c` contains the Windows drive. `Home/Documents` stores game settings for this profile. Wine maps its own Documents folder there.
+- `Logs/Session.log` captures the launch stages of the most recent session. `Logs/Game.log` contains Wine output. Avoid posting raw logs, screenshots of sign-in or game configuration files. They may expose personal data.
+- `Companions.json` only exists after you save tool choices. No optional tool is installed automatically.
+
+## Verify or diagnose
+
+```sh
+./Setup.command --check
+```
+
+This verifies the local app, Wine, the Apple graphics components and the profile without starting the game. A staged installer is reported separately. It does not authenticate the game or verify performance.
+
+To record presentation timing for one run, use
+
+```sh
+"$HOME/Applications/PoE 2 Wine.app/Contents/MacOS/PoEWine" --trace
+```
+
+Close the game before opening another profile. If a patch takes over from the client, wait for the patcher's work to finish. A companion starts only after a fresh DirectX 12 swap chain and the first named area. The opening movie and sign-in screen do not count. Companions added mid-session wait for the next launch. Reopen the app after patching if a companion was skipped.
+
+If the first launch fails, try holding Shift during startup. If initialization was interrupted after setup created the profile, reopen Setup.command with no arguments. Existing game data and settings are preserved. If a build stopped before an engine was produced, look at the last build log in the build directory. Move the incomplete folder aside before starting over.
+
+## Update just the app
+
+With the game closed, run `./Setup.command --refresh-launcher` from the new source checkout. This checks the new launcher against the existing engine, saves a local zip of the previous app in `Releases` under the profile and swaps in the new app. It rejects a different engine. The game, preferences, optional tools and Wine installation are preserved.
+
+## Remove
+
+Quit the game and any tools. Back up any data you want to keep, including local settings and scripts. Remove the app and its separate PoE Wine support folder using Finder. Removing that support folder also removes its game installation. The build directory and source cache can be recovered separately. The original game directory used for import is unaffected.

@@ -9,4 +9,7 @@ gnutls 7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a https://
 freetype 93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5 https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz
 vulkan-headers e5c30210ffe513138552c12f5e3cc98224c9982df6ed93a4b7c76e7a8524ac1e https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz
 sdl2 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165 https://www.libsdl.org/release/SDL2-2.32.10.tar.gz
-libraries edadb16265bd07547b6c470a86d3b1f6b9c7c9f7c046417e2c91dcf97bb0f3ed https://github.com/dappermint/winecx-gptk/releases/download/runtime-v4.9.1/Libraries.tar.gz
+moltenvk f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar
+mono 54a1b0111c3fe4b785eae688af94d27e64995707ad648b6fee8000381b80d298 https://github.com/wine-mono/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-x86.tar.xz
+gecko32 2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6 https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz
+gecko64 fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814 https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz

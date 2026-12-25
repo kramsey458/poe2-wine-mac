@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the standalone x64 Wine engine. Does not start a game or install any GPTK files."""
+"""Build Wine for the standalone client. No game or Apple graphics files are installed."""
 from __future__ import annotations
 
 import argparse
@@ -10,22 +10,36 @@ import shutil
 import subprocess
 import sys
 
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 from assemble import VERSION, assemble, fetch, require
 from receipt import record
 
-HERE = Path(__file__).resolve().parent
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 LIBS = ("gnutls.30", "tasn1.6", "gmp.10", "hogweed.7", "nettle.9", "SDL2-2.0.0", "freetype.6")
 
 
-def downloads(cache):
+def check_host():
+    require(sys.platform == "darwin" and os.uname().machine == "arm64" and os.getuid() != 0,
+            "Run as a regular user in a native Apple silicon terminal.")
+    require(int(tool("/usr/bin/sw_vers", "-productVersion").split(".")[0]) >= 26, "Use macOS 26 or later.")
+    require(subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"]).returncode == 0,
+            "Install Apple's Rosetta before building Wine.")
+    require(subprocess.run(["/usr/bin/xcrun", "--find", "swiftc"], stdout=subprocess.DEVNULL).returncode == 0,
+            "Install the Xcode command line tools before building.")
+    sdk = tool("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version")
+    require(int(sdk.split(".")[0]) >= 26, "Select a macOS 26 or newer SDK.")
+
+
+def downloads(cache, win64_only=False, offline=False):
     cache.mkdir(parents=True, exist_ok=True)
     def item(line):
         key, sha, url = line.split()
-        return key, fetch(cache, url.rsplit("/", 1)[1], url, sha)
+        return key, fetch(cache, url.rsplit("/", 1)[1], url, sha, offline)
     lines = (HERE / "sources.lock").read_text().splitlines()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(pool.map(item, (line for line in lines if line and not line.startswith("#"))))
+        return dict(pool.map(item, (line for line in lines if line and not line.startswith("#")
+                                    and not (win64_only and line.startswith("gecko32 ")))))
 
 
 def tool(*cmd):
@@ -58,14 +72,16 @@ def bundle(install, deps, support):
     require(tool(install / "bin/wine", "--version") == VERSION, "Unexpected Wine build")
 
 
-def build(work, cache, mirror, jobs, win64_only=False):
+def build(work, cache, mirror, jobs, win64_only=False, offline=False):
     src, deps, native = work / "wine", work / "deps", work / "native"
     install, target = work / "engine", work / "target"
     work.mkdir(mode=0o700)
     for path in (target, deps / "lib", deps / "include", work / "support"):
         path.mkdir(parents=True)
-    assemble(src, cache, mirror)
-    archives = downloads(cache)
+    print("Assembling the Wine sources…", flush=True)
+    assemble(src, cache, mirror, offline)
+    print("Checking dependency downloads…", flush=True)
+    archives = downloads(cache, win64_only, offline)
 
     env = dict(LC_ALL="C", PATH=f"{native}/bin:{SYSTEM}", MAKE="/usr/bin/make",
                HOME=str(Path.home()), SDKROOT=tool("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"),
@@ -113,16 +129,21 @@ def build(work, cache, mirror, jobs, win64_only=False):
     package("freetype", "--without-png", "--without-brotli", "--without-bzip2", "--without-harfbuzz",
             "--without-zlib")
     package("sdl2", "--disable-tests", "--disable-video-x11", "--disable-video-wayland")
-    # Extract only data and MoltenVK. No prebuilt Wine loader, driver or server.
-    run(work / "support", "support", "tar", "-xf", archives["libraries"], "Libraries/Wine/lib/libMoltenVK.dylib",
-        "Libraries/Wine/share/wine/mono", "Libraries/Wine/share/wine/gecko")
-    support = work / "support/Libraries/Wine"
+    support = work / "support"
+    for package_name in ("mono", "gecko64", "gecko32"):
+        if package_name in archives:
+            folder = support / "share/wine" / ("mono" if package_name == "mono" else "gecko")
+            folder.mkdir(parents=True, exist_ok=True)
+            run(folder, "support", "tar", "-xf", archives[package_name])
+    (support / "lib").mkdir()
+    run(support / "lib", "support", "tar", "-xf", archives["moltenvk"], "--strip-components", "5",
+        "MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib")
     shutil.copy2(support / "lib/libMoltenVK.dylib", deps / "lib")
     env.update(PATH=env["PATH"] + ":" + str(llvm / "bin"), CFLAGS="-O3 -gline-tables-only",
                OBJCFLAGS="-O3", CROSSCFLAGS="-O3", LDFLAGS=env["LDFLAGS"] + " -Wl,-rpath,@loader_path/../..",
                ac_cv_lib_soname_MoltenVK="libMoltenVK.dylib", ac_cv_lib_soname_gnutls="libgnutls.30.dylib",
                ac_cv_lib_soname_freetype="libfreetype.6.dylib", ac_cv_lib_soname_SDL2="libSDL2-2.0.0.dylib")
-    print("Building", VERSION, flush=True)
+    print("Building", VERSION, "· This is the longest step. See", work / "wine.log", flush=True)
     run(target, "wine", src / "configure", "--prefix=" + str(install),
         "--build=x86_64-apple-darwin" + os.uname().release,
         "--enable-win64" if win64_only else "--enable-archs=i386,x86_64", "--with-mingw=llvm-mingw",
@@ -141,14 +162,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path, help="New build directory without spaces")
     parser.add_argument("--cache", type=Path, default=Path.home() / "Library/Caches/PoE Wine/Sources")
-    parser.add_argument("--mirror", type=Path, help="Local source mirror for offline builds")
+    parser.add_argument("--mirror", type=Path, help="Prior build's wine directory or a combined source mirror")
+    parser.add_argument("--offline", action="store_true", help="Use only --mirror and the verified local cache")
     parser.add_argument("--win64-only", action="store_true", help="Smaller build for an installed 64-bit client")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 12))
     args = parser.parse_args()
     os.umask(0o077)
-    require(sys.platform == "darwin" and os.uname().machine == "arm64" and os.getuid() != 0,
-            "Build as a regular user on Apple silicon")
+    check_host()
+    require(not args.offline or (args.mirror and args.mirror.is_dir()), "Offline mode needs a local --mirror.")
     require(1 <= args.jobs <= 64, "Invalid job count")
     directory = args.work.resolve()
     require(all(c.isalnum() or c in "/._-" for c in str(directory)), "Use a simple path without spaces")
-    build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None, args.jobs, args.win64_only)
+    build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None,
+          args.jobs, args.win64_only, args.offline)

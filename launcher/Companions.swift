@@ -258,12 +258,13 @@ struct ScriptLibrary: Sendable {
 
     // Only selected entry scripts are checked. Their includes and other files
     // are trusted as part of the tool. A Wine prefix is not a security sandbox.
-    func launches(_ report: (String) -> Void) -> [Launch] {
+    func launches(approved: [ScriptChoice]? = nil, _ report: (String) -> Void) -> [Launch] {
         var launches: [Launch] = []
         var seen = Set<String>()
         do {
             let choices = try load()
             for row in choices where row.enabled {
+                if let approved, !approved.contains(row) { continue }
                 do {
                     var state = stat()
                     let current = try choose(row.file, runtime: row.runtime)
