@@ -1,0 +1,23 @@
+# Keep downloads, runtime files, preferences and personal content out of Git.
+*
+!/.gitignore
+!/*.md
+!/LICENSE
+!/engine/
+!/engine/*.py
+!/engine/*.patch
+!/engine/sources.lock
+!/launcher/
+!/launcher/*.swift
+!/launcher/*.py
+!/setup/
+!/setup/*.py
+!/setup/*.swift
+!/setup/*.sh
+!/tests/
+!/tests/*.c
+!/tests/*.swift
+!/tests/*.py
+!/tests/*.ahk
+!/docs/
+!/docs/*.md

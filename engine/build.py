@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Build the standalone x64 Wine engine. Does not start a game or install any GPTK files."""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from assemble import VERSION, assemble, fetch, require
+
+HERE = Path(__file__).resolve().parent
+SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
+LIBS = ("gnutls.30", "tasn1.6", "gmp.10", "hogweed.7", "nettle.9", "SDL2-2.0.0", "freetype.6")
+
+
+def downloads(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    def item(line):
+        key, sha, url = line.split()
+        return key, fetch(cache, url.rsplit("/", 1)[1], url, sha)
+    lines = (HERE / "sources.lock").read_text().splitlines()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(item, (line for line in lines if line and not line.startswith("#"))))
+
+
+def tool(*cmd):
+    return subprocess.check_output(cmd, env={"PATH": SYSTEM}, text=True).strip()
+
+
+def bundle(install, deps, support):
+    lib = install / "lib"
+    for name in ("mono", "gecko"):
+        shutil.copytree(support / "share/wine" / name, install / "share/wine" / name, symlinks=True)
+    shutil.copy2(support / "lib/libMoltenVK.dylib", lib)
+    for name in LIBS:
+        target = lib / ("lib" + name + ".dylib")
+        shutil.copy2(deps / "lib" / target.name, target)
+        target.chmod(0o755)
+        changes = ["-id", "@loader_path/" + target.name]
+        for entry in tool("/usr/bin/otool", "-L", target).splitlines()[2:]:
+            path = entry.strip().split(" (compatibility", 1)[0]
+            if path.startswith(str(deps / "lib") + "/"):
+                changes.extend(["-change", path, "@loader_path/" + Path(path).name])
+            else:
+                require(path.startswith(("/usr/lib/", "/System/Library/")), "Unexpected dependency " + path)
+        subprocess.run(["/usr/bin/install_name_tool", *changes, target], check=True)
+        subprocess.run(["/usr/bin/codesign", "-f", "-s", "-", target], check=True)
+    for file in lib.glob("*.dylib"):
+        for entry in tool("/usr/bin/otool", "-L", file).splitlines()[1:]:
+            path = entry.strip().split(" (compatibility", 1)[0]
+            if path.startswith("@loader_path/"):
+                require((lib / Path(path).name).is_file(), "Unresolved runtime dependency " + path)
+    require(tool(install / "bin/wine", "--version") == VERSION, "Unexpected Wine build")
+
+
+def build(work, cache, mirror, jobs):
+    src, deps, native = work / "wine", work / "deps", work / "native"
+    install, target = work / "engine", work / "target"
+    work.mkdir(mode=0o700)
+    for path in (target, deps / "lib", deps / "include", work / "support"):
+        path.mkdir(parents=True)
+    assemble(src, cache, mirror)
+    archives = downloads(cache)
+
+    env = dict(LC_ALL="C", PATH=f"{native}/bin:{SYSTEM}", MAKE="/usr/bin/make",
+               HOME=str(Path.home()), SDKROOT=tool("/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"),
+               MACOSX_DEPLOYMENT_TARGET="26.0")
+    def run(folder, name, *args):
+        log = work / (name + ".log")
+        with log.open("ab") as out:
+            result = subprocess.run(args, cwd=folder, env=env, stdout=out, stderr=subprocess.STDOUT)
+        require(not result.returncode, "Build stopped. See " + str(log))
+
+    def unpack(name):
+        folder = work / name
+        folder.mkdir()
+        run(folder, name, "tar", "-xf", archives[name], "--strip-components", "1")
+        return folder
+
+    def package(name, *options, host=False):
+        print("Building", name, flush=True)
+        folder = unpack(name)
+        args = [] if host else ["--build=x86_64-apple-darwin", "--host=x86_64-apple-darwin",
+                                "--enable-shared", "--disable-static"]
+        run(folder, name, "/bin/bash", "./configure", "--prefix=" + str(native if host else deps),
+            *args, *options)
+        run(folder, name, "make", f"-j{jobs}")
+        run(folder, name, "make", "install")
+
+    package("bison", "--disable-nls", host=True)
+    package("pkgconf", host=True)
+    link = native / "bin/pkg-config"
+    if not link.exists():
+        link.symlink_to("pkgconf")
+    llvm = unpack("llvm")
+    env.update(CC="clang -arch x86_64", CXX="clang++ -arch x86_64", OBJC="clang -arch x86_64",
+               CFLAGS="-O3", CXXFLAGS="-O3", CPPFLAGS="-I" + str(deps / "include"),
+               LDFLAGS=f"-L{deps}/lib -Wl,-headerpad_max_install_names",
+               PKG_CONFIG_PATH=str(deps / "lib/pkgconfig"))
+    package("gmp", "--enable-fat")
+    package("nettle", "--disable-documentation", "--disable-openssl")
+    package("libtasn1", "--disable-doc", "--disable-nls")
+    package("gnutls", "--with-included-unistring", "--without-p11-kit", "--without-idn",
+            "--without-zlib", "--without-zstd", "--without-brotli", "--disable-doc", "--disable-tools",
+            "--disable-tests", "--disable-cxx", "--disable-nls")
+    run(deps, "headers", "tar", "-xf", archives["vulkan-headers"], "--strip-components", "1",
+        "Vulkan-Headers-vulkan-sdk-1.4.370.0/include")
+    package("freetype", "--without-png", "--without-brotli", "--without-bzip2", "--without-harfbuzz",
+            "--without-zlib")
+    package("sdl2", "--disable-tests", "--disable-video-x11", "--disable-video-wayland")
+    # Extract only data and MoltenVK. No prebuilt Wine loader, driver or server.
+    run(work / "support", "support", "tar", "-xf", archives["libraries"], "Libraries/Wine/lib/libMoltenVK.dylib",
+        "Libraries/Wine/share/wine/mono", "Libraries/Wine/share/wine/gecko")
+    support = work / "support/Libraries/Wine"
+    shutil.copy2(support / "lib/libMoltenVK.dylib", deps / "lib")
+    env.update(PATH=env["PATH"] + ":" + str(llvm / "bin"), CFLAGS="-O3 -gline-tables-only",
+               OBJCFLAGS="-O3", CROSSCFLAGS="-O3", LDFLAGS=env["LDFLAGS"] + " -Wl,-rpath,@loader_path/../..",
+               ac_cv_lib_soname_MoltenVK="libMoltenVK.dylib", ac_cv_lib_soname_gnutls="libgnutls.30.dylib",
+               ac_cv_lib_soname_freetype="libfreetype.6.dylib", ac_cv_lib_soname_SDL2="libSDL2-2.0.0.dylib")
+    print("Building", VERSION, flush=True)
+    run(target, "wine", src / "configure", "--prefix=" + str(install),
+        "--build=x86_64-apple-darwin" + os.uname().release, "--enable-win64", "--with-mingw=llvm-mingw",
+        "--disable-tests", "--without-x", "--without-wayland", "--without-alsa", "--without-usb",
+        "--without-gstreamer", "--without-cups", "--without-ffmpeg", "--without-pcap", "--without-gphoto",
+        "--without-dbus", "--without-sane", "--with-coreaudio", "--with-vulkan", "--with-sdl",
+        "--with-freetype", "--with-gnutls")
+    run(target, "wine", "make", f"-j{jobs}", "-s")
+    run(target, "wine", "make", f"-j{jobs}", "-s", "install-lib")
+    bundle(install, deps, support)
+    print("Engine", install)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path, help="New build directory without spaces")
+    parser.add_argument("--cache", type=Path, default=Path.home() / "Library/Caches/PoE Wine/Sources")
+    parser.add_argument("--mirror", type=Path, help="Local source mirror for offline builds")
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 12))
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(sys.platform == "darwin" and os.uname().machine == "arm64" and os.getuid() != 0,
+            "Build as a regular user on Apple silicon")
+    require(1 <= args.jobs <= 64, "Invalid job count")
+    directory = args.work.resolve()
+    require(all(c.isalnum() or c in "/._-" for c in str(directory)), "Use a simple path without spaces")
+    build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None, args.jobs)

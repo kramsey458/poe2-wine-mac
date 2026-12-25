@@ -1,0 +1,1058 @@
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 9707c0fba8775146ae78b3d24b1fcfa9da5e99ba..6d574fd4e337c65711888cdbbfb720f727507b49 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -48,7 +48,6 @@
+ #include <mach/semaphore.h>
+ #include <mach/mach_error.h>
+ #include <servers/bootstrap.h>
+-#include <os/lock.h>
+ #include <AvailabilityMacros.h>
+ #include <dlfcn.h>
+ #include <sched.h>
+@@ -122,6 +121,7 @@ static inline void spin_hint(void)
+ #define MSYNC_REGISTER_SLEEP_NS 1000000
+
+ static int msync_register_spins = MSYNC_REGISTER_SPINS;
++static int direct_wait;
+
+ /*
+  * Faster to directly do the syscall and inline everything, taken and slightly adapted
+@@ -273,7 +273,17 @@ static inline mach_msg_return_t server_register_wait( unsigned int msgh_id, cons
+                      0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, 0 );
+
+     if (mr != MACH_MSG_SUCCESS)
++    {
++        /* No registration reached the broker. Undo only our local counts. */
++        if (alert_obj)
++        {
++            __atomic_sub_fetch( &((struct event *)alert_obj_shm)->multiple_waiters, 1, __ATOMIC_SEQ_CST );
++            count--;
++        }
++        for (i = 0; i < count; ++i)
++            __atomic_sub_fetch( &((struct event *)objs_shm[i])->multiple_waiters, 1, __ATOMIC_SEQ_CST );
+         ERR("Failed to send server register wait: %#x\n", mr);
++    }
+
+     return mr;
+ }
+@@ -406,7 +416,13 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
+     unsigned int msgh_id;
+     int total_count = count + (alert_obj ? 1 : 0);
+
+-    __atomic_store_n( addr, 2, __ATOMIC_RELEASE );
++    /* With a single serial Mach pump, the final waiting value can be
++     * published before sending the registration. The pump either checks
++     * a signalled object and stores 0, or arms all objects and stores 1.
++     * Its normal 1 -> 1 acknowledgement then needs no wake. An earlier
++     * wake only asks the caller to recheck all objects (including APCs).
++     * Keep the same registration, waiter counts and ordered removal. */
++    __atomic_store_n( addr, direct_wait ? 1 : 2, __ATOMIC_RELEASE );
+     msgh_id = (tid << 8) | total_count;
+     mr = server_register_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
+
+@@ -451,6 +467,12 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
+         ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, addr, 3, MSYNC_REGISTER_SLEEP_NS );
+     }
+
++    /* Do not enter the kernel if the pump already completed this wait. */
++    if (!val)
++    {
++        server_remove_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
++        return STATUS_PENDING;
++    }
+     do
+     {
+         if (end)
+@@ -569,43 +591,32 @@ static void *request_shm_from_server( int entry, int tid )
+     return (void *)map_address;
+ }
+
+-static os_unfair_lock shm_addrs_lock = OS_UNFAIR_LOCK_INIT;
++static pthread_mutex_t shm_addrs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+ static void *get_shm_slow( unsigned int idx )
+ {
+     int entry  = (idx * 16) / pagesize;
+     int offset = (idx * 16) % pagesize;
++    sigset_t sigset;
+     void *ret;
+
+-    os_unfair_lock_lock( &shm_addrs_lock );
++    server_enter_uninterrupted_section( &shm_addrs_lock, &sigset );
+
+-    if (entry >= shm_addrs_size)
++    ret = __atomic_load_n( &shm_addrs[entry], __ATOMIC_ACQUIRE );
++    if (!ret)
+     {
+-        int new_size = max(shm_addrs_size * 2, entry + 1);
+-
+-        if (!(shm_addrs = realloc( shm_addrs, new_size * sizeof(shm_addrs[0]) )))
+-            ERR("Failed to grow shm_addrs array to size %d.\n", shm_addrs_size);
+-        memset( shm_addrs + shm_addrs_size, 0, (new_size - shm_addrs_size) * sizeof(shm_addrs[0]) );
+-        shm_addrs_size = new_size;
+-    }
+-
+-    if (!shm_addrs[entry])
+-    {
+-        void *addr = request_shm_from_server( entry, 0 );
+-        if (!addr)
++        ret = request_shm_from_server( entry, 0 );
++        if (!ret)
++        {
+             ERR("Failed to map page %d (offset %#lx).\n", entry, entry * pagesize);
+-
+-        TRACE("Mapping page %d at %p.\n", entry, addr);
+-
+-        if (__sync_val_compare_and_swap( &shm_addrs[entry], 0, addr ))
+-            mach_vm_deallocate( mach_task_self(), (mach_vm_address_t)addr, pagesize ); /* someone beat us to it */
++            abort_process( 1 );
++        }
++        __atomic_store_n( &shm_addrs[entry], ret, __ATOMIC_RELEASE );
+     }
+
+-    ret = (void *)((unsigned long)shm_addrs[entry] + offset);
++    server_leave_uninterrupted_section( &shm_addrs_lock, &sigset );
+
+-    os_unfair_lock_unlock( &shm_addrs_lock );
+-
+-    return ret;
++    return (char *)ret + offset;
+ }
+
+ static inline void *get_shm( const unsigned int idx )
+@@ -613,10 +624,11 @@ static inline void *get_shm( const unsigned int idx )
+     int entry = idx >> (vm_kernel_page_shift - 4);
+     int offset = (idx << 4) & vm_kernel_page_mask;
+
+-    if (entry >= shm_addrs_size || !shm_addrs[entry])
+-        return get_shm_slow( idx );
+-
+-    return (void *)((unsigned long)shm_addrs[entry] + offset);
++    void *base;
++    if (entry >= shm_addrs_size) abort_process( 1 );
++    base = __atomic_load_n( &shm_addrs[entry], __ATOMIC_ACQUIRE );
++    if (!base) return get_shm_slow( idx );
++    return (char *)base + offset;
+ }
+
+ void msync_close( int obj )
+@@ -683,8 +695,12 @@ void msync_init(void)
+         if (spins >= 0) msync_register_spins = spins;
+     }
+
+-    shm_addrs = calloc( 128, sizeof(shm_addrs[0]) );
+-    shm_addrs_size = 128;
++    direct_wait = getenv("POE_WINE_WAITS") && !strcmp( getenv("POE_WINE_WAITS"), "1" );
++
++    /* A 28-bit slot index and 16-byte objects bound the page table.
++     * Reserve it once, demand zero, so readers never race realloc(). */
++    shm_addrs_size = (1u << 28) >> (vm_kernel_page_shift - 4);
++    if (!(shm_addrs = calloc( shm_addrs_size, sizeof(*shm_addrs) ))) abort_process( 1 );
+
+     /* Bootstrap mach wineserver communication */
+
+@@ -785,16 +801,8 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
+     struct event *event = get_shm( obj );
+     LONG current;
+
+-    /* Read before the exchange. Setting an event that is already set changes
+-     * nothing and wakes nobody, but the exchange still takes the line
+-     * exclusive, and a thread that signals in a loop then holds it against
+-     * every waiter trying to take the event. */
+-    if (__atomic_load_n( &event->signaled, __ATOMIC_ACQUIRE ))
+-    {
+-        if (prev_state) *prev_state = 1;
+-        return STATUS_SUCCESS;
+-    }
+-
++    /* Publish earlier writes even when the signal coalesces. An acquire
++     * load alone lets a racing reset miss the producer's writes. */
+     if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
+         signal_all( (void *)event, obj );
+
+@@ -806,9 +814,7 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
+ NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
+ {
+     struct event *event = get_shm( obj );
+-    LONG current;
+-
+-    current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
++    LONG current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
+
+     if (prev_state) *prev_state = current;
+
+@@ -922,15 +928,17 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         if (count == 1) single_wait = 1;
+     }
+
+-    NtQuerySystemTime( &now );
+     if (timeout)
+     {
+         if (timeout->QuadPart == TIMEOUT_INFINITE)
+             timeout = NULL;
+-        else if (timeout->QuadPart > 0)
++        else if (timeout->QuadPart >= 0)
+             end = timeout->QuadPart;
+         else
+-            end = now.QuadPart - timeout->QuadPart;
++        {
++            NtQuerySystemTime( &now );
++            end = (ULONGLONG)now.QuadPart - timeout->QuadPart;
++        }
+     }
+
+     for (i = 0; i < count; i++)
+@@ -972,11 +980,13 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                     struct mutex *mutex = objs_shm[i];
+                     int tid;
+
+-                    if (mutex->tid == current_tid)
++                    tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST );
++                    if (tid == current_tid)
+                     {
+                         mutex->count++;
+                         return i;
+                     }
++                    if (tid && tid != ~0) break;
+
+                     tid = 0;
+                     if (__atomic_compare_exchange_n(&mutex->tid, &tid, current_tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+@@ -998,7 +1008,8 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                     struct event *event = objs_shm[i];
+                     int signaled = 1;
+
+-                    if (__atomic_compare_exchange_n(&event->signaled, &signaled, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
++                    if (__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ) &&
++                        __atomic_compare_exchange_n(&event->signaled, &signaled, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                         return i;
+
+                     break;
+@@ -1065,10 +1076,11 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+
+         while (1)
+         {
+-            BOOL abandoned;
++            ULONGLONG acquired, abandoned;
+
+ tryagain:
+-            abandoned = FALSE;
++            acquired = abandoned = 0;
++            if (alert_obj && __atomic_load_n( alert_obj_shm, __ATOMIC_SEQ_CST )) goto userapc;
+
+             /* First step: try to wait on each object in sequence. */
+
+@@ -1077,11 +1089,10 @@ tryagain:
+                 if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX)
+                 {
+                     struct mutex *mutex = (struct mutex *)objs_shm[i];
++                    int owner;
+
+-                    if (mutex->tid == current_tid)
+-                        continue;
+-
+-                    while (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ))
++                    while ((owner = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )) &&
++                           owner != ~0 && owner != current_tid)
+                     {
+                         status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
+@@ -1142,8 +1153,8 @@ tryagain:
+                         goto tooslow;
+                     if (__sync_val_compare_and_swap( &mutex->tid, tid, current_tid ) != tid)
+                         goto tooslow;
+-                    if (tid == ~0)
+-                        abandoned = TRUE;
++                    acquired |= (ULONGLONG)1 << i;
++                    if (tid == ~0) abandoned |= (ULONGLONG)1 << i;
+                     break;
+                 }
+                 case MSYNC_SEMAPHORE:
+@@ -1199,16 +1210,17 @@ tooslow:
+                 case MSYNC_MUTEX:
+                 {
+                     struct mutex *mutex = (struct mutex *)objs_shm[i];
+-                    /* HACK: This won't do the right thing with abandoned
+-                     * mutexes, but fixing it is probably more trouble than
+-                     * it's worth. */
+-                    __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
++                    /* A recursive acquisition hasn't changed the object yet. */
++                    if (!(acquired & ((ULONGLONG)1 << i))) break;
++                    __atomic_store_n( &mutex->tid, (abandoned & ((ULONGLONG)1 << i)) ? ~0 : 0, __ATOMIC_SEQ_CST );
++                    signal_all( mutex, objs[i] );
+                     break;
+                 }
+                 case MSYNC_SEMAPHORE:
+                 {
+                     struct semaphore *semaphore = (struct semaphore *)objs_shm[i];
+                     __sync_fetch_and_add( &semaphore->count, 1 );
++                    signal_all( semaphore, objs[i] );
+                     break;
+                 }
+                 case MSYNC_AUTO_EVENT:
+@@ -1216,6 +1228,7 @@ tooslow:
+                 {
+                     struct event *event = (struct event *)objs_shm[i];
+                     __atomic_store_n( &event->signaled, 1, __ATOMIC_SEQ_CST );
++                    signal_all( event, objs[i] );
+                     break;
+                 }
+                 default:
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 247e9a786b8cc24dffef8035f419a149914f9ed2..0981ea75c38f122cfdd21093550a5465d3796686 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -76,6 +76,7 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
++#include "msync.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(thread);
+ WINE_DECLARE_DEBUG_CHANNEL(seh);
+@@ -1136,7 +1137,9 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+     struct thread_data *data = get_thread_data();
+-    close( data->alert_fd );
++    /* With msync the alert value is a shared slot owned by the server
++     * thread, never a Unix descriptor owned by this process. */
++    if (data->alert_fd >= 0 && !do_msync()) close( data->alert_fd );
+     close( data->wait_fd[0] );
+     close( data->wait_fd[1] );
+     close( data->reply_fd );
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index bacdf132fffb26798cdfbd8e6741286e51160f18..a029f2e940721c8745c19fcc585ef6d4bea9a70f 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2421,6 +2421,7 @@ - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplay
+
+         TRACE("display %u flags %x\n", display, flags);
+
++        macdrv_metal_invalidate_geometry();
+         primaryScreenHeightValid = FALSE;
+         [self sendDisplaysChanged:FALSE];
+         [self adjustWindowLevels];
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 5476d3450825f29846ee7c01027ca63654b3e74c..d3b9832551c0343e7ca0b9e002d3ab02ff72e592 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -265,6 +265,7 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+     WineMetalView *_metalView;
+
+ @public void *d3dmetal_client_surface;   /* CW HACK 22435 */
++    bool cache_d3dmetal_geometry;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
+ }
+
+@@ -575,6 +576,10 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         [self setAutoresizesSubviews:YES];
+         [self addSubview:view positioned:NSWindowBelow relativeTo:nil];
+         _metalView = view;
++#if defined(__x86_64__)
++        if (cache_d3dmetal_geometry && [view.layer isKindOfClass:[WineMetalLayer class]])
++            [(WineMetalLayer*)view.layer enablePoeGeometry];
++#endif
+
+         [(WineWindow*)self.window windowDidDrawContent];
+
+@@ -671,6 +676,7 @@ - (void) viewDidHide
+         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
+
+         [super viewDidHide];
++        macdrv_metal_invalidate_geometry();
+         [self invalidateHasGLDescendant];
+     }
+
+@@ -679,6 +685,7 @@ - (void) viewDidUnhide
+         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
+
+         [super viewDidUnhide];
++        macdrv_metal_invalidate_geometry();
+         [self updateGLContexts:YES];
+         [self invalidateHasGLDescendant];
+     }
+@@ -700,6 +707,7 @@ - (void) completeText:(NSString*)text
+
+     - (void) didAddSubview:(NSView*)subview
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
+
+         if ([subview isKindOfClass:[WineContentView class]])
+@@ -713,6 +721,7 @@ - (void) didAddSubview:(NSView*)subview
+
+     - (void) willRemoveSubview:(NSView*)subview
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
+
+         if ([subview isKindOfClass:[WineContentView class]])
+@@ -867,9 +876,16 @@ - (void) dealloc
+     - (void) setRetinaMode:(BOOL)mode
+     {
+         self.layer.contentsScale = mode ? 2.0 : 1.0;
++        macdrv_metal_invalidate_geometry();
+         [super setRetinaMode:mode];
+     }
+
++    - (void) viewDidChangeBackingProperties
++    {
++        [super viewDidChangeBackingProperties];
++        macdrv_metal_invalidate_geometry();
++    }
++
+     - (CALayer*) makeBackingLayer
+     {
+         CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
+@@ -2305,6 +2321,7 @@ - (NSRect) constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen
+     // convention.
+     - (id) _displayChanged
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+         macdrv_event* event = macdrv_create_event(REASSERT_WINDOW_POSITION, self);
+         [queue postEvent:event];
+@@ -2775,6 +2792,7 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+
+     - (void)windowDidBecomeKey:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         NSEvent* event = [controller lastFlagsChanged];
+
+@@ -2790,6 +2808,7 @@ - (void)windowDidBecomeKey:(NSNotification *)notification
+
+     - (void)windowDidDeminiaturize:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         WineApplicationController* controller = [WineApplicationController sharedController];
+
+         TRACE("win %p/%p\n", self.hwnd, self);
+@@ -2887,6 +2906,7 @@ - (void)windowDidMiniaturize:(NSNotification *)notification
+
+     - (void)windowDidMove:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         [self windowDidResize:notification];
+@@ -2904,6 +2924,7 @@ - (void)windowDidResignKey:(NSNotification *)notification
+
+     - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSizeMove
+     {
++        macdrv_metal_invalidate_geometry();
+         NSRect frame = self.wine_fractionalFrame;
+
+         if ([self inLiveResize])
+@@ -3636,6 +3657,7 @@ void macdrv_set_view_frame(WineContentView *view, CGRect rect)
+
+         if (!NSEqualRects(oldFrame, newFrame))
+         {
++            macdrv_metal_invalidate_geometry();
+             [[view superview] setNeedsDisplayInRect:oldFrame];
+             if (NSEqualPoints(oldFrame.origin, newFrame.origin))
+                 [view setFrameSize:newFrame.size];
+@@ -4071,12 +4093,16 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
+         return view->d3dmetal_client_surface;
+     return NULL;
+ }
+-void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface)
++void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface, bool cache_geometry)
+ {
+     WineContentView* view = (WineContentView*)v;
+
+     if ([view isKindOfClass:[WineContentView class]])
++    {
++        macdrv_metal_invalidate_geometry();
+         view->d3dmetal_client_surface = client_surface;
++        view->cache_d3dmetal_geometry = cache_geometry;
++    }
+ }
+
+ /***********************************************************************
+diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
+index f17f6bee4ed5618caf0ef2632fbfdfbc3b8f5ed0..7fb7b00cc936bbf8e5853d7c663bbbb24836644a 100644
+--- a/dlls/winemac.drv/d3dmetal.c
++++ b/dlls/winemac.drv/d3dmetal.c
+@@ -88,6 +88,7 @@ struct d3dmetal_macdrv_win_data
+ };
+
+ C_ASSERT(sizeof(struct d3dmetal_macdrv_win_data) == 120);
++C_ASSERT(offsetof(struct macdrv_client_surface, client) == 0);
+
+ void OnMainThread(dispatch_block_t block);
+ static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface);
+@@ -97,6 +98,22 @@ static void my_macdrv_init_display_devices(BOOL p1)
+     TRACE("macdrv_init_display_devices %d - no-op\n", p1);
+ }
+
++static bool poe_cache_geometry(const struct client_surface *client)
++{
++    static const WCHAR exe[] = {'P','a','t','h','O','f','E','x','i','l','e','.','e','x','e',0};
++    const char *enabled = getenv("POE_WINE_SURFACE");
++    const char *trace = getenv("POE_WINE_TRACE");
++    const WCHAR *path, *name, *pos;
++    if (((!enabled || strcmp(enabled, "1")) && (!trace || strcmp(trace, "1"))) ||
++        client->hwnd != client->toplevel ||
++        client->layered || client->offscreen) return false;
++    path = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++    if (!path) return false;
++    for (pos = name = path; *pos; ++pos)
++        if (*pos == '\\' || *pos == '/') name = pos + 1;
++    return !wcsicmp(name, exe);
++}
++
+ static struct d3dmetal_macdrv_win_data *my_get_win_data(HWND hwnd)
+ {
+     struct macdrv_win_data *data;
+@@ -123,7 +140,8 @@ static struct d3dmetal_macdrv_win_data *my_get_win_data(HWND hwnd)
+         return NULL;
+     }
+
+-    macdrv_set_view_d3dmetal_client_surface(client_surface->cocoa_view, &client_surface->client);
++    macdrv_set_view_d3dmetal_client_surface(client_surface->cocoa_view, &client_surface->client,
++                                           poe_cache_geometry(&client_surface->client));
+
+     if (!data->d3dmetal_client_surfaces)
+     {
+@@ -428,9 +446,32 @@ DECLSPEC_EXPORT struct macdrv_functions_t macdrv_functions =
+
+ void macdrv_client_surface_presented(const macdrv_event *event)
+ {
++    uint64_t ticket = event->client_surface_presented.geometry_ticket;
++    struct client_surface *client = event->client_surface_presented.client_surface;
+     TRACE("client_surface %p\n", event->client_surface_presented.client_surface);
+
+-    client_surface_present(event->client_surface_presented.client_surface);
++    if (ticket)
++    {
++        /* A queued message can outlive a swap chain. The array owns the surface
++         * until window teardown. Pin it before dropping the window lock. */
++        HWND hwnd = macdrv_get_window_hwnd(event->window);
++        struct macdrv_win_data *data = get_win_data(hwnd);
++        CFArrayRef live;
++        bool owned;
++        if (!data) return;
++        live = data->d3dmetal_client_surfaces;
++        owned = data->cocoa_window == event->window && live &&
++                CFArrayContainsValue(live, CFRangeMake(0, CFArrayGetCount(live)), client);
++        if (owned) client_surface_add_ref(client);
++        release_win_data(data);
++        if (!owned) return;
++
++        client_surface_present(client);
++        client_surface_release(client);
++        macdrv_metal_accept_geometry(ticket);
++        return;
++    }
++    client_surface_present(client);
+ }
+
+ static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface)
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+index fee17b6fae3ca7aab4e7119bc46d46a74216f2f7..16d5d125b43c609ec71e9b551d1737db220a35eb 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -23,6 +23,11 @@
+ #import <QuartzCore/QuartzCore.h>
+
+ @interface WineMetalLayer : CAMetalLayer
++{
++    BOOL _poeGeometry, _traceGeometry, _geometryPending, _tracedFormat;
++    uint64_t _ticket, _deadline, _requests, _reused, _traceID;
++}
++- (void) enablePoeGeometry;
+
+ @end
+
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index 9b4a054ff1aa192eaa3392bb9e566c469896dba1..fefcc080f3de67961430ad935597f95fcf89f055 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -21,8 +21,12 @@
+ #if defined(__x86_64__)
+
+ #include "config.h"
++#include <stdio.h>
++#include <time.h>
++#include <os/lock.h>
+
+ #import <AppKit/AppKit.h>
++#import <Metal/MTLTexture.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+
+@@ -35,39 +39,205 @@
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+
+
++/* A ticket is valid only after Wine actually handles the matching event.
++ * It is global to the process so alternating swap chains invalidate one
++ * another even before AppKit runs queued view changes. Never cache a view,
++ * a client_surface pointer, a drawable or a rendered frame. */
++static uint64_t geometry_serial, accepted_serial;
++static bool watch_geometry;
++
++void macdrv_metal_invalidate_geometry(void)
++{
++    if (__atomic_load_n(&watch_geometry, __ATOMIC_RELAXED))
++        __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_RELEASE);
++}
++
++void macdrv_metal_accept_geometry(uint64_t ticket)
++{
++    __atomic_store_n(&accepted_serial, ticket, __ATOMIC_RELEASE);
++}
++
++/* Diagnostic only. Presented time is Metal's display cadence, never the
++ * rate of nextDrawable calls. Keep the callback independent of the lifetime
++ * of the view, the layer and the Wine client. Do not retain textures. */
++static uint64_t trace_sequence;
++
++static void record_presentation(uint64_t session, unsigned int width, unsigned int height,
++                                double presented, uint64_t acquire_ns, double requested, double acquired,
++                                unsigned int slots, bool vsync)
++{
++    struct report
++    {
++        uint64_t session, acquire_ns, max_acquire;
++        unsigned int width, height, slots, intervals, over25, over50, zero, late, bins[401], samples;
++        bool vsync;
++        double start, last, longest, total_age, oldest, total_request_age;
++    };
++    static struct report current;
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    struct report done;
++    unsigned int i, cumulative, p95;
++    double ms;
++
++    os_unfair_lock_lock(&lock);
++    if (session < current.session || (session == current.session && presented > 0 && presented <= current.last))
++    {
++        current.late++;
++        os_unfair_lock_unlock(&lock);
++        return;
++    }
++    if (!isfinite(presented) || presented <= 0)
++    {
++        current.zero++;
++        os_unfair_lock_unlock(&lock);
++        return;
++    }
++    if (session != current.session || width != current.width || height != current.height ||
++        slots != current.slots || vsync != current.vsync)
++    {
++        current = (struct report){.session=session, .width=width, .height=height, .last=presented,
++                                  .start=presented, .slots=slots, .vsync=vsync};
++        os_unfair_lock_unlock(&lock);
++        return;
++    }
++
++    ms = (presented - current.last) * 1000.0;
++    current.last = presented;
++    current.intervals++;
++    current.bins[ms >= 100 ? 400 : (unsigned int)ceil(ms * 4)]++;
++    /* Ignore floating point noise at exactly three or six 120 Hz ticks. */
++    current.over25 += ms > 25.000001;
++    current.over50 += ms > 50.000001;
++    if (ms > current.longest) current.longest = ms;
++    current.acquire_ns += acquire_ns;
++    if (acquire_ns > current.max_acquire) current.max_acquire = acquire_ns;
++    /* Same Core Animation clock. Report both sides of the drawable wait so
++     * moving work into nextDrawable cannot masquerade as lower latency. */
++    if (presented >= acquired && acquired >= requested)
++    {
++        double age = (presented - acquired) * 1000.0;
++        current.samples++;
++        current.total_request_age += (presented - requested) * 1000.0;
++        current.total_age += age;
++        if (age > current.oldest) current.oldest = age;
++    }
++    if (presented - current.start < 4.0)
++    {
++        os_unfair_lock_unlock(&lock);
++        return;
++    }
++    done = current;
++    current = (struct report){.session=session, .width=width, .height=height, .last=presented,
++                              .start=presented, .slots=slots, .vsync=vsync};
++    os_unfair_lock_unlock(&lock);
++
++    p95 = (done.intervals * 95 + 99) / 100;
++    for (i = cumulative = 0; i < 400 && (cumulative += done.bins[i]) < p95; ++i) {}
++    fprintf(stderr, "[POE2] display=%ux%u layer=%llu end=%.3f span=%.4f intervals=%u fps=%.2f "
++            "p95Ms=%.2f maxMs=%.2f over25=%u over50=%u acquireMs=%.3f maxAcquireMs=%.3f zero=%u late=%u "
++            "slots=%u sync=%u ageMs=%.3f oldestMs=%.3f ageSamples=%u requestAgeMs=%.3f\n",
++            width, height, (unsigned long long)session, done.last, done.last - done.start, done.intervals,
++            done.intervals / (done.last - done.start), i * 0.25, done.longest, done.over25, done.over50,
++            (double)done.acquire_ns / done.intervals / 1e6, done.max_acquire / 1e6, done.zero, done.late,
++            done.slots, (unsigned int)done.vsync, done.samples ? done.total_age / done.samples : -1.0,
++            done.oldest, done.samples, done.samples ? done.total_request_age / done.samples : -1.0);
++}
++
+ @implementation WineMetalLayer
+
++    - (void) enablePoeGeometry
++    {
++        const char *trace = getenv("POE_WINE_TRACE");
++        const char *cache = getenv("POE_WINE_SURFACE");
++        const char *two = getenv("POE_WINE_TWO");
++        if (two && !strcmp(two, "1")) self.maximumDrawableCount = 2;
++        _traceGeometry = trace && !strcmp(trace, "1");
++        if (_traceGeometry) _traceID = __atomic_add_fetch(&trace_sequence, 1, __ATOMIC_RELAXED);
++        if (!cache || strcmp(cache, "1")) return;
++        __atomic_store_n(&watch_geometry, true, __ATOMIC_RELEASE);
++        _poeGeometry = YES;
++    }
++
++    - (void) postClientPresentation:(uint64_t)now
++    {
++        @autoreleasepool {
++            NSView *view = (NSView *)self.delegate;
++            if (![view isKindOfClass:NSClassFromString(@"WineMetalView")] ||
++                (_poeGeometry && view.layer != self) ||
++                ![view.superview isKindOfClass:NSClassFromString(@"WineContentView")] ||
++                ![view.window isKindOfClass:NSClassFromString(@"WineWindow")]) return;
++
++            void *client = macdrv_get_view_d3dmetal_client_surface((macdrv_view)view.superview);
++            if (!client) return;
++            WineWindow *window = (WineWindow *)view.window;
++            macdrv_event *event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, window);
++            event->client_surface_presented.client_surface = client;
++            event->client_surface_presented.geometry_ticket = 0;
++            if (_poeGeometry)
++            {
++                uint64_t ticket = __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_ACQ_REL);
++                event->client_surface_presented.geometry_ticket = ticket;
++                __atomic_store_n(&_deadline, now + 125000000, __ATOMIC_RELAXED);
++                __atomic_store_n(&_ticket, ticket, __ATOMIC_RELEASE);
++            }
++            else macdrv_metal_invalidate_geometry();
++            [[window queue] postEvent:event];
++            macdrv_release_event(event);
++        }
++    }
++
+     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
+      * called for the corresponding client_surface.
+      */
+     - (id<CAMetalDrawable>) nextDrawable
+     {
+-        /* CAMetalLayer's delegate is the WineMetalView that contains it (seems like that's always true
+-         * for an NSView backing layer).
+-         * That WineMetalView's parent is the client_surface->cocoa_view WineContentView, it has the
+-         * client_surface set on it as an associated object.
+-         */
+-        if ([self.delegate isKindOfClass:NSClassFromString(@"WineMetalView")])
++        uint64_t now = 0;
++        if (_poeGeometry)
+         {
+-            NSView* view = (NSView *)self.delegate;
+-            if ([view.superview isKindOfClass:NSClassFromString(@"WineContentView")] &&
+-                [view.window    isKindOfClass:NSClassFromString(@"WineWindow")])
++            uint64_t ticket = __atomic_load_n(&_ticket, __ATOMIC_ACQUIRE);
++            now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            bool reuse = ticket && now < __atomic_load_n(&_deadline, __ATOMIC_RELAXED) &&
++                         ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE) &&
++                         ticket == __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE);
++            if (_traceGeometry)
+             {
+-                void *client_surface = macdrv_get_view_d3dmetal_client_surface((macdrv_view)view.superview);
+-                if (client_surface)
+-                {
+-                    macdrv_event* event;
+-                    event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, (WineWindow*)view.window);
+-                    event->client_surface_presented.client_surface = client_surface;
+-
+-                    WineEventQueue *queue = [(WineWindow*)view.window queue];
+-                    [queue postEvent:event];
+-                    macdrv_release_event(event);
+-                }
++                uint64_t n = __atomic_add_fetch(&_requests, 1, __ATOMIC_RELAXED);
++                if (reuse) __atomic_add_fetch(&_reused, 1, __ATOMIC_RELAXED);
++                if (n == 256 || !(n % 8192))
++                    fprintf(stderr, "[POE2] drawableRequests=%llu reusedGeometry=%llu\n",
++                            (unsigned long long)n,
++                            (unsigned long long)__atomic_load_n(&_reused, __ATOMIC_RELAXED));
+             }
++            /* The delegate and view hierarchy belong to AppKit. Retain only
++             * the layer until the single pending main-thread block runs.
++             * Never hold a drawable or stop the renderer to wait on AppKit. */
++            if (!reuse && !__atomic_exchange_n(&_geometryPending, YES, __ATOMIC_ACQ_REL))
++                OnMainThreadAsync(^{
++                    [self postClientPresentation:now];
++                    __atomic_store_n(&self->_geometryPending, NO, __ATOMIC_RELEASE);
++                });
+         }
+-
+-        return [super nextDrawable];
++        else [self postClientPresentation:0];
++        if (!_traceGeometry) return [super nextDrawable];
++        double requested = CACurrentMediaTime();
++        uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        id<CAMetalDrawable> drawable = [super nextDrawable];
++        if (drawable)
++        {
++            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin, session = _traceID;
++            double acquired = CACurrentMediaTime();
++            unsigned int slots = (unsigned int)self.maximumDrawableCount;
++            bool vsync = self.displaySyncEnabled;
++            unsigned int w = (unsigned int)drawable.texture.width, h = (unsigned int)drawable.texture.height;
++            if (!__atomic_exchange_n(&_tracedFormat, YES, __ATOMIC_RELAXED))
++                fprintf(stderr, "[POE2] format=%lu layer=%llu framebufferOnly=%d opaque=%d edr=%d\n",
++                        (unsigned long)drawable.texture.pixelFormat, (unsigned long long)session,
++                        (int)self.framebufferOnly, (int)self.opaque, (int)self.wantsExtendedDynamicRangeContent);
++            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++                record_presentation(session, w, h, shown.presentedTime, elapsed, requested, acquired, slots, vsync);
++            }];
++        }
++        return drawable;
+     }
+
+ @end
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index eac1ef20b1819b4381c742694806c1aabdbbfc5e..52af849056e780f0296f402cd46686cafa66d66c 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -331,6 +331,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+         /* CW HACK 22435 */
+         struct {
+             void           *client_surface;
++            uint64_t        geometry_ticket;
+         }                                           client_surface_presented;
+         struct {
+             bool activating;
+@@ -572,6 +573,12 @@ extern void macdrv_get_input_source_info(CFDataRef* uchr,CGEventSourceKeyboardTy
+ /* CW HACK 22435 */
+ extern void macdrv_client_surface_presented(const macdrv_event *event);
+ extern void *macdrv_get_view_d3dmetal_client_surface(macdrv_view v);
+-void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface);
++void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface, bool cache_geometry);
++#if defined(__x86_64__)
++extern void macdrv_metal_invalidate_geometry(void);
++extern void macdrv_metal_accept_geometry(uint64_t ticket);
++#else
++static inline void macdrv_metal_invalidate_geometry(void) {}
++#endif
+
+ #endif  /* __WINE_MACDRV_COCOA_H */
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index d4f2858c11395c10bbfba6a4a3e9d5c330cad13c..21e645c16912dbeb175bccfb662deac0b42add58 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -326,6 +326,7 @@ static void sync_window_opacity(struct macdrv_win_data *data, BYTE alpha,
+
+     if (!data->per_pixel_alpha != !per_pixel_alpha)
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("setting window %p/%p per-pixel-alpha to %d\n", data->hwnd, data->cocoa_window, per_pixel_alpha);
+         macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha);
+         data->per_pixel_alpha = per_pixel_alpha;
+@@ -1195,6 +1196,7 @@ static void macdrv_client_surface_detach(struct client_surface *client)
+ {
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+
++    macdrv_metal_invalidate_geometry();
+     TRACE("%s\n", debugstr_client_surface(client));
+
+     if (surface->cocoa_view)
+@@ -1262,9 +1264,17 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
+
+     TRACE("%s\n", debugstr_client_surface(client));
+
+-    if (!(data = get_win_data(surface->client.hwnd))) return;
++    /* Check eligibility here, while win32u still owns the surface lock. */
++    if (client->toplevel != client->hwnd || client->layered || client->offscreen)
++        macdrv_metal_invalidate_geometry();
++    if (!(data = get_win_data(surface->client.hwnd)))
++    {
++        macdrv_metal_invalidate_geometry();
++        return;
++    }
+     if (data->client_view != surface->cocoa_view)
+     {
++        macdrv_metal_invalidate_geometry();
+         if (data->client_view) macdrv_set_view_hidden(data->client_view, TRUE);
+         macdrv_set_view_hidden(surface->cocoa_view, FALSE);
+         data->client_view = surface->cocoa_view;
+@@ -1452,6 +1462,7 @@ LRESULT macdrv_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ void macdrv_DestroyWindow(HWND hwnd)
+ {
+     struct macdrv_win_data *data;
++    CFArrayRef surfaces;
+
+     TRACE("%p\n", hwnd);
+
+@@ -1461,12 +1472,16 @@ void macdrv_DestroyWindow(HWND hwnd)
+
+     destroy_cocoa_window(data);
+
+-    /* CW HACK 22435 */
+-    if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
++    macdrv_metal_invalidate_geometry();
++    surfaces = data->d3dmetal_client_surfaces;
++    data->d3dmetal_client_surfaces = NULL;
+
+     free(data->remote_layers);
+     CFDictionaryRemoveValue(win_datas, hwnd);
+     release_win_data(data);
++    /* A final client release may take the surface lock and call back into
++     * get_win_data(). The HWND must already be gone and unlocked. */
++    if (surfaces) CFRelease(surfaces);
+     free(data);
+ }
+
+@@ -1528,6 +1543,7 @@ void macdrv_SetParent(HWND hwnd, HWND parent, HWND old_parent)
+
+     if (parent == old_parent) return;
+     if (!(data = get_win_data(hwnd))) return;
++    macdrv_metal_invalidate_geometry();
+
+     if (parent != NtUserGetDesktopWindow()) /* a child window */
+     {
+@@ -1590,6 +1606,7 @@ void macdrv_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
+     {
+         DWORD changed = style->styleNew ^ style->styleOld;
+
++        if (changed) macdrv_metal_invalidate_geometry();
+         set_cocoa_window_properties(data);
+
+         if (offset == GWL_EXSTYLE && (changed & WS_EX_LAYERED)) /* changing WS_EX_LAYERED resets attributes */
+@@ -1873,6 +1890,9 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+
+     old_rects = data->rects;
+     data->rects = *new_rects;
++    if (swp_flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_STATECHANGED) ||
++        !EqualRect(&old_rects.client, &new_rects->client) || !EqualRect(&old_rects.window, &new_rects->window))
++        macdrv_metal_invalidate_geometry();
+
+     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
+           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+diff --git a/server/msync.c b/server/msync.c
+index 853855bd9ea9c00909c01a15cf446ffda448c641..ab21a23d510e2afc603df5bc777e4f37e2c258c8 100644
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -298,9 +298,9 @@ static void send_shm_to_client( mach_map_message_t *message )
+         offset = (memory_object_offset_t)shm_tid_map;
+         entry_size = shm_tid_size;
+     }
+-    else if (message->entry < shm_addrs_size)
++    else if (message->entry >= 0 && message->entry < shm_addrs_size)
+     {
+-        offset = (memory_object_offset_t)shm_addrs[message->entry];
++        offset = (memory_object_offset_t)__atomic_load_n( &shm_addrs[message->entry], __ATOMIC_ACQUIRE );
+         entry_size = pagesize;
+     }
+     else
+@@ -391,7 +391,23 @@ static inline void destroy_all_internal( unsigned int shm_idx )
+
+     refcount = __atomic_sub_fetch( &obj->refcount, 1, __ATOMIC_SEQ_CST );
+
+-    if (!refcount) last_destroyed_idx = shm_idx;
++    if (!refcount)
++    {
++        /* Only the serial message thread touches the registration list.
++         * A terminated client may never have sent its removal. */
++        if (shm_idx < tid_map_size)
++        {
++            struct tid_node *node = tid_map[shm_idx].head;
++            tid_map[shm_idx].head = NULL;
++            while (node)
++            {
++                struct tid_node *next = node->next;
++                pool_free( node );
++                node = next;
++            }
++        }
++        __atomic_store_n( &last_destroyed_idx, shm_idx, __ATOMIC_RELEASE );
++    }
+ }
+
+ /*
+@@ -602,8 +618,11 @@ void msync_init_shm(void)
+
+     pagesize = (long)vm_kernel_page_size;
+
+-    shm_addrs = calloc( 128, sizeof(shm_addrs[0]) );
+-    shm_addrs_size = 128;
++    /* The message pump and server access this table concurrently. As on
++     * the client, keep its address fixed for all 28-bit object indices. */
++    shm_addrs_size = (1u << 28) >> (vm_kernel_page_shift - 4);
++    if (!(shm_addrs = calloc( shm_addrs_size, sizeof(*shm_addrs) )))
++        fatal_error( "could not reserve msync page table\n" );
+
+     kr = mach_vm_map( mach_task_self(), (mach_vm_address_t *)&shm_tid_map, shm_tid_size, 0, VM_FLAGS_ANYWHERE,
+                       MACH_PORT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_SHARE );
+@@ -698,22 +717,13 @@ void msync_destroy( struct msync *msync )
+
+ static void *get_shm( unsigned int idx )
+ {
+-    int entry  = (idx * 16) / pagesize;
+-    int offset = (idx * 16) % pagesize;
++    int entry = idx >> (vm_kernel_page_shift - 4);
++    int offset = (idx << 4) & vm_kernel_page_mask;
++    void *base;
+
+-    if (entry >= shm_addrs_size)
+-    {
+-        int new_size = max(shm_addrs_size * 2, entry + 1);
+-
+-        if (!(shm_addrs = realloc( shm_addrs, new_size * sizeof(shm_addrs[0]) )))
+-            fprintf( stderr, "msync: couldn't expand shm_addrs array to size %d\n", entry + 1 );
+-
+-        memset( shm_addrs + shm_addrs_size, 0, (new_size - shm_addrs_size) * sizeof(shm_addrs[0]) );
+-
+-        shm_addrs_size = new_size;
+-    }
+-
+-    if (!shm_addrs[entry])
++    if (entry >= shm_addrs_size) fatal_error( "msync slot limit exceeded\n" );
++    base = __atomic_load_n( &shm_addrs[entry], __ATOMIC_ACQUIRE );
++    if (!base)
+     {
+         kern_return_t kr;
+         mach_vm_address_t address;
+@@ -726,11 +736,14 @@ static void *get_shm( unsigned int idx )
+         if (debug_level)
+             fprintf( stderr, "msync: Mapping page %d at %llu.\n", entry, address );
+
+-        if (__sync_val_compare_and_swap( &shm_addrs[entry], 0, (void *)address ))
++        if (!__atomic_compare_exchange_n( &shm_addrs[entry], &base, (void *)address, 0,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+             mach_vm_deallocate( mach_task_self(), address, pagesize ); /* someone beat us to it */
++        else
++            base = (void *)address;
+     }
+
+-    return (void *)((unsigned long)shm_addrs[entry] + offset);
++    return (char *)base + offset;
+ }
+
+ static unsigned int msync_alloc_shm( int low, int high, enum msync_type type )
+@@ -738,7 +751,9 @@ static unsigned int msync_alloc_shm( int low, int high, enum msync_type type )
+     unsigned int shm_idx;
+     struct msync_shm *shm;
+
+-    shm_idx = min( last_destroyed_idx, last_allocated_idx + 1 );
++    /* Consume each hint once. The min macro may evaluate an argument twice. */
++    shm_idx = __atomic_exchange_n( &last_destroyed_idx, UINT32_MAX, __ATOMIC_ACQUIRE );
++    shm_idx = min( shm_idx, last_allocated_idx + 1 );
+
+     for(;;)
+     {
+@@ -820,12 +835,12 @@ void msync_abandon_mutexes( thread_id_t tid )
+     {
+         struct mutex *mutex = get_shm( msync->shm_idx );
+
+-        if (mutex->tid == tid)
++        if (__atomic_load_n( &mutex->tid, __ATOMIC_ACQUIRE ) == tid)
+         {
+             if (debug_level)
+                 fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
+-            mutex->tid = ~0;
+             mutex->count = 0;
++            __atomic_store_n( &mutex->tid, ~0, __ATOMIC_SEQ_CST );
+             signal_all ( msync->shm_idx, (int *)mutex );
+         }
+     }

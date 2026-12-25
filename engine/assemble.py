@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Reproduce the macOS x64 Wine source tree, stopping on any unreviewed merge."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+BASE = "wine-11.23"
+VERSION = "wine-12.0-rc3"
+WINE = "https://github.com/wine-mirror/wine.git"
+MAC = "https://github.com/dappermint/winecx.git"
+PATCHES = "https://raw.githubusercontent.com/dappermint/winecx-gptk/runtime-v4.9.1/patches/"
+PINS = {
+    BASE: "6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987",
+    VERSION: "c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32",
+    "cx1123": "aa8cf4ad623fcd7ae7b822bbba7a147bd96b4f27",
+}
+FIXES = {
+    "0001-ntdll-kernelbase-keep-the-fiber-pointer-at-gs-0x20-on-macOS.patch":
+        "d36bfa79c78b0fac47e24aa77d397d73548620a87ae74f4914b58b1194ddd861",
+    "0003-ntdll-translate-the-received-TOS-and-TTL-control-messages-on-macOS.patch":
+        "52d5c1b13e72e633d473c7babc9ec9644a9c852fe849fdf901bd30cea90ce51f",
+    "0005-winecoreaudio-move-shared-render-streams-to-the-new-default-output-device.patch":
+        "ff4830eff6ca4d61f4854a1de66f009c24c9a69009f7722602ec3a39f33213ec",
+    "0007-ntdll-exit-when-wineserver-is-gone-during-msync-waits.patch":
+        "da815710a4875f02db29314c39b9c2535a0b009a5e7d5b91dcf3d88cd2322fa0",
+}
+# Preserve upstream's app identity, stay 64-bit and leave Steam out of the build.
+DRIVER = """configure configure.ac include/config.h.in include/wine/gdi_driver.h
+include/wine/server_protocol.h loader/wine.inf.in dlls/winemac.drv dlls/ntdll/unix
+dlls/ntdll/unwind.c dlls/winecoreaudio.drv dlls/win32u dlls/winebus.sys dlls/mountmgr.sys
+dlls/dwrite/font.c dlls/opengl32 dlls/winex11.drv dlls/wow64cpu dlls/wow64win server tools/makedep.c""".split()
+SUPPORT = """dlls/ntdll :!dlls/ntdll/unix/ :!dlls/ntdll/unwind.c include/ntuser.h include/winbase.h
+include/fibersapi.h include/ddk/d3dkmthk.h include/appmodel.h include/msvcrt/string.h dlls/wow64/
+dlls/kernel32/heap.c dlls/kernel32/kernel32.spec dlls/kernelbase/ dlls/d3d12core/ include/d3d12.idl
+dlls/dxgi/adapter.c""".split()
+MAC_TREE = "2c90a5887734985e17a13feed53ba1d180046405"
+POE_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
+RESOLVE = {
+    "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
+    "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
+        theirs.replace("CAContextSwapChain alloc", "WineCAContextSwapChain alloc"),
+    "dlls/winex11.drv/x11drv_main.c": lambda ours, _: ours,
+    "include/wine/server_protocol.h": lambda _, theirs: theirs.replace("1816", "1817"),
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def fetch(cache, name, url, expected):
+    path = cache / name
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as file:
+            tmp = Path(file.name)
+        try:
+            subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
+                            "--max-time", "1200", "-o", tmp, url], check=True)
+            verify(tmp, expected)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    verify(path, expected)
+    return path
+
+
+def verify(path, expected):
+    h = hashlib.sha256()
+    with path.open("rb") as file:
+        for piece in iter(lambda: file.read(1 << 20), b""):
+            h.update(piece)
+    require(h.hexdigest() == expected, "Bad SHA-256 for " + path.name)
+
+
+def assemble(src, cache, mirror=None):
+    src.mkdir()
+    cache.mkdir(parents=True, exist_ok=True)
+    env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL="C", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+
+    def git(*args, **kw):
+        return subprocess.run(["/usr/bin/git", "-c", "http.version=HTTP/1.1", *args], cwd=src,
+                              env=env, stdout=subprocess.PIPE, check=kw.pop("check", True), **kw).stdout
+
+    def identifier(ref):
+        return git("rev-parse", ref + "^{}").decode().strip()
+
+    git("init", "-q", "--initial-branch=local")
+    git("fetch", "-q", "--depth=1", "--no-tags", mirror or WINE,
+        *["refs/tags/" + name + ":refs/tags/" + name for name in (BASE, VERSION)])
+    git("fetch", "-q", "--depth=1", "--no-tags", mirror or MAC, PINS["cx1123"] + ":refs/heads/cx1123")
+    for ref, commit in PINS.items():
+        require(identifier(ref) == commit, "Unexpected source commit for " + ref)
+    git("checkout", "-q", "-b", "local12", VERSION)
+
+    def transplant(paths, conflicts=False):
+        patch = git("diff", "--binary", BASE, "cx1123", "--", *paths)
+        git("apply", "--3way", "--whitespace=nowarn", input=patch, check=not conflicts)
+
+    transplant(DRIVER, conflicts=True)
+    conflicts = git("diff", "--name-only", "--diff-filter=U").decode().splitlines()
+    require(set(conflicts) == set(RESOLVE), "The Mac driver no longer has the reviewed conflict set")
+    for rel, resolve in RESOLVE.items():
+        path = src / rel
+        text = path.read_text()
+        hit = re.search(r"(?ms)^<<<<<<< ours\n(.*?)^=======\n(.*?)^>>>>>>> theirs\n", text)
+        require(hit and text.count("<<<<<<<") == 1, "Unrecognized conflict in " + rel)
+        path.write_text(text[:hit.start()] + resolve(*hit.groups()) + text[hit.end():])
+    for name in ("configure", "configure.ac"):
+        path = src / name
+        path.write_bytes(b"".join(line for line in path.read_bytes().splitlines(True) if b"lsteamclient" not in line))
+    git("add", "--", "configure", "configure.ac", *RESOLVE)
+    transplant(SUPPORT)
+    for name, sha in FIXES.items():
+        git("apply", "--index", fetch(cache, name, PATCHES + name, sha))
+    path = src / "dlls/ntdll/unix/socket.c"
+    path.write_text(path.read_text().replace("fill_control_message( WS_IPPROTO_IP, WS_IP_TTL",
+                                             "fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL"))
+    git("add", "--", path)
+    tree = git("write-tree").decode().strip()
+    require(tree == MAC_TREE, "Unexpected integrated Mac source tree " + tree)
+    print("Mac base", tree, flush=True)
+    git("apply", "--index", Path(__file__).resolve().with_name("poe2.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
+    print("PoE 2", tree, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="New empty build location, created here")
+    parser.add_argument("downloads", type=Path)
+    parser.add_argument("--mirror", type=Path, help="Local repository containing all three pinned commits")
+    args = parser.parse_args()
+    os.umask(0o077)
+    assemble(args.source.resolve(), args.downloads.resolve(), args.mirror.resolve().as_uri() if args.mirror else None)
