@@ -5,7 +5,7 @@ import hashlib
 import json
 import subprocess
 
-from assemble import POE_TREE, VERSION, require
+from assemble import DISPLAY_TREE, POE_TREE, VERSION, require
 
 RUNTIME = ("bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/wine",
            "lib/wine/x86_64-unix/winemac.so", "lib/wine/x86_64-unix/ntdll.so",
@@ -13,7 +13,7 @@ RUNTIME = ("bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/wine",
 NAME = "poe-wine.json"
 
 
-def manifest(engine):
+def manifest(engine, tree=POE_TREE):
     files = list(RUNTIME)
     wow = (engine / "lib/wine/i386-windows").exists()
     if wow:
@@ -23,7 +23,7 @@ def manifest(engine):
         path = engine / relative
         require(path.is_file() and path.resolve() == path, "Missing Wine file " + relative)
         results[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return dict(wine=VERSION, tree=POE_TREE, wow64=wow, files=results)
+    return dict(wine=VERSION, tree=tree, wow64=wow, files=results)
 
 
 def record(engine, source):
@@ -38,10 +38,12 @@ def record(engine, source):
         fp.write("\n")
 
 
-def verify_build(engine):
+def verify_build(engine, *, installed=False):
     path = engine / NAME
     require(path.is_file() and path.resolve() == path and path.stat().st_size < 8192,
             "Missing source build receipt. Build the engine using engine/build.py.")
     data = json.loads(path.read_bytes())
-    require(data == manifest(engine), "This Wine build does not match the pinned engine.")
+    allowed = (POE_TREE, DISPLAY_TREE) if installed else (POE_TREE,)
+    require(isinstance(data, dict) and data.get("tree") in allowed
+            and data == manifest(engine, data["tree"]), "This Wine build does not match a supported engine.")
     return data

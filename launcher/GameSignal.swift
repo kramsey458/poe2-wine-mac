@@ -12,6 +12,17 @@ struct GameSignal {
     private(set) var dx12 = false
     private(set) var scene = false
     private(set) var enteredArea = false
+    private(set) var reportsDLSS = false
+    private var shaders: String?
+    private var pipelines: String?
+    private var failed = false
+
+    var cacheSummary: String {
+        if failed { return "The client reported a database open failure. See the game log." }
+        guard let shaders, let pipelines else { return "Cache sizes unavailable for this startup." }
+        return "Game opened shader cache (\(shaders)) and pipeline cache (\(pipelines))."
+    }
+
     var ready: Bool { dx12 && scene }
 
     init(at url: URL, newInstallation: Bool = false) {
@@ -52,6 +63,10 @@ struct GameSignal {
             dx12 = false
             scene = false
             enteredArea = false
+            reportsDLSS = false
+            shaders = nil
+            pipelines = nil
+            failed = false
         }
         guard offset < end else { return }
         try log.seek(toOffset: offset)
@@ -72,6 +87,18 @@ struct GameSignal {
         let complete = block.lastIndex(of: 10).map { block.index(after: $0) } ?? block.startIndex
         partial = block[complete...].suffix(512)
         for row in block[..<complete].split(separator: 10) {
+            if !reportsDLSS && row.range(of: Data("[STREAMLINE][DLSS] Enabled: true".utf8)) != nil {
+                reportsDLSS = true
+            }
+            if row.range(of: Data("LMDB".utf8)) != nil {
+                // Keep only the two numeric metrics. Error text can include a full account path.
+                let text = String(decoding: row.suffix(1024), as: UTF8.self)
+                if text.contains("Failed to open LMDB environment") { failed = true }
+                if let match = text.firstMatch(of: /\[LMDB\] Database '(Shaders|Pipelines)' Size = ([0-9]{1,12}(?:\.[0-9]{1,3})? [KMGT]?B)\s/) {
+                    if match.1 == "Shaders" { shaders = String(match.2) }
+                    else { pipelines = String(match.2) }
+                }
+            }
             if !dx12 && row.range(of: Data("[D3D12] ResizeBuffers(".utf8)) != nil { dx12 = true }
             if let marker = row.range(of: Data("[SCENE] Set Source [".utf8)),
                let end = row[marker.upperBound...].firstIndex(of: 93) {

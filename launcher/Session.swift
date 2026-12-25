@@ -124,7 +124,7 @@ final class Session {
         let metal4 = !conservative && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
         let fast = conservative ? "0" : "1"
         let env = [
-            "POE_WINE_SURFACE": fast, "POE_WINE_WAITS": fast,
+            "POE_WINE_SURFACE": fast, "POE_WINE_WAITS": fast, "POE_WINE_FILE_RESERVE": fast,
             "POE_WINE_TRACE": trace ? "1" : "0", "POE_WINE_TWO": "0",
             "D3DM_MTL4": metal4 ? "1" : "0", "D3DM_ENABLE_METALFX": fast,
         ]
@@ -149,6 +149,7 @@ final class Session {
                 signal.poll()
                 if signal.dx12 && !logged {
                     note("DirectX 12 swap chain ready.")
+                    note(signal.cacheSummary)
                     logged = true
                 }
                 if signal.ready && (!companions.hasPendingTools || signal.enteredArea) { break }

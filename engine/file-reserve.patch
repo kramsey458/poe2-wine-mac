@@ -1,0 +1,592 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1bfe7e21f756fc35300ee746163cbb1496fcc9b9..ba734a0cde1cbf9b283edaceaf3389f9abc22a3b 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -119,6 +119,9 @@ struct file_view
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    int           reserve_fd;    /* file growth queries for VPROT_FILE_RESERVE only */
++    off_t         file_offset;
++    size_t        file_backed;   /* prefix backed by file pages, rounded up */
+ };
+
+ /* per-page protection flags */
+@@ -135,6 +138,7 @@ struct file_view
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
++#define VPROT_FILE_RESERVE     0x1000  /* shared view with an inaccessible tail beyond EOF */
+
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -959,7 +963,7 @@ static void set_page_vprot( const void *addr, size_t size, BYTE vprot )
+         memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+         idx += dir_size;
+     }
+-    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
++    if (idx != end) memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
+@@ -1593,6 +1597,7 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    if ((view->protect & VPROT_FILE_RESERVE) && view->reserve_fd >= 0) close( view->reserve_fd );
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     reset_page_vprot( view->base, view->size );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+@@ -1646,6 +1651,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
++    view->reserve_fd = -1;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+
+     if (vprot & VPROT_COMMITTED)
+@@ -1825,6 +1831,8 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+     {
+         BYTE access = vprot & (VPROT_READ | VPROT_WRITE | VPROT_EXEC);
+         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
++        if ((view->protect & VPROT_FILE_RESERVE) && (vprot & VPROT_WRITECOPY))
++            return STATUS_INVALID_PAGE_PROTECTION;
+     }
+
+     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+@@ -1833,6 +1841,34 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+ }
+
+
++/* Only change Wine's accounting after the kernel has accepted the new
++ * protection. The caller must first guarantee backing through base + size. */
++static NTSTATUS expose_file_pages( struct file_view *view, void *base, SIZE_T size, BYTE vprot )
++{
++    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++    if (mprotect( base, size, get_unix_prot( vprot | VPROT_COMMITTED ) ))
++        return errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++    set_page_vprot( base, size, vprot | VPROT_COMMITTED );
++    view->file_backed = max( view->file_backed, (char *)base + size - (char *)view->base );
++    return STATUS_SUCCESS;
++}
++
++/* Another view or WriteFile can extend the same file. Check the actual EOF,
++ * never the size of the reservation. Keep explicit protections on older pages.
++ * This can be called from the fault handler, so avoid a server round trip. */
++static void refresh_file_pages( struct file_view *view )
++{
++    struct stat st;
++    SIZE_T end;
++
++    if (view->file_backed == view->size || fstat( view->reserve_fd, &st ) == -1 ||
++        st.st_size <= view->file_offset) return;
++    end = min( view->size, ROUND_SIZE( 0, st.st_size - view->file_offset, page_mask ) );
++    if (end > view->file_backed)
++        expose_file_pages( view, (char *)view->base + view->file_backed, end - view->file_backed, view->protect );
++}
++
++
+ /***********************************************************************
+  *           commit_arm64ec_map
+  *
+@@ -2275,6 +2311,7 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+     base = ROUND_ADDR( base, page_mask );
+     offset = (char *)base - (char *)view->base;
+
++    if (view->protect & VPROT_FILE_RESERVE) refresh_file_pages( view );
+     if (view->protect & SEC_RESERVE)
+     {
+         size = 0;
+@@ -3144,7 +3181,7 @@ static void free_pe_mapping_info( struct pe_mapping_info *info )
+  *             get_mapping_info
+  */
+ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
+-                                      mem_size_t *full_size, struct pe_mapping_info **info_ret )
++                                      mem_size_t *full_size, struct pe_mapping_info **info_ret, BOOL *extendable )
+ {
+     struct pe_mapping_info *info;
+     SIZE_T total, size = 2048;
+@@ -3163,6 +3200,7 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
+             status = wine_server_call( req );
+             *sec_flags   = reply->flags;
+             *full_size   = reply->size;
++            if (extendable) *extendable = reply->extendable;
+             total        = reply->total;
+             info->shared_file = wine_server_ptr_handle( reply->shared_file );
+             info->version_len = reply->ver_len;
+@@ -3362,6 +3400,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     mem_size_t full_size;
+     ACCESS_MASK access;
+     SIZE_T size;
++    BOOL reserve = FALSE;
+     struct pe_mapping_info *pe_mapping;
+     void *base;
+     int unix_handle = -1, needs_close;
+@@ -3392,7 +3431,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+         return STATUS_INVALID_PAGE_PROTECTION;
+     }
+
+-    res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping );
++    res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping, &reserve );
+     if (res) return res;
+
+     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
+@@ -3422,10 +3461,17 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+
+     base = *addr_ptr;
+     if (offset.QuadPart >= full_size) return STATUS_INVALID_PARAMETER;
++    if (reserve)
++    {
++        const char *enable = getenv( "POE_WINE_FILE_RESERVE" );
++        reserve = (sec_flags & SEC_FILE) && (alloc_type & ~MEM_TOP_DOWN) == MEM_RESERVE &&
++                  host_page_mask == page_mask && enable && !strcmp( enable, "1" ) &&
++                  (protect == PAGE_READONLY || protect == PAGE_READWRITE);
++    }
+     if (*size_ptr)
+     {
+         size = *size_ptr;
+-        if (size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
++        if (!reserve && size > full_size - offset.QuadPart) return STATUS_INVALID_VIEW_SIZE;
+     }
+     else
+     {
+@@ -3441,7 +3487,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+
+     get_vprot_flags( protect, &vprot, FALSE );
+     vprot |= sec_flags;
+-    if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
++    if (reserve) vprot |= VPROT_FILE_RESERVE;
++    else if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
+
+     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+
+@@ -3451,16 +3498,31 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     if (res) goto done;
+
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+-    res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++    if (reserve)
++    {
++        /* mmap retains the file even after NtClose. Only expose pages that
++         * already have backing. The rest must stay inaccessible until commit. */
++        SIZE_T backed = min( size, ROUND_SIZE( 0, full_size - offset.QuadPart, page_mask ) );
++        view->file_backed = 0;
++        view->file_offset = offset.QuadPart;
++        view->reserve_fd = fcntl( unix_handle, F_DUPFD_CLOEXEC, 3 );
++        if (view->reserve_fd == -1) res = STATUS_TOO_MANY_OPENED_FILES;
++        else if (mmap( view->base, size, PROT_NONE, MAP_SHARED | MAP_FIXED, unix_handle, offset.QuadPart ) == MAP_FAILED)
++            res = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
++        else res = expose_file_pages( view, view->base, backed, vprot );
++    }
++    else
++    {
++        res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++        if (!res) mprotect_range( view->base, view->size, vprot | VPROT_COMMITTED, 0 );
++    }
+     if (res == STATUS_SUCCESS)
+     {
+-        /* file mappings must always be accessible */
+-        mprotect_range( view->base, view->size, vprot | VPROT_COMMITTED, 0 );
+-
+         SERVER_START_REQ( map_view )
+         {
+             req->mapping = wine_server_obj_handle( handle );
+             req->access  = access;
++            req->reserve = reserve;
+             req->base    = wine_server_client_ptr( view->base );
+             req->size    = size;
+             req->start   = offset.QuadPart;
+@@ -3611,7 +3673,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
+     struct pe_mapping_info *pe_mapping;
+     NTSTATUS status;
+
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping, NULL )))
+         return status;
+
+     if (!pe_mapping) return STATUS_INVALID_PARAMETER;
+@@ -3656,7 +3718,7 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+     SIZE_T size = 0;
+     ULONG_PTR limit_high = 0;
+
+-    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping )))
++    if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &pe_mapping, NULL )))
+         return status;
+
+     if (!pe_mapping) return STATUS_INVALID_PARAMETER;
+@@ -4604,7 +4666,18 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     }
+ #endif
+
+-    if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_GUARD))
++    if (!vprot && (err == EXCEPTION_READ_FAULT || err == EXCEPTION_WRITE_FAULT))
++    {
++        struct file_view *view = find_view( page, 1 );
++
++        if (view && (view->protect & VPROT_FILE_RESERVE) &&
++            (err == EXCEPTION_READ_FAULT || (view->protect & VPROT_WRITE)))
++        {
++            refresh_file_pages( view );
++            if (get_page_vprot( page ) & VPROT_COMMITTED) ret = STATUS_SUCCESS;
++        }
++    }
++    else if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_GUARD))
+     {
+         struct thread_stack_info stack_info;
+         if (!is_inside_thread_stack( data, page, &stack_info ))
+@@ -5009,6 +5082,7 @@ void virtual_set_force_exec( BOOL enable )
+             /* file mappings are always accessible */
+             BYTE commit = is_view_valloc( view ) ? 0 : VPROT_COMMITTED;
+
++            if (view->protect & VPROT_FILE_RESERVE) continue;
+             mprotect_range( view->base, view->size, commit, 0 );
+         }
+     }
+@@ -5036,6 +5110,36 @@ void virtual_enable_write_exceptions( BOOL enable )
+ }
+
+
++/* Validate the view rights before allowing the server to extend the file.
++ * Do not mark any page committed if either growth or mprotect failed. */
++static NTSTATUS commit_file_view( struct file_view *view, void *base, SIZE_T size, ULONG protect )
++{
++    unsigned int vprot = VPROT_READ;
++    SIZE_T offset = (char *)base - (char *)view->base;
++    NTSTATUS status;
++
++    if (protect == PAGE_READWRITE && (view->protect & VPROT_WRITE)) vprot |= VPROT_WRITE;
++    else if (protect != PAGE_READONLY) return STATUS_INVALID_PAGE_PROTECTION;
++    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++
++    SERVER_START_REQ( add_mapping_committed_range )
++    {
++        req->base   = wine_server_client_ptr( view->base );
++        req->offset = offset;
++        req->size   = size;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (status) return status;
++    if (offset > view->file_backed)
++    {
++        if ((status = expose_file_pages( view, (char *)view->base + view->file_backed,
++                                         offset - view->file_backed, view->protect ))) return status;
++    }
++    return expose_file_pages( view, base, size, vprot );
++}
++
++
+ /***********************************************************************
+  *             allocate_virtual_memory
+  *
+@@ -5138,6 +5242,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else  /* commit the pages */
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++        else if (view->protect & VPROT_FILE_RESERVE) status = commit_file_view( view, base, size, protect );
+         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
+         else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+@@ -6662,10 +6767,17 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+     if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+     else
+     {
+-        if (!*size_ptr) *size_ptr = view->size;
++        if (!*size_ptr && (view->protect & VPROT_FILE_RESERVE))
++        {
++            SIZE_T offset = (char *)addr - (char *)view->base;
++            refresh_file_pages( view );
++            if (offset >= view->file_backed) status = STATUS_NOT_MAPPED_DATA;
++            else *size_ptr = view->file_backed - offset;
++        }
++        else if (!*size_ptr) *size_ptr = view->size;
+         *addr_ptr = addr;
+ #ifdef MS_ASYNC
+-        if (msync( ROUND_ADDR( addr, host_page_mask ), ROUND_SIZE( addr, *size_ptr, host_page_mask ), MS_ASYNC ))
++        if (!status && msync( ROUND_ADDR( addr, host_page_mask ), ROUND_SIZE( addr, *size_ptr, host_page_mask ), MS_ASYNC ))
+             status = STATUS_NOT_MAPPED_DATA;
+ #endif
+     }
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index a21cc2f9381338239c0bc2ba913ff50f5e5985b3..e7320f9612ea7615d3a64a75c372b37a78153563 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2300,11 +2300,11 @@ struct get_mapping_info_reply
+     data_size_t  name_len;
+     data_size_t  ver_len;
+     data_size_t  total;
++    int          extendable;
+     /* VARARG(image,pe_image_info); */
+     /* VARARG(version,version_res,ver_len); */
+     /* VARARG(name,unicode_str,name_len); */
+     /* VARARG(exp_name,string); */
+-    char __pad_36[4];
+ };
+
+
+@@ -2327,7 +2327,7 @@ struct map_view_request
+     struct request_header __header;
+     obj_handle_t mapping;
+     unsigned int access;
+-    char __pad_20[4];
++    int          reserve;
+     client_ptr_t base;
+     mem_size_t   size;
+     file_pos_t   start;
+@@ -7208,6 +7208,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+
+-#define SERVER_PROTOCOL_VERSION 1817
++#define SERVER_PROTOCOL_VERSION 1819
+
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/mapping.c b/server/mapping.c
+index a208956a1b925052e6d204415df7df6d5e90fdac..d1f240e41d23d75833d1881e1257d5eb9a77d639 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -21,6 +21,7 @@
+ #include "config.h"
+
+ #include <assert.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -105,6 +106,7 @@ struct memory_view
+     struct shared_map *shared;       /* temp file for shared PE mapping */
+     struct pe_image_info image;      /* image info (for PE image mapping) */
+     unsigned int    flags;           /* SEC_* flags */
++    bool            shared_write;    /* reserved file pages can be written via the view */
+     client_ptr_t    base;            /* view base address (in process addr space) */
+     mem_size_t      size;            /* view size */
+     file_pos_t      start;           /* start offset in mapping */
+@@ -141,6 +143,7 @@ struct mapping
+     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
+     char                 tmp_name[16]; /* name of temp file if any */
+     data_size_t          ver_len;    /* length of version resource (for PE image mapping) */
++    bool                 extendable; /* writable file section created with SEC_RESERVE */
+ };
+
+ struct mapping_init_data
+@@ -148,6 +151,7 @@ struct mapping_init_data
+     mem_size_t   size;
+     unsigned int flags;
+     unsigned int file_access;
++    bool         reserve;
+     struct fd   *fd;
+ };
+
+@@ -624,6 +628,24 @@ static int find_committed_range( struct memory_view *view, file_pos_t start, mem
+         set_error( STATUS_INVALID_PARAMETER );
+         return 0;
+     }
++    if ((view->flags & (SEC_FILE | SEC_RESERVE)) == (SEC_FILE | SEC_RESERVE))
++    {
++        int fd = get_unix_fd( view->fd );
++        struct stat st;
++        file_pos_t end;
++
++        if (fd == -1) return 0;
++        if (fstat( fd, &st ) == -1)
++        {
++            file_set_error();
++            return 0;
++        }
++        end = round_size( st.st_size, page_mask );
++        *size = view->size - start;
++        if (view->start + start >= end) return 0;
++        *size = min( *size, end - view->start - start );
++        return 1;
++    }
+     if (!committed)  /* everything is committed */
+     {
+         *size = view->size - start;
+@@ -1156,6 +1178,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
+
+     mapping->size        = data->size;
+     mapping->flags       = data->flags;
++    mapping->extendable  = data->reserve && (data->file_access & FILE_WRITE_DATA);
+     mapping->fd          = NULL;
+     mapping->shared      = NULL;
+     mapping->committed   = NULL;
+@@ -1622,6 +1645,7 @@ DECL_HANDLER(create_mapping)
+             return;
+         }
+         data.fd = get_obj_fd( (struct object *)file );
++        data.reserve = !!(req->flags & SEC_RESERVE);
+     }
+
+     reply->handle = create_named_obj_handle( current->process, &params );
+@@ -1645,6 +1669,20 @@ DECL_HANDLER(get_mapping_info)
+
+     if (!(mapping = get_mapping_obj( current->process, req->handle, req->access ))) return;
+
++    if (mapping->extendable)
++    {
++        struct stat st;
++        int fd = get_unix_fd( mapping->fd );
++
++        if (fd == -1 || fstat( fd, &st ) == -1)
++        {
++            if (fd != -1) file_set_error();
++            release_object( mapping );
++            return;
++        }
++        if (st.st_size > mapping->size) mapping->size = st.st_size;
++    }
++    reply->extendable = mapping->extendable;
+     reply->size    = mapping->size;
+     reply->flags   = mapping->flags;
+
+@@ -1722,18 +1760,30 @@ DECL_HANDLER(map_view)
+     if ((mapping->flags & SEC_IMAGE) ||
+         req->start >= mapping->size ||
+         req->start + req->size < req->start ||
+-        req->start + req->size > round_size( mapping->size, page_mask ))
++        (!req->reserve && req->start + req->size > round_size( mapping->size, page_mask )))
+     {
+         set_error( STATUS_INVALID_PARAMETER );
+         goto done;
+     }
+
++    /* The section must have been created with write access to the file,
++     * even when the handle grants only a read-only view. */
++    if (req->reserve && (!mapping->extendable || !(mapping->flags & SEC_FILE) ||
++                         ((req->start | req->size) & page_mask) ||
++                         (req->access != SECTION_MAP_READ && req->access != SECTION_MAP_WRITE) ||
++                         is_fd_removable( mapping->fd ) || (req->start + req->size) >> 54))
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        goto done;
++    }
++
+     if ((view = mem_alloc( sizeof(*view) )))
+     {
+         view->base      = req->base;
+         view->size      = req->size;
+         view->start     = req->start;
+-        view->flags     = mapping->flags;
++        view->flags     = mapping->flags | (req->reserve ? SEC_RESERVE : 0);
++        view->shared_write = req->access == SECTION_MAP_WRITE;
+         view->namelen   = 0;
+         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
+         view->committed = mapping->committed ? (struct ranges *)grab_object( mapping->committed ) : NULL;
+@@ -1873,7 +1923,56 @@ DECL_HANDLER(add_mapping_committed_range)
+ {
+     struct memory_view *view = find_mapped_view( current->process, req->base );
+
+-    if (view) add_committed_range( view, req->offset, req->offset + req->size );
++    if (!view) return;
++    if ((view->flags & (SEC_FILE | SEC_RESERVE)) == (SEC_FILE | SEC_RESERVE))
++    {
++        struct stat st;
++        file_pos_t end;
++        int fd;
++
++        if (!view->fd || !req->size || ((req->offset | req->size) & page_mask) ||
++            req->offset >= view->size || req->size > view->size - req->offset)
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
++        }
++        /* Serialize grows in the server. Never shrink on recommit, or
++         * preallocate the entire reservation. Keep the original mapping fd. */
++        end = view->start + req->offset + req->size;
++        if ((fd = get_unix_fd( view->fd )) == -1) return;
++        for (;;)
++        {
++            if (fstat( fd, &st ) == -1)
++            {
++                if (errno == EINTR) continue;
++                file_set_error();
++                return;
++            }
++            if (st.st_size >= end) return;
++#ifdef __APPLE__
++            /* A shared writer may store into the next page without WriteFile.
++             * Reserve its blocks before publishing the new EOF. Do not allocate
++             * sparse gaps when a caller commits far ahead. */
++            if (view->shared_write && end - st.st_size <= req->size)
++            {
++                fstore_t store = { .fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE,
++                                   .fst_length = end - st.st_size };
++
++                if (fcntl( fd, F_PREALLOCATE, &store ) == -1)
++                {
++                    if (errno == EINTR) continue;
++                    file_set_error();
++                    return;
++                }
++            }
++#endif
++            if (!ftruncate( fd, end )) return;
++            if (errno != EINTR) break;
++        }
++        file_set_error();
++        return;
++    }
++    add_committed_range( view, req->offset, req->offset + req->size );
+ }
+
+ /* check if two memory maps are for the same file */
+diff --git a/server/protocol.def b/server/protocol.def
+index 60f2acfb85e5fa0461f85e8c47558cd98d3d6981..31d2a43a247586b5bf114aa61d2262df073441a0 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1902,6 +1902,7 @@ enum server_fd_type
+     data_size_t  name_len;      /* length of file name  */
+     data_size_t  ver_len;       /* length of version resource  */
+     data_size_t  total;         /* total required buffer size in bytes */
++    int          extendable;    /* writable file section created with SEC_RESERVE */
+     VARARG(image,pe_image_info);/* image info for SEC_IMAGE mappings */
+     VARARG(version,version_res,ver_len);/* version resource for SEC_IMAGE mappings */
+     VARARG(name,unicode_str,name_len);  /* filename for SEC_IMAGE mappings */
+@@ -1921,6 +1922,7 @@ enum server_fd_type
+ @REQ(map_view)
+     obj_handle_t mapping;       /* file mapping handle */
+     unsigned int access;        /* wanted access rights */
++    int          reserve;       /* reserve address space past the file */
+     client_ptr_t base;          /* view base address (page-aligned) */
+     mem_size_t   size;          /* view size */
+     file_pos_t   start;         /* start offset in mapping */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 986e89feaf01596d1c889536c01074bfd1d27704..86335e5b6d6a220fb38ad42c2b8a9d809e06fd5a 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1111,6 +1111,7 @@ C_ASSERT( offsetof(struct get_mapping_info_reply, shared_file) == 20 );
+ C_ASSERT( offsetof(struct get_mapping_info_reply, name_len) == 24 );
+ C_ASSERT( offsetof(struct get_mapping_info_reply, ver_len) == 28 );
+ C_ASSERT( offsetof(struct get_mapping_info_reply, total) == 32 );
++C_ASSERT( offsetof(struct get_mapping_info_reply, extendable) == 36 );
+ C_ASSERT( sizeof(struct get_mapping_info_reply) == 40 );
+ C_ASSERT( offsetof(struct get_image_map_address_request, handle) == 12 );
+ C_ASSERT( sizeof(struct get_image_map_address_request) == 16 );
+@@ -1118,6 +1119,7 @@ C_ASSERT( offsetof(struct get_image_map_address_reply, addr) == 8 );
+ C_ASSERT( sizeof(struct get_image_map_address_reply) == 16 );
+ C_ASSERT( offsetof(struct map_view_request, mapping) == 12 );
+ C_ASSERT( offsetof(struct map_view_request, access) == 16 );
++C_ASSERT( offsetof(struct map_view_request, reserve) == 20 );
+ C_ASSERT( offsetof(struct map_view_request, base) == 24 );
+ C_ASSERT( offsetof(struct map_view_request, size) == 32 );
+ C_ASSERT( offsetof(struct map_view_request, start) == 40 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index edbf44a571848a9dfd2f10366899fce2010b7f72..c51908c94400c533d26cb00db677691d3eaa5090 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -910,6 +910,7 @@ static void dump_get_mapping_info_reply( const struct get_mapping_info_reply *re
+     fprintf( stderr, ", name_len=%u", req->name_len );
+     fprintf( stderr, ", ver_len=%u", req->ver_len );
+     fprintf( stderr, ", total=%u", req->total );
++    fprintf( stderr, ", extendable=%d", req->extendable );
+     dump_varargs_pe_image_info( ", image=", cur_size );
+     dump_varargs_version_res( ", version=", min( cur_size, req->ver_len ));
+     dump_varargs_unicode_str( ", name=", min( cur_size, req->name_len ));
+@@ -930,6 +931,7 @@ static void dump_map_view_request( const struct map_view_request *req )
+ {
+     fprintf( stderr, " mapping=%04x", req->mapping );
+     fprintf( stderr, ", access=%08x", req->access );
++    fprintf( stderr, ", reserve=%d", req->reserve );
+     dump_uint64( ", base=", &req->base );
+     dump_uint64( ", size=", &req->size );
+     dump_uint64( ", start=", &req->start );

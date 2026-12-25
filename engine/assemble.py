@@ -40,7 +40,8 @@ include/fibersapi.h include/ddk/d3dkmthk.h include/appmodel.h include/msvcrt/str
 dlls/kernel32/heap.c dlls/kernel32/kernel32.spec dlls/kernelbase/ dlls/d3d12core/ include/d3d12.idl
 dlls/dxgi/adapter.c""".split()
 MAC_TREE = "2c90a5887734985e17a13feed53ba1d180046405"
-POE_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
+DISPLAY_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
+POE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -143,6 +144,9 @@ def assemble(src, cache, mirror=None, offline=False):
     require(tree == MAC_TREE, "Unexpected integrated Mac source tree " + tree)
     print("Mac base", tree, flush=True)
     git("apply", "--index", Path(__file__).resolve().with_name("poe2.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == DISPLAY_TREE, "Unexpected display and synchronization tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("file-reserve.patch"))
     tree = git("write-tree").decode().strip()
     require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
     print("PoE 2", tree, flush=True)

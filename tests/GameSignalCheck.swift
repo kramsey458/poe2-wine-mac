@@ -39,10 +39,19 @@ struct GameSignalCheck {
         var installed = GameSignal(at: url, newInstallation: true)
         installed.poll()
         precondition(installed.ready && installed.enteredArea)
-        let burst = String(repeating: "patch complete\n", count: 50000) + dx + scene
+        let caches = "[LMDB] Database 'Pipelines' Size = 4.0 KB MaxSize = 100.00 GB\n"
+            + "[LMDB] Database 'Shaders' Size = 124.0 KB MaxSize = 100.00 GB\n"
+        let burst = String(repeating: "patch complete\n", count: 50000)
+            + caches + "[STREAMLINE][DLSS] Enabled: true\n" + dx + scene
         try Data(burst.utf8).write(to: url, options: .atomic)
         signal.poll()
         precondition(signal.ready && signal.enteredArea)
-        print("Fresh DX12 scenes, install handoff, incomplete lines, bursts and rotation passed.")
+        precondition(signal.reportsDLSS)
+        precondition(signal.cacheSummary == "Game opened shader cache (124.0 KB) and pipeline cache (4.0 KB).")
+        try Data("Failed to open LMDB environment at sensitive-folder.\n".utf8).write(to: url, options: .atomic)
+        signal.poll()
+        precondition(!signal.reportsDLSS && signal.cacheSummary.contains("failure"))
+        precondition(!signal.cacheSummary.contains("sensitive") && !signal.cacheSummary.contains("124.0"))
+        print("Fresh DX12 scenes, handoff, cache metrics, incomplete lines, bursts and rotation passed.")
     }
 }
