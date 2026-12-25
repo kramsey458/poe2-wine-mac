@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -11,7 +12,9 @@ import os
 from pathlib import Path
 import plistlib
 import pwd
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,11 +27,12 @@ import client
 import graphics
 import receipt
 from build import check_host
-from assemble import require
+from assemble import POE_TREE, require
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 BASE = HOME / "Library/Application Support/PoE Wine"
+RELEASES = BASE / "Releases"
 APP = HOME / "Applications/PoE 2 Wine.app"
 BINARY = Path("Contents/MacOS/PoEWine")
 TOOLCHAIN = ["/usr/bin/xcrun", "swiftc", "-swift-version", "6", "-target",
@@ -55,8 +59,8 @@ def inputs(args):
     return lib, Path(info["game"]).resolve(), args.size or info["size"]
 
 
-def runtime(engine):
-    files = receipt.verify_build(engine)["files"].copy()
+def runtime(engine, *, installed=False):
+    files = receipt.verify_build(engine, installed=installed)["files"].copy()
     lib = engine / "lib"
     graphics.verify(lib, original=False)
     for name, digest in graphics.BRIDGES.items():
@@ -79,7 +83,7 @@ def application(app, engine):
     for name in ("LICENSE", "NOTICE.md", "README.md"):
         shutil.copyfile(SOURCE / name, resources / name)
     subprocess.run([*TOOLCHAIN, "-O", *sorted((SOURCE / "launcher").glob("*.swift")), "-o", binary], check=True)
-    info = dict(CFBundleName="PoE 2 Wine", CFBundleDisplayName="PoE 2 Wine",
+    info = dict(CFBundleName="PoE 2 Wine", CFBundleDisplayName="PoE 2 Wine", PoEWineEngine=engine.name,
                 CFBundleExecutable=binary.name, CFBundleIdentifier="org.poe2-wine-mac.launcher",
                 CFBundlePackageType="APPL", LSMinimumSystemVersion="26.0", LSUIElement=True,
                 CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION, NSHighResolutionCapable=True)
@@ -105,36 +109,172 @@ def publish(source, dest, swap=False):
         raise OSError(code, os.strerror(code), str(dest))
 
 
-def refresh():
-    """A launcher-only update must leave the Windows drive and engine untouched."""
-    require(BASE.is_dir() and not running_game(), "Close the game before updating the launcher.")
-    verify_app(APP)
-    with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".poe-") as bundle:
-        candidate = Path(bundle) / APP.name
-        application(candidate, BASE / "Engine")
-        manifest = Path("Contents/Resources/Runtime.json")
-        require((candidate / manifest).read_bytes() == (APP / manifest).read_bytes(),
-                "This update requires the same engine. No files were replaced.")
-        subprocess.run([candidate / BINARY, "--check"], check=True)
-        with (BASE / "launch.lock").open("rb") as lock:
+def active(app):
+    verify_app(app)
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    name = info.get("PoEWineEngine", "Engine")  # First release used a fixed name.
+    version = info.get("CFBundleShortVersionString", "")
+    require(info.get("CFBundleIdentifier") == "org.poe2-wine-mac.launcher" and
+            re.fullmatch(r"Engine(-[0-9a-f]{16})?", name) and re.fullmatch(r"\d+\.\d+\.\d+", version),
+            "Unexpected launcher or engine name.")
+    engine = BASE / name
+    require(engine.resolve() == engine, "Use the original engine folder.")
+    expected = json.loads((app / "Contents/Resources/Runtime.json").read_bytes())
+    require(runtime(engine, installed=True) == expected, "This engine does not match its signed launcher.")
+    return engine, version
+
+
+def build_engine(source, *, upgrade=False, wow64=True):
+    if source:
+        engine = source.resolve()
+    else:
+        key = "poe-wine-build"
+        if upgrade:
+            key += "-" + POE_TREE[:12] + ("" if wow64 else "-x64")
+        work = HOME / key
+        engine = work / "engine"
+        if not work.exists():
+            args = [] if wow64 else ["--win64-only"]
+            subprocess.run(["/usr/bin/python3", "-IB", SOURCE / "engine/build.py", work, *args], check=True)
+        else:
+            require((engine / receipt.NAME).is_file(),
+                    "A build folder already exists. Supply --wine with a completed build or move the unfinished build aside.")
+            print("Using the local build in", work, flush=True)
+    require(engine.resolve() == engine and not (engine / "lib/external").exists(),
+            "Use a local Wine build before adding graphics files.")
+    return engine, receipt.verify_build(engine)
+
+
+def copy_engine(engine, dest):
+    if engine.stat().st_dev == dest.parent.stat().st_dev:
+        subprocess.run(["/bin/cp", "-cR", engine, dest], check=True)
+    else:
+        shutil.copytree(engine, dest, symlinks=True)
+
+
+@contextmanager
+def idle(current):
+    """Share the app's lock, both before a build and at activation."""
+    fd = os.open(BASE / "launch.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as lock:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(), "Expected a local session lock.")
+        try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            archive = BASE / "Releases"
-            require(archive.resolve() == archive, "Expected a local releases folder.")
-            archive.mkdir(exist_ok=True)
-            info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
-            version = info["CFBundleShortVersionString"]
-            require(version and all(c.isdigit() or c == "." for c in version), "Unexpected launcher version.")
-            backup = archive / f"PoE-Wine-{version}-{uuid.uuid4().hex[:10]}.zip"
-            subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", APP, backup], check=True)
-            subprocess.run(["/usr/bin/unzip", "-tq", backup], check=True)
+        except BlockingIOError:
+            raise SystemExit("Close the launcher, game and companion settings before updating.") from None
+        require(current == active(APP), "The launcher changed during setup. Check the current version.")
+        # Never stop a Wine process or a script that has unsaved work.
+        engine = current[0]
+        lib = engine / "lib"
+        env = dict(HOME=str(BASE / "Home"), PATH="/usr/bin:/bin", WINEPREFIX=str(BASE / "Prefix"),
+                   TMPDIR=str(BASE / "Home/Temp") + "/", WINEMSYNC="1",
+                   DYLD_FALLBACK_LIBRARY_PATH=f"{lib}:{lib}/external:/usr/lib")
+        try:
+            subprocess.run([engine / "bin/wineserver", "-w"], cwd=BASE, check=True, timeout=10, env=env)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("Close the remaining Wine applications before updating.") from None
+        yield
+
+
+def previous_app(current, app):
+    record = RELEASES / (current[0].name + ".rollback")
+    require(record.is_file() and record.resolve() == record and record.stat().st_size < 512,
+            "No previous app and engine pair is available for this installation.")
+    entry = record.read_text().strip().split()
+    require(len(entry) == 2 and re.fullmatch(r"PoE-Wine-\d+\.\d+\.\d+-[0-9a-f]{10}\.zip", entry[0]),
+            "Invalid rollback record.")
+    archive = RELEASES / entry[0]
+    require(archive.resolve() == archive and archive.is_file() and archive.stat().st_size <= 32 << 20 and
+            hashlib.sha256(archive.read_bytes()).hexdigest() == entry[1], "The saved launcher changed.")
+    subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, app.parent], check=True)
+    require(active(app)[0] != current[0], "The previous app uses the current engine.")
+
+
+def activate(candidate, current):
+    target = active(candidate)
+    subprocess.run([candidate / BINARY, "--check"], check=True)
+    with idle(current), tempfile.TemporaryDirectory(dir=RELEASES) as folder:
+        require(target == active(candidate), "The candidate changed during setup.")
+        backup = RELEASES / f"PoE-Wine-{current[1]}-{uuid.uuid4().hex[:10]}.zip"
+        staged = Path(folder) / backup.name
+        subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", APP, staged], check=True)
+        subprocess.run(["/usr/bin/unzip", "-tq", staged], check=True)
+        publish(staged, backup)
+        if target[0] != current[0]:
+            # Prepare the reverse link for the incoming engine before the single
+            # commit point. App-only refreshes keep the last engine rollback.
+            record = Path(folder) / "rollback"
+            record.write_text(f"{backup.name} {hashlib.sha256(backup.read_bytes()).hexdigest()}\n")
+            os.replace(record, RELEASES / (target[0].name + ".rollback"))
+        publish(candidate, APP, swap=True)
+        try:
+            require(active(APP) == target, "Activation check failed.")
+        except BaseException:
             publish(candidate, APP, swap=True)
-            try:
-                verify_app(APP)
-            except BaseException:
-                publish(candidate, APP, swap=True)
-                raise
-            print("Previous launcher saved in", backup)
-    print("Installed launcher", VERSION)
+            raise
+        print("Previous launcher saved in", backup)
+    print("Installed launcher", target[1], "with", target[0].name)
+
+
+def update(args):
+    # Upgrade only this profile. Unlike a fresh import, the updater neither
+    # reads nor copies a game installation. The app lock and Wine server wait
+    # above protect the entire prefix, even when a script outlives the launcher.
+    require(BASE.is_dir() and BASE.stat().st_uid == os.getuid() and not BASE.stat().st_mode & 0o022,
+            "Expected a local profile owned by you.")
+    current = active(APP)
+    engine, _ = current
+    require(RELEASES.resolve() == RELEASES, "Expected a local releases folder.")
+    RELEASES.mkdir(exist_ok=True)
+    old = receipt.verify_build(engine, installed=True)
+    if args.refresh_launcher:
+        require(old["tree"] == POE_TREE, "This launcher needs the new Wine engine. Use Update.command.")
+    if args.update_engine and old["tree"] == POE_TREE and current[1] == VERSION:
+        print("Already installed", VERSION, "with", engine.name)
+        return
+    with idle(current):
+        pass  # Release the lock during the build. Activation rechecks it.
+    with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".poe-") as folder, \
+         tempfile.TemporaryDirectory(dir=BASE, prefix=".engine-") as temp:
+        app = Path(folder) / APP.name
+        if args.rollback:
+            previous_app(current, app)
+            activate(app, current)
+            return
+        staged = Path(temp) / "Engine"
+        if args.update_engine and old["tree"] != POE_TREE:
+            source, build = build_engine(args.wine, upgrade=True, wow64=old["wow64"])
+            require(build["wow64"] == old["wow64"], "Keep the original Wine architecture for this profile.")
+            copy_engine(source, staged)
+            graphics.stage(engine / "lib", staged, original=False)
+            # Wine compares the whole-second wine.inf time across upgrades.
+            inf = staged / "share/wine/wine.inf"
+            require(inf.resolve() == inf and inf.is_file(), "Missing Wine setup file.")
+            used = {int(f.stat().st_mtime) for f in BASE.glob("Engine*/share/wine/wine.inf") if f.is_file()}
+            stamp = BASE / "Prefix/.update-timestamp"
+            if stamp.is_file() and stamp.resolve() == stamp and stamp.stat().st_size < 64:
+                value = stamp.read_bytes().strip()
+                if value.isdigit():
+                    used.add(int(value))
+            if int(inf.stat().st_mtime) in used:
+                newer = max(used) + 1
+                os.utime(inf, (newer, newer))
+            engine = BASE / ("Engine-" + uuid.uuid4().hex[:16])
+        else:
+            require(not args.wine, "That Wine revision is already installed. Use --refresh-launcher for app changes.")
+        try:
+            if engine != current[0]:
+                publish(staged, engine)
+            application(app, engine)
+            activate(app, current)
+        except BaseException:
+            # A racing update or an interruption after commit must never
+            # delete an engine selected by an installed or archived app.
+            if engine != current[0] and not staged.exists() and active(APP) == current and \
+                    not (RELEASES / (engine.name + ".rollback")).exists():
+                publish(engine, staged)
+            raise
 
 
 def install(args):
@@ -146,20 +286,8 @@ def install(args):
         require((game / "Content.ggpk").stat().st_dev == BASE.parent.stat().st_dev,
                 "Choose a game on the same APFS volume as your home folder or use the Windows installer.")
     graphics.verify(apple, original=True)
-    if args.wine:
-        engine = args.wine.resolve()
-    else:
-        work = HOME / "poe-wine-build"
-        engine = work / "engine"
-        if not work.exists():
-            subprocess.run(["/usr/bin/python3", "-IB", SOURCE / "engine/build.py", work], check=True)
-        else:
-            require((engine / receipt.NAME).is_file(),
-                    "A previous build folder exists. Supply --wine with a completed build or move the unfinished build aside.")
-            print("Using the existing local build in", work, flush=True)
-    build = receipt.verify_build(engine)
+    engine, build = build_engine(args.wine)
     require(build["wow64"] or mode == "import", "The standalone installer requires the standard dual-architecture build.")
-    require(not (engine / "lib/external").exists(), "Use an original build before adding graphics files.")
     require(not running_game(), "Close the game and its patcher before importing files.")
     width, height = map(int, size.split("x"))
     print("Staging a new local profile…", flush=True)
@@ -169,10 +297,7 @@ def install(args):
         client.profile(profile, pwd.getpwuid(os.getuid()).pw_name, width, height)
         client.import_client(game, profile / "Prefix/drive_c")
         copied = profile / "Engine"
-        if engine.stat().st_dev == profile.stat().st_dev:
-            subprocess.run(["/bin/cp", "-cR", engine, copied], check=True)
-        else:
-            shutil.copytree(engine, copied, symlinks=True)
+        copy_engine(engine, copied)
         graphics.stage(apple, copied)
         with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".poe-") as bundle:
             app = Path(bundle) / APP.name
@@ -186,7 +311,7 @@ def running_game():
     names = subprocess.check_output(["/bin/ps", "-xww", "-o", "comm="])
     return any(line.replace(b"\\", b"/").strip().rsplit(b"/", 1)[-1].lower() in
                {b"pathofexile.exe", b"pathofexile_x64.exe", b"pathofexile2installer.exe", b"pathofexile2.exe",
-                b"pathofexile.tmp", b"pathofexile_x64.tmp",
+                b"pathofexile.tmp", b"pathofexile_x64.tmp", b"client.exe",
                 b"pathofexilesteam.exe", b"pathofexile_x64steam.exe"} for line in names.splitlines())
 
 
@@ -199,19 +324,20 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Verify the current installation without running Wine")
     mode.add_argument("--refresh-launcher", action="store_true", help="Update only the app, preserving the previous build")
+    mode.add_argument("--update-engine", action="store_true", help="Upgrade the app and Wine together")
+    mode.add_argument("--rollback", action="store_true", help="Restore the previous local app and Wine pair")
     args = parser.parse_args()
     os.umask(0o077)
     check_host()
     for dest in (BASE, APP):
         require(dest.resolve() == dest, "Expected a local, unlinked destination.")
-    if args.check or args.refresh_launcher:
-        require(not any((args.wine, args.apple_lib, args.game, args.size)), "Do not mix install and verification options.")
-    if args.refresh_launcher:
-        refresh()
-        return
-    if args.check:
-        verify_app(APP)
-        runtime(BASE / "Engine")
+    if args.check or args.refresh_launcher or args.rollback or args.update_engine:
+        require(not any((args.apple_lib, args.game, args.size)) and (args.update_engine or not args.wine),
+                "Do not mix setup inputs with a check or update.")
+        if args.check:
+            active(APP)
+        else:
+            update(args)
         subprocess.run([APP / BINARY, "--check"], check=True)
         return
     for dest in (BASE.parent, APP.parent):
@@ -227,9 +353,20 @@ def main():
         if not APP.exists():
             with tempfile.TemporaryDirectory(dir=APP.parent, prefix=".poe-") as stage:
                 app = Path(stage) / APP.name
-                application(app, BASE / "Engine")
+                # Recover a missing bundle only from an unambiguous supported build.
+                builds = []
+                for engine in BASE.glob("Engine*"):
+                    if re.fullmatch(r"Engine(-[0-9a-f]{16})?", engine.name) and engine.resolve() == engine:
+                        try:
+                            receipt.verify_build(engine)
+                            builds.append(engine)
+                        except (OSError, ValueError, SystemExit):
+                            continue
+                require(len(builds) == 1, "Restore the matching app from Releases before continuing.")
+                application(app, builds[0])
                 publish(app, APP)
-    verify_app(APP)
+    if active(APP)[1] != VERSION:
+        print("A different version is installed. Use Update.command to upgrade.")
     if not (BASE / "prepared").is_file():
         print("Initializing Wine and the local Windows drive…", flush=True)
         subprocess.run([APP / BINARY, "--prepare"], check=True)

@@ -4,6 +4,8 @@
 !/*.md
 !/LICENSE
 !/Setup.command
+!/Update.command
+!/Rollback.command
 !/engine/
 !/engine/*.py
 !/engine/*.patch

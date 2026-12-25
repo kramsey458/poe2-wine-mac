@@ -27,7 +27,7 @@ The initial window size is written once. Subsequent graphics changes belong to t
 ## What is installed
 
 - `~/Applications/PoE 2 Wine.app` contains the Mac launcher, a local manifest and documentation.
-- `~/Library/Application Support/PoE Wine/Engine` holds the Wine build, the local Apple components and their notices.
+- `~/Library/Application Support/PoE Wine/Engine` holds the first Wine build, local Apple components and their notices. Updates use separate `Engine-…` directories next to it. Keep the previous engine to allow rollback.
 - `Prefix/drive_c` contains the Windows drive. `Home/Documents` stores game settings for this profile. Wine maps its own Documents folder there.
 - `Logs/Session.log` captures the launch stages of the most recent session. `Logs/Game.log` contains Wine output. Avoid posting raw logs, screenshots of sign-in or game configuration files. They may expose personal data.
 - `Companions.json` only exists after you save tool choices. No optional tool is installed automatically.
@@ -50,9 +50,25 @@ Close the game before opening another profile. If a patch takes over from the cl
 
 If the first launch fails, try holding Shift during startup. If initialization was interrupted after setup created the profile, reopen Setup.command with no arguments. Existing game data and settings are preserved. If a build stopped before an engine was produced, look at the last build log in the build directory. Move the incomplete folder aside before starting over.
 
-## Update just the app
+## Updating and rolling back
 
-With the game closed, run `./Setup.command --refresh-launcher` from the new source checkout. This checks the new launcher against the existing engine, saves a local zip of the previous app in `Releases` under the profile and swaps in the new app. It rejects a different engine. The game, preferences, optional tools and Wine installation are preserved.
+With the game, companion tools and launcher closed, open **Update.command** in the new source checkout. Setup verifies the existing installation, builds the required Wine revision with the same architecture, and reuses your already verified Apple 4.0 beta 4 components. It checks the replacement launcher before switching it into place. Running Update again with the same release and Wine revision leaves the previous engine available.
+
+Open **Rollback.command** to return to the preceding app and Wine engine. Running it a second time returns to the engine you just left. Both directions verify the saved app, its signature and its matching engine. An update that changes only the app saves an archive and keeps the last engine rollback. The single Windows drive, installed game, preferences, caches and tools are shared across these updates. Rollback does not undo a game patch, reset settings or restore registry data. Back up valuable local files before an upgrade.
+
+Use these commands for a source build or diagnostics. Each runs separately.
+
+```sh
+./Update.command --wine "$BUILD/engine"  # optional, use a completed local build
+./Setup.command --check
+./Rollback.command
+```
+
+For changes to the launcher alone, use `./Setup.command --refresh-launcher`. This requires the corresponding Wine revision. The installer keeps verified launcher archives and rollback records in `Releases` inside the support folder. There is no game or Apple runtime in those archives. If an app bundle is missing, Setup can rebuild it from a single matching engine. If verification fails, keep the old engine and archives in place and check the reported error before changing them.
+
+### Shader and pipeline caches
+
+After the first DX12 swap chain, look in `Logs/Session.log` for the cache sizes reported by the client. A new database can start at just 4 KB. Check subsequent launches for reuse. An unavailable size means that the startup log did not provide both numbers at that point. See [the Wine change and its limits](FileViews.md). Extra disk permissions are unnecessary for this fix.
 
 ## Remove
 

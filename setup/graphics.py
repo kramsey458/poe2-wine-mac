@@ -65,18 +65,19 @@ def verify(lib, original):
             raise ValueError("Unexpected Unix bridge for " + name)
 
 
-def stage(lib, engine):
-    verify(lib, original=True)
+def stage(lib, engine, *, original=True):
+    verify(lib, original=original)
     target = engine / "lib"
     if any(item.resolve() != item for item in (target, target / "wine/x86_64-windows", target / "wine/x86_64-unix")):
         raise ValueError("Expected a local Wine build")
     (target / "external").mkdir()
     for name in NOTICES:
-        shutil.copyfile(lib.parent.parent / name, target / "external" / name)
+        notices = lib.parent.parent if original else lib / "external"
+        shutil.copyfile(notices / name, target / "external" / name)
     for name in SIGNED:
         subprocess.run(["/usr/bin/ditto", lib / "external" / name, target / "external" / name], check=True)
     for name in BRIDGES:
-        source_name = "nvngx-on-metalfx" if name == "nvngx" else name
+        source_name = "nvngx-on-metalfx" if original and name == "nvngx" else name
         dest = target / f"wine/x86_64-windows/{name}.dll"
         if dest.is_symlink() or dest.exists() != (name not in ("nvapi64", "nvngx")):
             raise ValueError("Unexpected Wine component " + name)

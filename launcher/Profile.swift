@@ -5,7 +5,12 @@ import Foundation
 struct Profile {
     let base = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/PoE Wine")
-    var engine: URL { base.appendingPathComponent("Engine") }
+    // Each signed launcher selects exactly one build. A single atomic
+    // bundle exchange also switches Wine without moving the Windows drive.
+    var engine: URL {
+        let name = Bundle.main.object(forInfoDictionaryKey: "PoEWineEngine") as? String ?? "Engine"
+        return base.appendingPathComponent(name)
+    }
     var prefix: URL { base.appendingPathComponent("Prefix") }
     var drive: URL { prefix.appendingPathComponent("drive_c") }
     var home: URL { base.appendingPathComponent("Home") }
@@ -35,6 +40,10 @@ struct Profile {
     }
 
     func validate(preparing: Bool) throws {
+        guard engine.deletingLastPathComponent().path == base.path,
+              engine.lastPathComponent.wholeMatch(of: /Engine(-[0-9a-f]{16})?/) != nil else {
+            throw CompanionError("Unknown Wine build. Check the signed app.")
+        }
         for item in [engine, prefix, drive, home, logs, home.appendingPathComponent("Temp")] {
             var state = stat()
             guard lstat(item.path, &state) == 0, state.st_mode & S_IFMT == S_IFDIR,

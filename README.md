@@ -1,6 +1,6 @@
 # PoE 2 Wine for Mac
 
-**Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
+**0.2.0 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
 
 This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The source does not include a Windows client, an Apple graphics runtime or a prebuilt app.
 
@@ -16,11 +16,13 @@ After setup a regular click starts the game. Hold **Option** at launch to choose
 
 On a Mac where Finder does not run scripts downloaded from the internet, review the source and follow the [command-line instructions](docs/Setup.md). The local app gets an ad hoc signature from your Mac. It is not a notarized binary download.
 
+Already have 0.1.0? Quit the game and open **Update.command** from this checkout. Open **Rollback.command** to return to the last engine. [How updates and rollback work](docs/Setup.md#updating-and-rolling-back).
+
 ## Scope of this preview
 
 The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official installer separately reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
 
-**Known issue** · The client can report an access error for its shader and pipeline databases. Do not grant extra disk access as a workaround. The symptom matches [Wine issue 339](https://github.com/ValveSoftware/wine/issues/339).
+Version 0.2.0 adds [file-backed memory reservations](docs/FileViews.md) for the game’s shader and pipeline databases. On a previous engine both could fail to open with “Access denied” even in a writable folder. The launcher records the sizes the game reports in `Logs/Session.log`. Hold **Shift** to disable this change for one launch. A working cache can save work on repeat visits. It does not guarantee higher sustained FPS.
 
 ## How it fits together
 
@@ -61,6 +63,7 @@ Wine can avoid repeating work for a stable window. A layout becomes reusable onl
 | --- | --- |
 | `POE_WINE_SURFACE` | Reuse confirmed layout for the game window for at most 125 ms |
 | `POE_WINE_WAITS` | Use the direct wait path |
+| `POE_WINE_FILE_RESERVE` | Support reserved file views that commit pages as the game cache grows |
 | `POE_WINE_TRACE` | Count Metal display intervals and report drawable timings |
 | `POE_WINE_TWO` | Request two drawables on the game layer when tracing or layout reuse is enabled |
 
