@@ -29,7 +29,7 @@ import receipt
 from build import check_host
 from assemble import POE_TREE, require
 
-VERSION = "0.2.0"
+VERSION = receipt.RELEASE
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 BASE = HOME / "Library/Application Support/PoE Wine"
 RELEASES = BASE / "Releases"

@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -51,24 +50,7 @@ struct Profile {
                 throw CompanionError("Check the local PoE Wine folder. Missing \(item.lastPathComponent).")
             }
         }
-        guard let manifest = Bundle.main.url(forResource: "Runtime", withExtension: "json") else {
-            throw CompanionError("Missing engine manifest. Rebuild the launcher.")
-        }
-        let entries = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: manifest))
-        guard entries["bin/wine"] != nil, entries["lib/external/libd3dshared.dylib"] != nil else {
-            throw CompanionError("Incomplete engine manifest.")
-        }
-        for (path, hash) in entries {
-            let file = engine.appendingPathComponent(path)
-            var info = stat()
-            guard file.resolvingSymlinksInPath().path == file.path,
-                  lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_size > 0, info.st_size <= 256 << 20,
-                  let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                  SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == hash else {
-                throw CompanionError("The engine changed at \(file.lastPathComponent). Check your local build.")
-            }
-        }
+        try WineClient.verifyRuntime(in: engine, requiring: ["lib/external/libd3dshared.dylib"])
         let docs = drive.appendingPathComponent("users/\(NSUserName())/Documents")
         guard docs.resolvingSymlinksInPath().path == home.appendingPathComponent("Documents").path else {
             throw CompanionError("Wine's Documents folder must point to this profile.")

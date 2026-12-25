@@ -57,7 +57,9 @@ final class Session {
     private func waitForPrefix() async throws {
         activity = "Waiting for Wine to close. Finish any prompts in the game or your tools."
         let waiter = try run(["-w"], log: "Wait", server: true)
-        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        // The game can spend 30 seconds exiting after its window closes.
+        // Include the server's own idle timeout before reporting a live tool.
+        let deadline = ProcessInfo.processInfo.systemUptime + 45
         while waiter.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
             try await Task.sleep(for: .milliseconds(250))
         }
@@ -119,13 +121,14 @@ final class Session {
         return nil
     }
 
-    func play(_ library: ScriptLibrary, trace: Bool, conservative: Bool, installOnly: Bool) async throws {
+    func play(_ library: ScriptLibrary, trace: Bool, conservative: Bool, installOnly: Bool,
+              gameSpace: Bool, twoSlots: Bool) async throws {
         let newInstall = profile.client() == nil
         let metal4 = !conservative && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
         let fast = conservative ? "0" : "1"
         let env = [
             "POE_WINE_SURFACE": fast, "POE_WINE_WAITS": fast, "POE_WINE_FILE_RESERVE": fast,
-            "POE_WINE_TRACE": trace ? "1" : "0", "POE_WINE_TWO": "0",
+            "POE_WINE_TRACE": trace ? "1" : "0", "POE_WINE_TWO": twoSlots && !conservative ? "1" : "0",
             "D3DM_MTL4": metal4 ? "1" : "0", "D3DM_ENABLE_METALFX": fast,
         ]
         companions.prepare(library, note: note)
@@ -142,7 +145,25 @@ final class Session {
                                 newInstallation: newInstall && inherited != nil)
         activity = "Path of Exile 2 is starting or installing a game update."
         note("Starting the standalone client. Metal 4 requested \(metal4). Trace \(trace).")
-        var game = try inherited ?? WineClient(run([profile.windows(exe)], log: "Game", in: root, env: env))
+        if twoSlots && !conservative { note("Requesting two Metal drawables.") }
+        let useGameSpace = gameSpace && !conservative && !newInstall && !installOnly
+        var game: WineClient
+        if let inherited {
+            game = inherited
+        } else if useGameSpace {
+            note("Requesting Game Space through Launch Services.")
+            let executable = try profile.windows(exe)
+            try Self.output(profile.logs.appendingPathComponent("Game.log")).close()
+            game = try await WineClient.openGame(engine: profile.engine, executable: executable, directory: root,
+                                                 environment: profile.environment.merging(env) { _, value in value })
+        } else {
+            game = try WineClient(run([profile.windows(exe)], log: "Game", in: root, env: env))
+        }
+        defer {
+            if trace, let result = PresentationSummary.read(profile.logs.appendingPathComponent("Game.log")) {
+                note(result.logLine)
+            }
+        }
         var logged = false
         while true {
             while game.isRunning {
@@ -159,13 +180,14 @@ final class Session {
                 activity = "Path of Exile 2 is running."
                 note(signal.enteredArea ? "Game area ready." : "Client scene detected.")
                 companions.start(library, game: game, note: note) { cmd in
-                    try run(cmd.arguments, log: "Tool-\(cmd.id)", in: cmd.directory)
+                    try run(cmd.arguments, log: "Tool-\(cmd.id)", in: cmd.directory,
+                            env: useGameSpace ? ["POE_WINE_AUXILIARY": "1"] : [:])
                 }
             }
             await game.wait()
             signal.poll()
             if let status = game.exitStatus { note("Client exited with status \(status).") }
-            else { note("Replacement client closed.") }
+            else { note("Client closed.") }
             let successor = signal.ready ? try WineClient.find(in: profile.engine)
                                          : try await WineClient.successor(in: profile.engine)
             guard let next = successor else { break }
@@ -175,14 +197,14 @@ final class Session {
 
         // Ask only this profile to close normally. A script can veto exit.
         if signal.ready && companions.activeCount > 0 && (try? profile.hasClient()) == false {
-            let end = try run(["wineboot.exe", "-e"], log: "CloseTools")
+            let end = try run(["wineboot.exe", "-e", "-s"], log: "CloseTools")
             let deadline = ProcessInfo.processInfo.systemUptime + 12
             while end.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
                 try await Task.sleep(for: .milliseconds(250))
             }
         }
         try await waitForPrefix()
-        if let status = game.exitStatus, status != 0 && !signal.ready {
+        if !signal.ready && (useGameSpace || (game.exitStatus ?? 0) != 0) {
             throw CompanionError("The client stopped before the first scene. Check Game.log and try Shift-launch for compatibility settings.")
         }
     }

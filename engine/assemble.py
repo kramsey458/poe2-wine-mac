@@ -41,7 +41,9 @@ dlls/kernel32/heap.c dlls/kernel32/kernel32.spec dlls/kernelbase/ dlls/d3d12core
 dlls/dxgi/adapter.c""".split()
 MAC_TREE = "2c90a5887734985e17a13feed53ba1d180046405"
 DISPLAY_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
-POE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
+CACHE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
+DNS_TREE = "2298345258aa92b7a923d0229c3eefe4384924d2"
+POE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -147,6 +149,12 @@ def assemble(src, cache, mirror=None, offline=False):
     tree = git("write-tree").decode().strip()
     require(tree == DISPLAY_TREE, "Unexpected display and synchronization tree " + tree)
     git("apply", "--index", Path(__file__).resolve().with_name("file-reserve.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == CACHE_TREE, "Unexpected file mapping tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("lazy-dns.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == DNS_TREE, "Unexpected DNS source tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("game-space.patch"))
     tree = git("write-tree").decode().strip()
     require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
     print("PoE 2", tree, flush=True)

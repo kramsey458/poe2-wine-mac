@@ -3,8 +3,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-final class CompanionControls: NSObject, NSWindowDelegate {
+final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
     let library: ScriptLibrary
+    private static let gameSpaceKey = "RequestGameSpace"
+    private static let lowLatencyKey = "ShorterMetalQueue"
+    private static let recordTimingsKey = "RecordFrameTimings"
+    var gameSpace: Bool { UserDefaults.standard.bool(forKey: Self.gameSpaceKey) }
+    var lowLatency: Bool { UserDefaults.standard.bool(forKey: Self.lowLatencyKey) }
+    var recordTimings: Bool { UserDefaults.standard.bool(forKey: Self.recordTimingsKey) }
     private let title: String
     private let required: String
     private var item: NSStatusItem?
@@ -30,8 +36,38 @@ final class CompanionControls: NSObject, NSWindowDelegate {
         menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(withTitle: "Companions…", action: #selector(show), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open logs", action: #selector(logs), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Next game launch"))
+        func option(_ name: String, key: String, tip: String) {
+            let entry = menu.addItem(withTitle: name, action: #selector(toggleOption(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = key
+            entry.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
+            entry.toolTip = tip
+        }
+        option("Request Full Screen & Game Mode", key: Self.gameSpaceKey,
+               tip: "Request a full-screen Space at each launch. macOS decides whether to enable Game Mode. Hold Shift at launch to skip once.")
+        option("Shorter Metal Queue", key: Self.lowLatencyKey,
+               tip: "Request two Metal drawables. This can reduce the time frames spend in the queue, but may lower FPS.")
+        option("Record Frame Timings", key: Self.recordTimingsKey,
+               tip: "Save Metal display timings to Game.log. Reopen this menu to see the latest measurements.")
+        menu.delegate = self
         icon.menu = menu
         item = icon
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.propertiesToUpdate.contains(.propertyItemTitle), let heading = menu.items.first else { return }
+        let summary = PresentationSummary.read(library.root.appendingPathComponent("Logs/Game.log"))
+        heading.subtitle = summary.map { "Last measured · \($0.menuTitle)" }
+        heading.toolTip = summary?.logLine
+    }
+
+    @objc private func toggleOption(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        let enabled = !UserDefaults.standard.bool(forKey: key)
+        UserDefaults.standard.set(enabled, forKey: key)
+        sender.state = enabled ? .on : .off
     }
 
     @objc private func logs() {

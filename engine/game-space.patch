@@ -1,0 +1,213 @@
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index d3b9832551c0343e7ca0b9e002d3ab02ff72e592..10ea14eb3ca5ac7a6ade85f3b59b460a342abc31 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -88,6 +88,41 @@ static NSUInteger style_mask_for_features(const struct macdrv_window_features* w
+ }
+
+
++static BOOL game_space_enabled(void)
++{
++    const char *value = getenv("POE_WINE_GAME_SPACE");
++    return value && !strcmp(value, "1") && [[[NSBundle mainBundle] bundleIdentifier] isEqual:@"org.poe2-wine-mac.game"];
++}
++
++
++/* Only the opt-in game bundle may request a native Space. An installer,
++ * patch dialog and other Wine programs must stay in their own windows. */
++static void request_game_space(NSView *view)
++{
++    static BOOL requested;
++    if (requested || !game_space_enabled()) return;
++
++    /* Let AppKit finish ordering the first Direct3D drawable. Do not activate
++     * a background game, retry an exit, or toggle multiple swap chains. */
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++        NSWindow *window = view.window;
++        if (requested || !window || ![window isVisible] ||
++            view.bounds.size.width < 640 || view.bounds.size.height < 360) return;
++
++        requested = YES;
++        if (![NSApp isActive] || ![window isKeyWindow] || [window inLiveResize] ||
++            (window.styleMask & NSWindowStyleMaskFullScreen) ||
++            !(window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary))
++        {
++            fprintf(stderr, "[POE2] space=windowed\n");
++            return;
++        }
++        fprintf(stderr, "[POE2] space=requested\n");
++        [window toggleFullScreen:nil];
++    });
++}
++
++
+ static BOOL frame_intersects_screens(NSRect frame, NSArray* screens)
+ {
+     NSScreen* screen;
+@@ -579,6 +614,7 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+ #if defined(__x86_64__)
+         if (cache_d3dmetal_geometry && [view.layer isKindOfClass:[WineMetalLayer class]])
+             [(WineMetalLayer*)view.layer enablePoeGeometry];
++        request_game_space(view);
+ #endif
+
+         [(WineWindow*)self.window windowDidDrawContent];
+@@ -1069,6 +1105,17 @@ - (void) adjustFullScreenBehavior:(NSWindowCollectionBehavior)behavior
+                 [super toggleFullScreen:nil];
+         }
+
++        /* Only an opted-in floating tool panel may share another app's
++         * fullscreen Space. Leave ordinary script and settings windows alone. */
++        const char *companion = getenv("POE_WINE_AUXILIARY");
++        if (companion && !strcmp(companion, "1") && self.floating &&
++            !(style & (NSWindowStyleMaskResizable | NSWindowStyleMaskTitled)))
++        {
++            behavior &= ~NSWindowCollectionBehaviorManaged;
++            behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorCanJoinAllSpaces |
++                        NSWindowCollectionBehaviorCanJoinAllApplications;
++        }
++
+         if (behavior != [self collectionBehavior])
+         {
+             [self setCollectionBehavior:behavior];
+@@ -1895,7 +1942,7 @@ - (void) setFrameFromWine:(NSRect)contentRect
+                 if (needAnimationContextEndGrouping)
+                     [NSAnimationContext endGrouping];
+
+-                if (!enteringFullScreen &&
++                if (!enteringFullScreen && !(game_space_enabled() && (self.styleMask & NSWindowStyleMaskFullScreen)) &&
+                     [[NSProcessInfo processInfo] systemUptime] - enteredFullScreenTime > 1.0)
+                     nonFullscreenFrame = frame;
+
+@@ -2782,6 +2829,17 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+         [self.queue query:query timeout:0.5];
+         macdrv_release_query(query);
+
++        if (game_space_enabled())
++        {
++            /* For a standard titled window AppKit removes its title bar
++             * when constraining the animation. Pass the original outer size
++             * so that the final drawable keeps its original pixel dimensions. */
++            NSRect frame = enteringFullScreen ? nonFullscreenFrame : self.wine_fractionalFrame;
++            if (frame.size.width > 0 && frame.size.height > 0 &&
++                frame.size.width <= proposedSize.width && frame.size.height <= proposedSize.height)
++                return frame.size;
++        }
++
+         NSSize size = [self contentMaxSize];
+         if (proposedSize.width < size.width)
+             size.width = proposedSize.width;
+@@ -2854,6 +2912,11 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         enteringFullScreen = FALSE;
++        if (game_space_enabled())
++        {
++            [self windowDidResize:notification skipSizeMove:YES];
++            fprintf(stderr, "[POE2] space=entered\n");
++        }
+         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
+         if (pendingOrderOut)
+             [self doOrderOut];
+@@ -2864,6 +2927,7 @@ - (void) windowDidExitFullScreen:(NSNotification*)notification
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         exitingFullScreen = FALSE;
++        if (game_space_enabled()) fprintf(stderr, "[POE2] space=exited\n");
+         [self setFrameAndWineFrame:nonFullscreenFrame];
+         [self windowDidResize:nil];
+         if (pendingOrderOut)
+@@ -2876,6 +2940,11 @@ - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = 0;
++        if (game_space_enabled())
++        {
++            [self windowDidResize:nil skipSizeMove:YES];
++            fprintf(stderr, "[POE2] space=unavailable\n");
++        }
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -2935,7 +3004,8 @@ - (void)windowDidResize:(NSNotification *)notification skipSizeMove:(BOOL)skipSi
+                 resizingFromTop = TRUE;
+         }
+
+-        if (ignore_windowResize || exitingFullScreen) return;
++        /* Intermediate title-bar frames trigger costly guest swap-chain resets. */
++        if (ignore_windowResize || exitingFullScreen || (enteringFullScreen && game_space_enabled())) return;
+
+         if ([self preventResizing])
+         {
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index fefcc080f3de67961430ad935597f95fcf89f055..02df126d57734f10972a01eeea4e0f4871a5f1f3 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -230,9 +230,9 @@ - (void) postClientPresentation:(uint64_t)now
+             bool vsync = self.displaySyncEnabled;
+             unsigned int w = (unsigned int)drawable.texture.width, h = (unsigned int)drawable.texture.height;
+             if (!__atomic_exchange_n(&_tracedFormat, YES, __ATOMIC_RELAXED))
+-                fprintf(stderr, "[POE2] format=%lu layer=%llu framebufferOnly=%d opaque=%d edr=%d\n",
++                fprintf(stderr, "[POE2] format=%lu layer=%llu framebufferOnly=%d opaque=%d edr=%d slots=%u\n",
+                         (unsigned long)drawable.texture.pixelFormat, (unsigned long long)session,
+-                        (int)self.framebufferOnly, (int)self.opaque, (int)self.wantsExtendedDynamicRangeContent);
++                        (int)self.framebufferOnly, (int)self.opaque, (int)self.wantsExtendedDynamicRangeContent, slots);
+             [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                 record_presentation(session, w, h, shown.presentedTime, elapsed, requested, acquired, slots, vsync);
+             }];
+diff --git a/loader/main.c b/loader/main.c
+index ca55eb114e1d3339edfdbca241a54742aa5cae3e..f474eb7fd1298b4e668f74693f41cdffe8a81976 100644
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -165,6 +165,38 @@ static const char *get_self_exe(void)
+     return NULL;
+ }
+
++#if defined(__APPLE__) && defined(__x86_64__)
++/* Launch Services starts a game bundle at /, without the terminal's file
++ * descriptors. Only the dedicated bundle enters this path. Child Wine
++ * programs continue to start with the regular loader. */
++static int prepare_game(void)
++{
++    const char *dir = getenv( "POE_WINE_GAME_DIR" );
++    const char *prefix = getenv( "WINEPREFIX" );
++    struct stat st;
++    int fd, ret;
++    char path[PATH_MAX];
++
++    if (!dir || !prefix || dir[0] != '/' || prefix[0] != '/') return -1;
++    ret = snprintf( path, sizeof(path), "%s/drive_c/", prefix );
++    if (ret < 0 || ret >= sizeof(path) || strncmp( dir, path, ret ) || chdir( dir )) return -1;
++    if (!getcwd( path, sizeof(path) ) || strcmp( path, dir )) return -1;
++    ret = snprintf( path, sizeof(path), "%s/../Logs/Game.log", prefix );
++    if (ret < 0 || ret >= sizeof(path)) return -1;
++    fd = open( path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK );
++    if (fd < 0) return -1;
++    if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_uid != getuid() || st.st_nlink != 1 ||
++        dup2( fd, STDOUT_FILENO ) < 0 || dup2( fd, STDERR_FILENO ) < 0)
++    {
++        close( fd );
++        return -1;
++    }
++    if (fd > STDERR_FILENO) close( fd );
++    unsetenv( "POE_WINE_GAME_DIR" );
++    return 0;
++}
++#endif
++
+ static void *try_dlopen( const char *argv0 )
+ {
+     char *dir, *path, *p;
+@@ -178,6 +210,12 @@ static void *try_dlopen( const char *argv0 )
+ #if defined(__APPLE__) && defined(__aarch64__)
+     else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" )))
+         path = build_path( p, "ntdll.so" );
++#elif defined(__APPLE__) && defined(__x86_64__)
++    else if ((p = remove_tail( dir, "/PoE2Wine.app/Contents/MacOS" )))
++    {
++        if (prepare_game()) exit(1);
++        path = build_path( p, "ntdll.so" );
++    }
+ #endif
+     else
+         path = build_path( dir, "ntdll.so" );

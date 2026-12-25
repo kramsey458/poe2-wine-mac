@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from assemble import VERSION, assemble, fetch, require
-from receipt import record
+from receipt import GAME_APP, GAME_INFO, RELEASE, record
 
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 LIBS = ("gnutls.30", "tasn1.6", "gmp.10", "hogweed.7", "nettle.9", "SDL2-2.0.0", "freetype.6")
@@ -70,6 +71,31 @@ def bundle(install, deps, support):
             if path.startswith("@loader_path/"):
                 require((lib / Path(path).name).is_file(), "Unresolved runtime dependency " + path)
     require(tool(install / "bin/wine", "--version") == VERSION, "Unexpected Wine build")
+
+
+def game_host(install, target, env):
+    app = install / GAME_APP
+    plist = app / "Contents/Info.plist"
+    exe = app / "Contents/MacOS/wine"
+    exe.parent.mkdir(parents=True)
+    loader = target / "loader"
+    info = plistlib.loads((loader / "wine_info.plist").read_bytes())
+    info.update(GAME_INFO, CFBundleName="PoE 2 Wine Game", CFBundleDisplayName="PoE 2 Wine Game",
+                CFBundleVersion="1", CFBundleShortVersionString=RELEASE, LSSupportsGameMode=True,
+                NSHighResolutionCapable=True)
+    info.pop("LSUIElement", None)
+    info.pop("CFBundleSignature", None)
+    plist.write_bytes(plistlib.dumps(info))
+    # Relink Wine's loader with the same reserved address range and the nested
+    # app's path back to lib. Pass the plist as one linker argument even with commas.
+    subprocess.run(["/usr/bin/clang", "-arch", "x86_64", "-o", exe, loader / "main.o",
+                    "-Wl,-segalign,0x1000,-pagezero_size,0x1000",
+                    "-Wl,-sectcreate,__TEXT,__info_plist", "-Xlinker", plist,
+                    "-Wl,-no_pie,-image_base,0x200000000,-no_huge,-no_fixup_chains",
+                    "-Wl,-segalign,0x1000,-segaddr,WINE_RESERVE,0x1000",
+                    "-Wl,-headerpad_max_install_names", "-Wl,-rpath,@loader_path/../../../../.."],
+                   env=env, check=True)
+    subprocess.run(["/usr/bin/codesign", "--sign", "-", app], env=env, check=True)
 
 
 def build(work, cache, mirror, jobs, win64_only=False, offline=False):
@@ -154,6 +180,7 @@ def build(work, cache, mirror, jobs, win64_only=False, offline=False):
     run(target, "wine", "make", f"-j{jobs}", "-s")
     run(target, "wine", "make", f"-j{jobs}", "-s", "install-lib")
     bundle(install, deps, support)
+    game_host(install, target, env)
     record(install, src)
     print("Engine", install)
 

@@ -40,6 +40,16 @@ The initial window size is written once. Subsequent graphics changes belong to t
 
 This verifies the local app, Wine, the Apple graphics components and the profile without starting the game. A staged installer is reported separately. It does not authenticate the game or verify performance.
 
+## Display and timing
+
+Hold **Option** when opening the app. In the gamepad menu, look under **Next game launch**. Each switch starts off and is saved locally. To try an option once, use the corresponding flag below.
+
+- **Request Full Screen & Game Mode** (`--game-space`) opens the game with its own signed Wine app in a native macOS Space. Wine keeps the requested client resolution. A smaller window can have borders. macOS controls Game Mode. The game log confirms the Space transition with `space=entered`. A request alone does not confirm Game Mode. Use `--windowed` to skip the Space once.
+- **Shorter Metal Queue** (`--queue-2`) requests two drawables. Frames may spend less time waiting to appear, but throughput can fall. Leave it off for maximum throughput. With timing enabled, look for `slots=2` in the display reports. This is a queue limit, not a measurement of how many frames are waiting.
+- **Record Frame Timings** (`--trace`) adds presentation reports to `Game.log`. Reopen the gamepad menu for the latest summary or read `Session.log` after exit. Keep the game running beyond the first complete four-second reporting window. These timings include menus and loading. Compare the same scene and resolution, and treat drawable age as a presentation metric. It does not measure input latency.
+
+Hold **Shift** at launch or use `--compatibility` to skip both the Space and shorter queue once and request the conservative graphics and Wine settings. The preferences remain saved. The game, installer and scripts share a profile, but only the game requests a Space.
+
 To record presentation timing for one run, use
 
 ```sh

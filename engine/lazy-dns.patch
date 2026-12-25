@@ -1,0 +1,71 @@
+diff --git a/dlls/dnsapi/libresolv.c b/dlls/dnsapi/libresolv.c
+index dd9b32d00db3ded923604da81d98f2b29daeb0a3..6830beb4bd8b7459307b7d7b548dc117938a9749 100644
+--- a/dlls/dnsapi/libresolv.c
++++ b/dlls/dnsapi/libresolv.c
+@@ -332,16 +332,22 @@ static NTSTATUS get_hostinfo( void *args )
+     struct sockaddr_in *ip4;
+     struct sockaddr_in6 *ip6;
+
+-    *params->name  = 0;
++    /* The attach call asks only for the name. It stays immutable when a
++     * later query asks for the addresses of this machine. */
++    if (!*params->name && gethostname( params->name, DNS_MAX_NAME_LENGTH - 1 ))
++    {
++        *params->name = 0;
++        return map_h_errno( h_errno );
++    }
++    if (!params->cname) return ERROR_SUCCESS;
+     *params->cname = 0;
+     *params->ip4   = 0;
+     memset( params->ip6, 0, sizeof(*params->ip6) );
+
+-    if (gethostname( params->name, DNS_MAX_NAME_LENGTH )) return map_h_errno( h_errno );
+-
+     if (!getaddrinfo( params->name, NULL, &hints, &result ))
+     {
+-        if (result->ai_canonname) strcpy( params->cname, result->ai_canonname );
++        if (result->ai_canonname && strlen( result->ai_canonname ) < DNS_MAX_NAME_LENGTH)
++            strcpy( params->cname, result->ai_canonname );
+
+         next = result;
+         while (next && next->ai_family != AF_INET) next = next->ai_next;
+diff --git a/dlls/dnsapi/query.c b/dlls/dnsapi/query.c
+index 205b1348fe24c414a58e1604a1bad29e3d17b1bd..6b74c9699087f404b58831212dbf08a04bf099db 100644
+--- a/dlls/dnsapi/query.c
++++ b/dlls/dnsapi/query.c
+@@ -806,6 +806,14 @@ static struct
+ } hostinfo;
+
+ void init_hostinfo( void )
++{
++    struct get_hostinfo_params params = { .name = hostinfo.name };
++
++    /* DLL_PROCESS_ATTACH must not wait for multicast DNS on a .local Mac. */
++    RESOLV_CALL( get_hostinfo, &params );
++}
++
++static BOOL CALLBACK resolve_hostinfo( INIT_ONCE *once, void *param, void **context )
+ {
+     struct get_hostinfo_params params;
+
+@@ -814,6 +822,7 @@ void init_hostinfo( void )
+     params.ip4   = &hostinfo.ip4;
+     params.ip6   = &hostinfo.ip6;
+     RESOLV_CALL( get_hostinfo, &params );
++    return TRUE;
+ }
+
+ static DNS_STATUS do_query_hostname( const char *name, WORD type, DNS_RECORDA **result )
+@@ -913,7 +922,11 @@ DNS_STATUS WINAPI DnsQuery_UTF8( const char *name, WORD type, DWORD options, voi
+
+     if ((ret = DnsValidateName_UTF8( name, DnsNameDomain )) && ret != DNS_ERROR_NON_RFC_NAME) return ret;
+
+-    if ((type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_CNAME) && !stricmp( name, hostinfo.name ))
++    if ((type == DNS_TYPE_A || type == DNS_TYPE_AAAA || type == DNS_TYPE_CNAME) &&
++        hostinfo.name[0] && !stricmp( name, hostinfo.name ))
+     {
++        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++        InitOnceExecuteOnce( &once, resolve_hostinfo, NULL, NULL );
+         return do_query_hostname( name, type, result );
+     }

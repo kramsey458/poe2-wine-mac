@@ -30,7 +30,7 @@ final class Application: NSObject, NSApplicationDelegate {
         var lock: Int32 = -1
         var status: Int32 = 0
         do {
-            let launch = flags.isSubset(of: ["--trace", "--compatibility", "--companions"])
+            let launch = flags.isSubset(of: ["--trace", "--compatibility", "--companions", "--game-space", "--windowed", "--queue-2"])
             guard launch || flags == ["--check"] || flags == ["--prepare"] || flags == ["--install-game"] else {
                 throw CompanionError("Expected --check, --prepare, --install-game or launch options.")
             }
@@ -50,16 +50,20 @@ final class Application: NSObject, NSApplicationDelegate {
                     let tools = CompanionControls(root: profile.base, title: "PoE 2 Wine",
                                                   required: "Path of Exile 2 · DirectX 12")
                     controls = tools
+                    tools.installMenu()
                     let settings = flags.contains("--companions") || (flags.isEmpty && keys.contains(.option))
                     let play = settings ? await tools.beforeLaunch() : true
                     if play {
                         if settings, try profile.hasClient() {
                             throw CompanionError("The game opened during setup. Close it before starting a new session.")
                         }
-                        tools.installMenu()
-                        try await active.play(tools.library, trace: flags.contains("--trace"),
-                                              conservative: flags.contains("--compatibility") || keys.contains(.shift),
-                                              installOnly: flags == ["--install-game"])
+                        let conservative = flags.contains("--compatibility") || keys.contains(.shift)
+                        let gameSpace = (tools.gameSpace || flags.contains("--game-space")) &&
+                                        !flags.contains("--windowed") && !conservative
+                        let twoSlots = !conservative && (tools.lowLatency || flags.contains("--queue-2"))
+                        try await active.play(tools.library, trace: flags.contains("--trace") || tools.recordTimings,
+                                              conservative: conservative, installOnly: flags == ["--install-game"],
+                                              gameSpace: gameSpace, twoSlots: twoSlots)
                     }
                 }
             }
