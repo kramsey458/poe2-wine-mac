@@ -13,8 +13,8 @@ final class CompanionControls: NSObject, NSWindowDelegate {
     private var play = false
     private var model: CompanionView.Model?
 
-    init(root: URL, title: String, required: String, builtInGuide: Bool) {
-        self.library = ScriptLibrary(root: root, builtInGuide: builtInGuide)
+    init(root: URL, title: String, required: String, reservedScripts: Set<String> = []) {
+        self.library = ScriptLibrary(root: root, reservedScripts: reservedScripts)
         self.title = title
         self.required = required
     }

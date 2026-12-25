@@ -10,7 +10,7 @@ import Foundation
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             .resolvingSymlinksInPath()
         let files = FileManager.default
-        let library = ScriptLibrary(root: root, builtInGuide: true)
+        let library = ScriptLibrary(root: root, reservedScripts: ["My guide.ahk"])
         defer { try? files.removeItem(at: root) }
         try library.save([])
         let settings = root.appendingPathComponent("Companions.json")
@@ -32,9 +32,9 @@ import Foundation
             try runtime.install(in: library.drive, zip: downloads.appendingPathComponent(runtime.archive))
             precondition(runtime.verified(in: library.drive) != nil)
         }
-        let guide = library.drive.appendingPathComponent("Exile UI.ahk")
+        let guide = library.drive.appendingPathComponent("My GUIDE.ahk")
         try Data("ExitApp".utf8).write(to: guide)
-        let standalone = ScriptLibrary(root: root, builtInGuide: false)
+        let standalone = ScriptLibrary(root: root)
         let entry = try standalone.choose(guide, runtime: .legacy)
         precondition(library.issue(entry)?.contains("built-in") == true)
         do {

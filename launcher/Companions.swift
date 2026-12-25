@@ -152,7 +152,13 @@ struct ScriptChoice: Identifiable, Codable, Equatable, Sendable {
 
 struct ScriptLibrary: Sendable {
     let root: URL
-    let builtInGuide: Bool
+    let reservedScripts: Set<String>
+
+    init(root: URL, reservedScripts: Set<String> = []) {
+        self.root = root
+        self.reservedScripts = reservedScripts
+    }
+
     var drive: URL { root.appendingPathComponent("Prefix/drive_c") }
     private var storage: URL { root.appendingPathComponent("Companions.json") }
     private var limit: Int { 24 }
@@ -207,8 +213,8 @@ struct ScriptLibrary: Sendable {
               !file.path.contains(where: { ":\\?*\"<>|".contains($0) || $0.isNewline || $0.isASCII && $0.asciiValue! < 32 }) else {
             throw CompanionError("Choose a local .ahk script with a Windows-compatible name.")
         }
-        if builtInGuide && file.lastPathComponent.caseInsensitiveCompare("Exile UI.ahk") == .orderedSame {
-            throw CompanionError("The built-in guide already starts with the game.")
+        if reservedScripts.contains(where: { file.lastPathComponent.caseInsensitiveCompare($0) == .orderedSame }) {
+            throw CompanionError("This built-in tool already starts with the game.")
         }
         let data = try readFile(file)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
