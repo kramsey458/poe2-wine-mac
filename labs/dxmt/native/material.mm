@@ -1,4 +1,4 @@
-// Translate the same DXIL twice with only the grouped-read flag changed.
+// Translate the same DXIL twice with one renderer feature changed.
 // Supply the descriptor layout used by the Windows bridge from native Metal.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -59,7 +59,7 @@ static NSData *readShader(NSString *base, NSString *ext) {
   check(b.length >= 44 && b.length <= 1 << 20 && memcmp(b.bytes, "DXBC", 4) == 0, "shader file");
   return b;
 }
-static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false) {
+static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false) {
   const char *name = "ps_material";
   auto bin = readShader(base, @"bin"), rs = readShader(base, @"sig");
   sm50_shader_t s = nullptr;
@@ -68,8 +68,8 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   int rc = SM50Initialize(bin.bytes, bin.length, &s, &ref, &err);
   converted(rc, err);
   SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, SM50_SHADER_METAL_310, {}};
-  if (grouped)
-    common.flags = SM50_SHADER_FLAG_SRV_ZERO_ROW;
+  common.flags = SM50_SHADER_FLAG((grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
+                                  (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0));
   SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common,
                                        SM50_SHADER_PSO_PIXEL_SHADER,
                                        ~0u,
@@ -89,7 +89,8 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   SM50GetCompiledBitcode(obj, &bits);
   check(bits.Size > 64 && bits.Data, "AIR bytes");
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  printf("strategy %s, %llu bytes\n", grouped ? "groups" : "base", (unsigned long long)bits.Size);
+  printf("strategy %s, %llu bytes\n", loops ? "expanded" : grouped ? "groups" : "base",
+         (unsigned long long)bits.Size);
   SM50DestroyBitcode(obj);
   SM50Destroy(s);
   NSError *e = nil;
@@ -181,7 +182,7 @@ static void setup() {
   srvs = makeTable(records);
   check(srvs && samps, "descriptor tables");
 }
-static double measure(id<MTLRenderPipelineState> p, int mode, int steps) {
+static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3) {
   @autoreleasepool {
     auto cb = [q commandBuffer];
     auto desc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -196,7 +197,7 @@ static double measure(id<MTLRenderPipelineState> p, int mode, int steps) {
     auto th = thresholds[mode];
     float rate = mode == 2 ? .18f : 1.f;
     Root root{{rate / W, rate / H, th[0], .5f},
-              {3u, 11u, 0, 0},
+              {seed, 11u, 0, 0},
               srvs.gpuAddress,
               samps.gpuAddress,
               params.gpuAddress};
@@ -263,14 +264,19 @@ int main(int argc, char **argv) {
     printf("device=%s fixture=%s\n", gpu.name.UTF8String, argv[1]);
     if ([name isEqualToString:@"bounds"])
       return verifyViews(name);
-    check([@[ @"layer", @"strict", @"stress" ] containsObject:name], "unknown fixture");
-    id<MTLRenderPipelineState> p[] = {pipeline(name, false), pipeline(name, true)};
+    check([@[ @"layer", @"strict", @"stress", @"loop", @"loop-strict" ] containsObject:name], "unknown fixture");
+    bool loops = [name hasPrefix:@"loop"];
+    id<MTLRenderPipelineState> p[] = {pipeline(name, loops), pipeline(name, true, false, loops)};
     unsigned errors = 0;
-    for (int m = 0; m < 3; m++)
-      for (int r : {0, 1}) {
-        measure(p[r], m, 1);
-        errors += compare(m, r);
-      }
+    for (unsigned i = 0; i < (loops ? 8u : 1u); i++) {
+      if (loops)
+        printf("iterations=%u\n", i + 4);
+      for (int m = 0; m < 3; m++)
+        for (int r : {0, 1}) {
+          measure(p[r], m, 1, loops ? i : 3);
+          errors += compare(m, r);
+        }
+    }
     check(errors == 0, "image mismatch");
     if (argc != 3)
       return 0;

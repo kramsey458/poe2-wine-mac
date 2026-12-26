@@ -27,6 +27,8 @@ FIXTURES = {
     "layer": ("native/layer.hlsl", "LAYER_RS", []),
     "strict": ("native/layer.hlsl", "LAYER_RS", ["-Gis"]),
     "stress": ("native/stress.hlsl", "STRESS_RS", []),
+    "loop": ("native/stress.hlsl", "STRESS_RS", []),
+    "loop-strict": ("native/stress.hlsl", "STRESS_RS", ["-Gis"]),
 }
 
 
@@ -110,8 +112,15 @@ def main():
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         counts = re.findall(r"^LABREAD (\d+) (\d+) (\d+)$", run.stdout, re.MULTILINE)
-        require(len(counts) == 1 and all(int(x) > 0 for x in counts[0][1:]),
+        loops = name.startswith("loop")
+        require(len(counts) == (2 if loops else 1) and all(int(x) > 0 for x in counts[0][1:]),
                 f"{name} must exercise the grouped reader with triples and quads")
+        expanded = re.findall(r"^LABLOOP (\d+) (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        if loops:
+            require(counts[0] == counts[1] and len(expanded) == 1 and expanded[0][1] == "11",
+                    f"{name} must change only loop expansion")
+        else:
+            require(not expanded, f"Unexpected loop expansion in {name}")
         if name == "bounds":
             require(int(counts[0][0]) > 0, "Missing two-word reads")
     print("Native shader checks passed")

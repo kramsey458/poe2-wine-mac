@@ -39,6 +39,14 @@ Omit `--time` for a pixel check. After a build, run `cd metal-out` and `./materi
 * `layer` and `strict` compare both packed color targets under three discard masks. The latter uses DXC's strict math option. `stress` uses a dynamic loop and mixed data types. Every candidate pixel must match before timing that material.
 * Times use GPU command-buffer intervals for three draws per submission. Each mask gets two warmup blocks and twelve measured blocks alternating ABBA and BAAB. The logs show each median and the median paired saving in microseconds, followed by the fourth and tenth ordered savings. Negative values mean a slower candidate. This measures shader and render-target work only. A real frame includes CPU work, other passes and presentation.
 
+## Expand bounded pixel loops in 0.8.0
+
+Set `DXMT_LAB_PIXEL_LOOPS=1` in the lab process with a matching source build. Both this switch and grouped reads default to off. The translator considers one loop in a DXIL pixel shader with no unordered access views. It requires a single block, a known upper bound of 8 to 64 iterations, at least two 2D samples with an explicit level, and no writes, atomics or derivative-dependent sampling in the loop. It skips loops with existing metadata. The size limits are 640 instructions for the loop body and 8,000 for the input function.
+
+The compiler exposes up to eight iterations to Metal at once. Each iteration retains its exit condition where needed. It never generates a separate remainder loop. Larger functions cost more to compile and can increase register pressure, especially when few pixels reach the end.
+
+The native `loop` and `loop-strict` fixtures use grouped reads in both passes and vary only loop expansion. The harness checks every iteration count from 4 to 11 on three discard masks and two packed targets. Timing uses seven iterations. On one M5 Pro, full coverage saved a median 0.73 ms per draw, or 0.44 ms in strict math. The heavy-discard strict case lost 0.06 ms. These are synthetic GPU timings. Measuring application frame time requires a separate run.
+
 ## Share structured-buffer bounds checks in 0.7.0
 
 Set `DXMT_LAB_BUFFER_GROUPS=1` in a lab process with a matching source-built bridge. A pixel shader can now check a whole field once before reading two, three or four consecutive words. It checks the element index before multiplying by stride so a large index cannot wrap back into the first row. Keeping the original scalar reads preserved the output of a shader that showed small rounding differences with explicit vector loads.
