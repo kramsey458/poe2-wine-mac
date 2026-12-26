@@ -1,0 +1,914 @@
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 26ac007..51006fb 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -126,6 +126,8 @@ struct thread_data
+     void        *start;             /* thread entry point */
+     void        *param;             /* thread entry point parameter */
+     struct list  entry;             /* entry in TEB list */
++    ULONGLONG    reserve_id;        /* last retried file view and page */
++    void        *reserve_page;
+     char         debug_info[0x800]; /* debug_info structure */
+     char         signal_stack[];    /* signal stack */
+     /* char kernel_stack[] */
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ba734a0..9cabc78 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -122,8 +122,14 @@ struct file_view
+     int           reserve_fd;    /* file growth queries for VPROT_FILE_RESERVE only */
+     off_t         file_offset;
+     size_t        file_backed;   /* prefix backed by file pages, rounded up */
++    size_t        initial_backed;
++    ULONGLONG     reserve_id;    /* distinguish new views at reused addresses */
+ };
+
++/* Both counters are protected by virtual_mutex. */
++static ULONGLONG reserve_serial;
++static unsigned int reserve_views;
++
+ /* per-page protection flags */
+ #define VPROT_READ       0x01
+ #define VPROT_WRITE      0x02
+@@ -1597,7 +1603,11 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
+-    if ((view->protect & VPROT_FILE_RESERVE) && view->reserve_fd >= 0) close( view->reserve_fd );
++    if ((view->protect & VPROT_FILE_RESERVE) && view->reserve_fd >= 0)
++    {
++        --reserve_views;
++        close( view->reserve_fd );
++    }
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     reset_page_vprot( view->base, view->size );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+@@ -3504,8 +3514,11 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+          * already have backing. The rest must stay inaccessible until commit. */
+         SIZE_T backed = min( size, ROUND_SIZE( 0, full_size - offset.QuadPart, page_mask ) );
+         view->file_backed = 0;
++        view->initial_backed = backed;
++        view->reserve_id = ++reserve_serial;
+         view->file_offset = offset.QuadPart;
+         view->reserve_fd = fcntl( unix_handle, F_DUPFD_CLOEXEC, 3 );
++        if (view->reserve_fd >= 0) ++reserve_views;
+         if (view->reserve_fd == -1) res = STATUS_TOO_MANY_OPENED_FILES;
+         else if (mmap( view->base, size, PROT_NONE, MAP_SHARED | MAP_FIXED, unix_handle, offset.QuadPart ) == MAP_FAILED)
+             res = errno == ENOMEM ? STATUS_NO_MEMORY : STATUS_ACCESS_DENIED;
+@@ -3932,6 +3945,8 @@ static void init_teb( struct thread_data *data, void *ptr )
+ static struct thread_data *init_thread_data( void *ptr )
+ {
+     struct thread_data *data = ptr;
++    data->reserve_id = 0;
++    data->reserve_page = NULL;
+     data->request_fd = -1;
+     data->reply_fd   = -1;
+     data->wait_fd[0] = -1;
+@@ -4636,6 +4651,28 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+     vprot = get_host_page_vprot( page );
+
++    /* Another thread may have exposed the page while this reader was waiting
++     * for virtual_mutex. Only retry a permitted access to a newly backed page.
++     * Use the original access type before Rosetta's read-to-write workaround.
++     * A further extension must not re-arm a persistent fault on this page. */
++    if (data && reserve_views && (vprot & ~(VPROT_READ | VPROT_WRITE)) == VPROT_COMMITTED &&
++        ((err == EXCEPTION_READ_FAULT && (vprot & VPROT_READ)) ||
++         (err == EXCEPTION_WRITE_FAULT && (vprot & VPROT_WRITE))))
++    {
++        struct file_view *view = find_view( page, 1 );
++
++        if (view && (view->protect & VPROT_FILE_RESERVE) &&
++            page >= (char *)view->base + view->initial_backed &&
++            page < (char *)view->base + view->file_backed &&
++            (data->reserve_id != view->reserve_id || data->reserve_page != page))
++        {
++            data->reserve_id = view->reserve_id;
++            data->reserve_page = page;
++            ret = STATUS_SUCCESS;
++            goto done;
++        }
++    }
++
+ #if defined(__APPLE__) && defined(__x86_64__)
+     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
+     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
+@@ -4674,7 +4711,15 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+             (err == EXCEPTION_READ_FAULT || (view->protect & VPROT_WRITE)))
+         {
+             refresh_file_pages( view );
+-            if (get_page_vprot( page ) & VPROT_COMMITTED) ret = STATUS_SUCCESS;
++            if (get_page_vprot( page ) & VPROT_COMMITTED)
++            {
++                if (data)
++                {
++                    data->reserve_id = view->reserve_id;
++                    data->reserve_page = page;
++                }
++                ret = STATUS_SUCCESS;
++            }
+         }
+     }
+     else if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_GUARD))
+@@ -4725,9 +4770,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+         }
+     }
+
+-#if defined(__APPLE__) && defined(__x86_64__)
+ done:
+-#endif
+     mutex_unlock( &virtual_mutex );
+     rec->ExceptionCode = ret;
+     return ret;
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index 266655f..4d2067b 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -198,16 +198,31 @@ - (void) signalEventAvailable
+
+     - (void) postEventObject:(MacDrvEvent*)event
+     {
+-        NSIndexSet* indexes;
++        __block BOOL duplicate = NO;
+
+         [eventsLock lock];
+-
+-        indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
+-            return ((MacDrvEvent*)obj)->event->deliver <= 0;
+-        }];
+-        [events removeObjectsAtIndexes:indexes];
+-
+-        [events addObject:event];
++        if ([events count])
++        {
++            macdrv_event *incoming = event->event;
++            BOOL geometry = incoming->type == CLIENT_SURFACE_PRESENTED && incoming->client_surface_presented.geometry_ticket;
++            NSIndexSet *indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
++                macdrv_event *current = ((MacDrvEvent*)obj)->event;
++                if (current->deliver <= 0) return YES;
++                if (!geometry || current->type != CLIENT_SURFACE_PRESENTED || current->window != incoming->window ||
++                    !current->client_surface_presented.geometry_ticket ||
++                    current->client_surface_presented.metal_layer != incoming->client_surface_presented.metal_layer)
++                    return NO;
++
++                /* A new geometry generation belongs after the resize. A retry
++                 * must keep its place or a slow queue can starve forever. */
++                if (current->client_surface_presented.geometry_ticket != incoming->client_surface_presented.geometry_ticket)
++                    return YES;
++                duplicate = YES;
++                return NO;
++            }];
++            if ([indexes count]) [events removeObjectsAtIndexes:indexes];
++        }
++        if (!duplicate) [events addObject:event];
+         [eventsLock unlock];
+
+         [self signalEventAvailable];
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index 466ee87..89efa59 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -39,6 +39,7 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
+     BOOL savedVisibleState;
+     BOOL drawnSinceShown;
+     BOOL closing;
++    NSWindowCollectionBehavior companionAdded, companionRemoved;
+     WineWindow* latentParentWindow;
+     NSMutableArray* latentChildWindows;
+
+@@ -86,6 +87,8 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
+ @property (readonly, nonatomic) BOOL noForeground;
+ @property (readonly, nonatomic) BOOL preventsAppActivation;
+ @property (readonly, nonatomic) BOOL floating;
++@property (readonly, nonatomic) BOOL closing;
++@property (atomic, assign) uint64_t presentingLayer;
+ @property (readonly, getter=isFullscreen, nonatomic) BOOL fullscreen;
+ @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
+ @property (readonly, nonatomic) NSRect wine_fractionalFrame;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 10ea14e..cff4baf 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -88,6 +88,7 @@ static NSUInteger style_mask_for_features(const struct macdrv_window_features* w
+ }
+
+
++static BOOL game_space_requested;
+ static BOOL game_space_enabled(void)
+ {
+     const char *value = getenv("POE_WINE_GAME_SPACE");
+@@ -95,34 +96,6 @@ static BOOL game_space_enabled(void)
+ }
+
+
+-/* Only the opt-in game bundle may request a native Space. An installer,
+- * patch dialog and other Wine programs must stay in their own windows. */
+-static void request_game_space(NSView *view)
+-{
+-    static BOOL requested;
+-    if (requested || !game_space_enabled()) return;
+-
+-    /* Let AppKit finish ordering the first Direct3D drawable. Do not activate
+-     * a background game, retry an exit, or toggle multiple swap chains. */
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+-        NSWindow *window = view.window;
+-        if (requested || !window || ![window isVisible] ||
+-            view.bounds.size.width < 640 || view.bounds.size.height < 360) return;
+-
+-        requested = YES;
+-        if (![NSApp isActive] || ![window isKeyWindow] || [window inLiveResize] ||
+-            (window.styleMask & NSWindowStyleMaskFullScreen) ||
+-            !(window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary))
+-        {
+-            fprintf(stderr, "[POE2] space=windowed\n");
+-            return;
+-        }
+-        fprintf(stderr, "[POE2] space=requested\n");
+-        [window toggleFullScreen:nil];
+-    });
+-}
+-
+-
+ static BOOL frame_intersects_screens(NSRect frame, NSArray* screens)
+ {
+     NSScreen* screen;
+@@ -273,6 +246,7 @@ @interface WineBaseView : NSView
+ @interface WineMetalView : WineBaseView
+ {
+     id<MTLDevice> _device;
++@public uint64_t registration;
+ }
+
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
+@@ -313,6 +287,8 @@ - (void) updateGLContexts;
+     - (void) wine_getBackingSize:(int*)outBackingSize;
+     - (void) wine_setBackingSize:(const int*)newBackingSize;
+
++    - (BOOL) ownsMetalView:(NSView *)view;
++    - (void) detachGameLayer;
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
+@@ -322,6 +298,7 @@ - (void) setCALayerHostState:(CAContextID)contextId hidden:(BOOL)hostHidden zPos
+
+
+ @interface WineWindow ()
++    - (BOOL) canStartGameSpace;
+
+ @property (readwrite, nonatomic) BOOL disabled;
+ @property (readwrite, nonatomic) BOOL noForeground;
+@@ -405,6 +382,59 @@ - (NSFocusRingType) focusRingType
+ @end
+
+
++#if defined(__x86_64__)
++/* The main thread registers views and removes them at detachment. Render
++ * callbacks carry only a serial, never a drawable, view or layer. */
++static NSMapTable *game_views;
++static uint64_t next_game_view;
++
++WineMetalLayer *macdrv_game_layer(uint64_t token)
++{
++    WineMetalView *view = [game_views objectForKey:@(token)];
++    WineMetalLayer *layer = (WineMetalLayer *)view.layer;
++    return [layer isKindOfClass:[WineMetalLayer class]] && layer.poeID == token ?
++           [[layer retain] autorelease] : nil;
++}
++
++bool macdrv_metal_layer_active(WineWindow *window, uint64_t token)
++{
++    return token && window.presentingLayer == token;
++}
++
++/* The first visible frame can arrive before the window becomes key. Give
++ * activation the same one-second grace period as a slow or dropped frame. */
++BOOL macdrv_request_game_space(WineMetalLayer *layer, BOOL fallback)
++{
++    if (game_space_requested || !layer) return YES;
++    WineMetalView *view = (WineMetalView *)layer.delegate;
++    if (![view isKindOfClass:[WineMetalView class]] || view.layer != layer ||
++        ![view.superview isKindOfClass:[WineContentView class]] ||
++        ![(WineContentView *)view.superview ownsMetalView:view]) return YES;
++
++    /* A hidden or superseded swap chain must never consume the request
++     * for a replacement. Let the active layer retry until its deadline. */
++    WineWindow *window = (WineWindow *)view.window;
++    if (![window isKindOfClass:[WineWindow class]] || window.closing || window.parentWindow ||
++        window.latentParentWindow || !window.isVisible || [view isHiddenOrHasHiddenAncestor] ||
++        (window.presentingLayer && window.presentingLayer != layer.poeID) ||
++        (view.superview != window.contentView && view.superview.superview != window.contentView) ||
++        view.bounds.size.width < 640 || view.bounds.size.height < 360) return NO;
++    if (![window canStartGameSpace])
++    {
++        if (!fallback) return NO;
++        game_space_requested = YES;
++        fprintf(stderr, "[POE2] space=windowed\n");
++        return YES;
++    }
++
++    game_space_requested = YES;
++    fprintf(stderr, "[POE2] space=requested trigger=%s\n", fallback ? "timeout" : "display");
++    [window toggleFullScreen:nil];
++    return YES;
++}
++#endif
++
++
+ @implementation WineContentView
+
+ @synthesize everHadGLContext = _everHadGLContext;
+@@ -465,7 +495,7 @@ - (void) updateLayer
+         if (_hasShape || window.usePerPixelAlpha || window.shapeChangedSinceLastDraw)
+         {
+             window.shapeChangedSinceLastDraw = NO;
+-            [window invalidateShadow];
++            if ([window hasShadow]) [window invalidateShadow];
+         }
+     }
+
+@@ -602,6 +632,16 @@ - (void) wine_setBackingSize:(const int*)newBackingSize
+         }
+     }
+
++    - (BOOL) ownsMetalView:(NSView *)view
++    {
++        return view == _metalView;
++    }
++
++    - (void) detachGameLayer
++    {
++        if (_metalView && _metalView->registration) [_metalView removeFromSuperview];
++    }
++
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+     {
+         if (_metalView) return _metalView;
+@@ -612,9 +652,22 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         [self addSubview:view positioned:NSWindowBelow relativeTo:nil];
+         _metalView = view;
+ #if defined(__x86_64__)
+-        if (cache_d3dmetal_geometry && [view.layer isKindOfClass:[WineMetalLayer class]])
+-            [(WineMetalLayer*)view.layer enablePoeGeometry];
+-        request_game_space(view);
++        BOOL request = !game_space_requested && game_space_enabled();
++        if ((cache_d3dmetal_geometry || request) && [view.layer isKindOfClass:[WineMetalLayer class]])
++        {
++            if (!game_views) game_views = [[NSMapTable strongToWeakObjectsMapTable] retain];
++            view->registration = ++next_game_view;
++            [game_views setObject:view forKey:@(view->registration)];
++            [(WineMetalLayer*)view.layer registerGameLayer:view->registration client:cache_d3dmetal_geometry];
++            /* Retire the last client's queued presentation before the first
++             * drawable of its visible replacement, even if it starts slowly. */
++            WineWindow *window = (WineWindow *)view.window;
++            if (cache_d3dmetal_geometry && [window isKindOfClass:[WineWindow class]] &&
++                !window.closing && ![view isHiddenOrHasHiddenAncestor] &&
++                (self == window.contentView || self.superview == window.contentView))
++                window.presentingLayer = view->registration;
++            if (request) [(WineMetalLayer*)view.layer requestGameSpace];
++        }
+ #endif
+
+         [(WineWindow*)self.window windowDidDrawContent];
+@@ -712,6 +765,10 @@ - (void) viewDidHide
+         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
+
+         [super viewDidHide];
++        WineWindow *window = (WineWindow *)self.window;
++        if (_metalView && _metalView->registration && [window isKindOfClass:[WineWindow class]] &&
++            window.presentingLayer == _metalView->registration)
++            window.presentingLayer = 0;
+         macdrv_metal_invalidate_geometry();
+         [self invalidateHasGLDescendant];
+     }
+@@ -767,7 +824,19 @@ - (void) willRemoveSubview:(NSView*)subview
+                 [self invalidateHasGLDescendant];
+         }
+         if (subview == _metalView)
++        {
++#if defined(__x86_64__)
++            if (_metalView && _metalView->registration)
++            {
++                WineWindow *window = (WineWindow *)self.window;
++                if ([window isKindOfClass:[WineWindow class]] && window.presentingLayer == _metalView->registration)
++                    window.presentingLayer = 0;
++                [game_views removeObjectForKey:@(_metalView->registration)];
++                _metalView->registration = 0;
++            }
++#endif
+             _metalView = nil;
++        }
+         [super willRemoveSubview:subview];
+     }
+
+@@ -903,6 +972,15 @@ - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
+         return self;
+     }
+
++    - (void) viewWillMoveToWindow:(NSWindow *)next
++    {
++        WineWindow *window = (WineWindow *)self.window;
++        if (registration && window != next && [window isKindOfClass:[WineWindow class]] &&
++            window.presentingLayer == registration)
++            window.presentingLayer = 0;
++        [super viewWillMoveToWindow:next];
++    }
++
+     - (void) dealloc
+     {
+         [_device release];
+@@ -916,6 +994,19 @@ - (void) setRetinaMode:(BOOL)mode
+         [super setRetinaMode:mode];
+     }
+
++    - (void) setFrameSize:(NSSize)size
++    {
++        BOOL changed = !NSEqualSizes(size, self.frame.size);
++        [super setFrameSize:size];
++        if (changed) macdrv_metal_invalidate_geometry();
++    }
++
++    - (void) viewDidMoveToWindow
++    {
++        [super viewDidMoveToWindow];
++        macdrv_metal_invalidate_geometry();
++    }
++
+     - (void) viewDidChangeBackingProperties
+     {
+         [super viewDidChangeBackingProperties];
+@@ -946,7 +1037,18 @@ @implementation WineWindow
+     static WineWindow* causing_becomeKeyWindow;
+
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+-    @synthesize drawnSinceShown;
++    @synthesize drawnSinceShown, presentingLayer;
++
++    - (BOOL) canStartGameSpace
++    {
++        return !closing && !fakingClose && !disabled && !floating && !maximized && !pendingMinimize &&
++               !draggingPhase && !enteringFullScreen && !exitingFullScreen && !pendingOrderOut &&
++               !(self.styleMask & NSWindowStyleMaskFullScreen) && !self.parentWindow && !latentParentWindow &&
++               [NSApp isActive] && [self isKeyWindow] && [self isVisible] && [self isOnActiveSpace] &&
++               ![self isMiniaturized] && ![self inLiveResize] && (self.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) &&
++               ![[WineApplicationController sharedController] areDisplaysCaptured];
++    }
++
+     @synthesize shapeChangedSinceLastDraw;
+     @synthesize usePerPixelAlpha;
+     @synthesize ime_update, commandDone;
+@@ -1107,6 +1209,7 @@ - (void) adjustFullScreenBehavior:(NSWindowCollectionBehavior)behavior
+
+         /* Only an opted-in floating tool panel may share another app's
+          * fullscreen Space. Leave ordinary script and settings windows alone. */
++        NSWindowCollectionBehavior original = behavior;
+         const char *companion = getenv("POE_WINE_AUXILIARY");
+         if (companion && !strcmp(companion, "1") && self.floating &&
+             !(style & (NSWindowStyleMaskResizable | NSWindowStyleMaskTitled)))
+@@ -1116,6 +1219,8 @@ - (void) adjustFullScreenBehavior:(NSWindowCollectionBehavior)behavior
+                         NSWindowCollectionBehaviorCanJoinAllApplications;
+         }
+
++        companionAdded = behavior & ~original;
++        companionRemoved = original & ~behavior;
+         if (behavior != [self collectionBehavior])
+         {
+             [self setCollectionBehavior:behavior];
+@@ -1165,7 +1270,8 @@ - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
+             if ([[self contentView] acceptsFirstResponder])
+                 [self makeFirstResponder:[self contentView]];
+
+-            [self adjustFullScreenBehavior:[self collectionBehavior]];
++            /* Re-evaluate the original flags if a floating panel changed style. */
++            [self adjustFullScreenBehavior:([self collectionBehavior] & ~companionAdded) | companionRemoved];
+
+             if ([[self title] length] == 0 && [title length] > 0)
+                 [self setTitle:title];
+@@ -1975,7 +2081,8 @@ - (void) setMacDrvParentWindow:(WineWindow*)parent
+             [latentParentWindow removeChildWineWindow:self];
+             if ([parent addChildWineWindow:self])
+                 [[WineApplicationController sharedController] adjustWindowLevels];
+-            [self adjustFullScreenBehavior:[self collectionBehavior]];
++            /* Re-evaluate the original flags if a floating panel changed style. */
++            [self adjustFullScreenBehavior:([self collectionBehavior] & ~companionAdded) | companionRemoved];
+         }
+     }
+
+@@ -2823,23 +2930,36 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+     {
+         TRACE("win %p/%p size (%g,%g)\n", self.hwnd, self, proposedSize.width, proposedSize.height);
+
++        BOOL space = game_space_enabled();
++        NSRect frame = enteringFullScreen ? nonFullscreenFrame : self.wine_fractionalFrame;
++        BOOL fits = space && frame.size.width > 0 && frame.size.height > 0 &&
++                    frame.size.width <= proposedSize.width && frame.size.height <= proposedSize.height;
++        if (fits && enteringFullScreen)
++        {
++            NSSize content = [self contentRectForFrameRect:frame].size;
++            NSSize lo = self.contentMinSize, hi = self.contentMaxSize;
++            /* Only skip the synchronous Win32 query for an unchanged client
++             * already within the known constraints. AppKit removes the title
++             * bar, so pass the original outer size for the animation. */
++            if (content.width > 0 && content.height > 0 &&
++                ([self preventResizing] || (content.width >= lo.width && content.height >= lo.height &&
++                                           content.width <= hi.width && content.height <= hi.height)))
++                return frame.size;
++        }
++
+         macdrv_query* query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+         query->window = [self retain];
+         [self.queue query:query timeout:0.5];
+         macdrv_release_query(query);
+
+-        if (game_space_enabled())
++        if (space)
+         {
+-            /* For a standard titled window AppKit removes its title bar
+-             * when constraining the animation. Pass the original outer size
+-             * so that the final drawable keeps its original pixel dimensions. */
+-            NSRect frame = enteringFullScreen ? nonFullscreenFrame : self.wine_fractionalFrame;
++            frame = enteringFullScreen ? nonFullscreenFrame : self.wine_fractionalFrame;
+             if (frame.size.width > 0 && frame.size.height > 0 &&
+                 frame.size.width <= proposedSize.width && frame.size.height <= proposedSize.height)
+                 return frame.size;
+         }
+-
+         NSSize size = [self contentMaxSize];
+         if (proposedSize.width < size.width)
+             size.width = proposedSize.width;
+@@ -2909,6 +3029,7 @@ - (void) windowDidEndLiveResize:(NSNotification *)notification
+
+     - (void) windowDidEnterFullScreen:(NSNotification*)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         enteringFullScreen = FALSE;
+@@ -2924,6 +3045,7 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+
+     - (void) windowDidExitFullScreen:(NSNotification*)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         exitingFullScreen = FALSE;
+@@ -2936,6 +3058,7 @@ - (void) windowDidExitFullScreen:(NSNotification*)notification
+
+     - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         enteringFullScreen = FALSE;
+@@ -2951,6 +3074,7 @@ - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+
+     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         exitingFullScreen = FALSE;
+@@ -3081,14 +3205,17 @@ - (void) windowWillClose:(NSNotification*)notification
+
+     - (void) windowWillEnterFullScreen:(NSNotification*)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
++        if (game_space_enabled()) game_space_requested = YES;
+         enteringFullScreen = TRUE;
+         nonFullscreenFrame = self.wine_fractionalFrame;
+     }
+
+     - (void) windowWillExitFullScreen:(NSNotification*)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         exitingFullScreen = TRUE;
+@@ -3097,6 +3224,7 @@ - (void) windowWillExitFullScreen:(NSNotification*)notification
+
+     - (void)windowWillMiniaturize:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         [self becameIneligibleParentOrChild];
+@@ -3357,13 +3485,28 @@ void macdrv_destroy_cocoa_window(WineWindow *window)
+ {
+ @autoreleasepool
+ {
++    __block BOOL game = NO;
+     OnMainThread(^{
+         window.closing = TRUE;
+         [window doOrderOut];
++#if defined(__x86_64__)
++        for (WineMetalView *view in [game_views objectEnumerator])
++            if (view.window == window) { game = YES; break; }
++        if (game)
++        {
++            /* A client view may outlive its window during reparenting. Break
++             * the assign window link on AppKit's thread before final release. */
++            NSArray *children = [[window.contentView subviews] copy];
++            for (NSView *child in children)
++                if ([child isKindOfClass:[WineBaseView class]]) [child removeFromSuperview];
++            [children release];
++        }
++#endif
+         [window close];
+     });
+     [window.queue discardEventsMatchingMask:-1 forWindow:window];
+-    [window release];
++    if (game) OnMainThreadAsync(^{ [window release]; });
++    else [window release];
+ }
+ }
+
+@@ -3705,6 +3848,7 @@ void macdrv_dispose_view(WineContentView *view)
+         [nc removeObserver:view
+                       name:WineDisplayConfigurationChangedNotification
+                     object:NSApp];
++        [view detachGameLayer];
+         [view removeFromSuperview];
+         [view release];
+         [window updateForGLSubviews];
+@@ -4169,9 +4313,9 @@ void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface
+
+     if ([view isKindOfClass:[WineContentView class]])
+     {
+-        macdrv_metal_invalidate_geometry();
+         view->d3dmetal_client_surface = client_surface;
+         view->cache_d3dmetal_geometry = cache_geometry;
++        macdrv_metal_invalidate_geometry();
+     }
+ }
+
+diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
+index 7fb7b00..0e5a347 100644
+--- a/dlls/winemac.drv/d3dmetal.c
++++ b/dlls/winemac.drv/d3dmetal.c
+@@ -103,8 +103,11 @@ static bool poe_cache_geometry(const struct client_surface *client)
+     static const WCHAR exe[] = {'P','a','t','h','O','f','E','x','i','l','e','.','e','x','e',0};
+     const char *enabled = getenv("POE_WINE_SURFACE");
+     const char *trace = getenv("POE_WINE_TRACE");
++    const char *two = getenv("POE_WINE_TWO");
++    const char *space = getenv("POE_WINE_GAME_SPACE");
+     const WCHAR *path, *name, *pos;
+-    if (((!enabled || strcmp(enabled, "1")) && (!trace || strcmp(trace, "1"))) ||
++    if (((!enabled || strcmp(enabled, "1")) && (!trace || strcmp(trace, "1")) &&
++         (!two || strcmp(two, "1")) && (!space || strcmp(space, "1"))) ||
+         client->hwnd != client->toplevel ||
+         client->layered || client->offscreen) return false;
+     path = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+@@ -461,7 +464,9 @@ void macdrv_client_surface_presented(const macdrv_event *event)
+         if (!data) return;
+         live = data->d3dmetal_client_surfaces;
+         owned = data->cocoa_window == event->window && live &&
+-                CFArrayContainsValue(live, CFRangeMake(0, CFArrayGetCount(live)), client);
++                macdrv_metal_layer_active(event->window, event->client_surface_presented.metal_layer) &&
++                CFArrayContainsValue(live, CFRangeMake(0, CFArrayGetCount(live)), client) &&
++                (!data->client_view || data->client_view == impl_from_client_surface(client)->cocoa_view);
+         if (owned) client_surface_add_ref(client);
+         release_win_data(data);
+         if (!owned) return;
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+index 16d5d12..02467aa 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -24,11 +24,18 @@
+
+ @interface WineMetalLayer : CAMetalLayer
+ {
+-    BOOL _poeGeometry, _traceGeometry, _geometryPending, _tracedFormat;
++    BOOL _poeClient, _poeGeometry, _traceGeometry, _geometryPending, _tracedFormat;
++    uint64_t _spaceSample;
++    uint64_t _poeID, _retryAfter;
+     uint64_t _ticket, _deadline, _requests, _reused, _traceID;
+ }
+-- (void) enablePoeGeometry;
++@property (readonly, nonatomic) uint64_t poeID;
++- (void) registerGameLayer:(uint64_t)token client:(BOOL)client;
++- (void) requestGameSpace;
+
+ @end
+
++extern WineMetalLayer *macdrv_game_layer(uint64_t token);
++extern BOOL macdrv_request_game_space(WineMetalLayer *layer, BOOL fallback);
++
+ #endif
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index 02df126..3677878 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -48,13 +48,16 @@
+
+ void macdrv_metal_invalidate_geometry(void)
+ {
+-    if (__atomic_load_n(&watch_geometry, __ATOMIC_RELAXED))
++    if (__atomic_load_n(&watch_geometry, __ATOMIC_ACQUIRE))
+         __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_RELEASE);
+ }
+
+ void macdrv_metal_accept_geometry(uint64_t ticket)
+ {
+-    __atomic_store_n(&accepted_serial, ticket, __ATOMIC_RELEASE);
++    /* A slower window queue must not overwrite a newer acknowledgement. */
++    uint64_t old = __atomic_load_n(&accepted_serial, __ATOMIC_RELAXED);
++    while (old < ticket && !__atomic_compare_exchange_n(&accepted_serial, &old, ticket, false,
++                                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+ }
+
+ /* Diagnostic only. Presented time is Metal's display cadence, never the
+@@ -145,16 +148,43 @@ static void record_presentation(uint64_t session, unsigned int width, unsigned i
+
+ @implementation WineMetalLayer
+
+-    - (void) enablePoeGeometry
++    @synthesize poeID = _poeID;
++
++    /* A discarded drawable need never call its presented handler. Sample
++     * at most once per 50 ms until a shown frame or the one-second fallback.
++     * A small or hidden startup window gets a bounded visibility grace.
++     * All delayed callbacks carry a number, never a view or drawable. */
++    - (void) checkGameSpaceAfterDelay:(unsigned int)remaining
++    {
++        uint64_t token = _poeID;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            WineMetalLayer *layer = macdrv_game_layer(token);
++            if (!layer || !__atomic_load_n(&layer->_spaceSample, __ATOMIC_ACQUIRE)) return;
++            if (macdrv_request_game_space(layer, YES) || !remaining)
++                __atomic_store_n(&layer->_spaceSample, 0, __ATOMIC_RELEASE);
++            else [layer checkGameSpaceAfterDelay:remaining - 1];
++        });
++    }
++
++    - (void) requestGameSpace
++    {
++        __atomic_store_n(&_spaceSample, 1, __ATOMIC_RELEASE);
++        [self checkGameSpaceAfterDelay:7];
++    }
++
++    - (void) registerGameLayer:(uint64_t)token client:(BOOL)client
+     {
+         const char *trace = getenv("POE_WINE_TRACE");
+         const char *cache = getenv("POE_WINE_SURFACE");
+         const char *two = getenv("POE_WINE_TWO");
++        _poeID = token;
++        _poeClient = client;
++        if (!client) return;
+         if (two && !strcmp(two, "1")) self.maximumDrawableCount = 2;
+         _traceGeometry = trace && !strcmp(trace, "1");
+         if (_traceGeometry) _traceID = __atomic_add_fetch(&trace_sequence, 1, __ATOMIC_RELAXED);
+-        if (!cache || strcmp(cache, "1")) return;
+         __atomic_store_n(&watch_geometry, true, __ATOMIC_RELEASE);
++        if (!cache || strcmp(cache, "1")) return;
+         _poeGeometry = YES;
+     }
+
+@@ -163,20 +193,30 @@ - (void) postClientPresentation:(uint64_t)now
+         @autoreleasepool {
+             NSView *view = (NSView *)self.delegate;
+             if (![view isKindOfClass:NSClassFromString(@"WineMetalView")] ||
+-                (_poeGeometry && view.layer != self) ||
++                (_poeClient && view.layer != self) ||
+                 ![view.superview isKindOfClass:NSClassFromString(@"WineContentView")] ||
+                 ![view.window isKindOfClass:NSClassFromString(@"WineWindow")]) return;
+
+             void *client = macdrv_get_view_d3dmetal_client_surface((macdrv_view)view.superview);
+             if (!client) return;
+             WineWindow *window = (WineWindow *)view.window;
++            if (_poeClient && (window.closing || (window.presentingLayer > _poeID &&
++                [view isHiddenOrHasHiddenAncestor]))) return;
+             macdrv_event *event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, window);
+             event->client_surface_presented.client_surface = client;
+             event->client_surface_presented.geometry_ticket = 0;
+-            if (_poeGeometry)
++            if (_poeClient)
+             {
+-                uint64_t ticket = __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_ACQ_REL);
++                uint64_t ticket = __atomic_load_n(&_ticket, __ATOMIC_ACQUIRE);
++                /* Retry an unanswered event with the same serial. Issuing a
++                 * new one on every drawable can starve a slower Wine queue. */
++                if (!ticket || ticket != __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE) ||
++                    ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE))
++                    ticket = __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_ACQ_REL);
++                window.presentingLayer = _poeID;
++                event->client_surface_presented.metal_layer = _poeID;
+                 event->client_surface_presented.geometry_ticket = ticket;
++                __atomic_store_n(&_retryAfter, now + 32000000, __ATOMIC_RELAXED);
+                 __atomic_store_n(&_deadline, now + 125000000, __ATOMIC_RELAXED);
+                 __atomic_store_n(&_ticket, ticket, __ATOMIC_RELEASE);
+             }
+@@ -192,13 +232,15 @@ - (void) postClientPresentation:(uint64_t)now
+     - (id<CAMetalDrawable>) nextDrawable
+     {
+         uint64_t now = 0;
+-        if (_poeGeometry)
++        if (_poeClient)
+         {
+             uint64_t ticket = __atomic_load_n(&_ticket, __ATOMIC_ACQUIRE);
+             now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            bool reuse = ticket && now < __atomic_load_n(&_deadline, __ATOMIC_RELAXED) &&
+-                         ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE) &&
+-                         ticket == __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE);
++            bool accepted = ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE);
++            bool reuse = _poeGeometry && accepted && now < __atomic_load_n(&_deadline, __ATOMIC_RELAXED);
++            bool pending = !accepted && now < __atomic_load_n(&_retryAfter, __ATOMIC_RELAXED);
++            if (!ticket || ticket != __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE))
++                reuse = pending = false;
+             if (_traceGeometry)
+             {
+                 uint64_t n = __atomic_add_fetch(&_requests, 1, __ATOMIC_RELAXED);
+@@ -208,21 +250,40 @@ - (void) postClientPresentation:(uint64_t)now
+                             (unsigned long long)n,
+                             (unsigned long long)__atomic_load_n(&_reused, __ATOMIC_RELAXED));
+             }
+-            /* The delegate and view hierarchy belong to AppKit. Retain only
+-             * the layer until the single pending main-thread block runs.
+-             * Never hold a drawable or stop the renderer to wait on AppKit. */
+-            if (!reuse && !__atomic_exchange_n(&_geometryPending, YES, __ATOMIC_ACQ_REL))
++            if (!reuse && !pending && !__atomic_exchange_n(&_geometryPending, YES, __ATOMIC_ACQ_REL))
++            {
++                uint64_t token = _poeID;
+                 OnMainThreadAsync(^{
+-                    [self postClientPresentation:now];
+-                    __atomic_store_n(&self->_geometryPending, NO, __ATOMIC_RELEASE);
++                    WineMetalLayer *layer = macdrv_game_layer(token);
++                    if (!layer) return;
++                    [layer postClientPresentation:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
++                    __atomic_store_n(&layer->_geometryPending, NO, __ATOMIC_RELEASE);
+                 });
++            }
+         }
+         else [self postClientPresentation:0];
+-        if (!_traceGeometry) return [super nextDrawable];
+-        double requested = CACurrentMediaTime();
+-        uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        uint64_t sample = __atomic_load_n(&_spaceSample, __ATOMIC_ACQUIRE);
++        if (sample && !now) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (!_traceGeometry && (!sample || now < sample)) return [super nextDrawable];
++        double requested = _traceGeometry ? CACurrentMediaTime() : 0;
++        uint64_t begin = _traceGeometry ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+         id<CAMetalDrawable> drawable = [super nextDrawable];
+-        if (drawable)
++        if (drawable && sample && now >= sample &&
++            __atomic_compare_exchange_n(&_spaceSample, &sample, now + 50000000, false,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++        {
++            uint64_t token = _poeID;
++            [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++                if (!(shown.presentedTime > 0)) return;
++                dispatch_async(dispatch_get_main_queue(), ^{
++                    WineMetalLayer *layer = macdrv_game_layer(token);
++                    if (layer && __atomic_load_n(&layer->_spaceSample, __ATOMIC_ACQUIRE) &&
++                        macdrv_request_game_space(layer, NO))
++                        __atomic_store_n(&layer->_spaceSample, 0, __ATOMIC_RELEASE);
++                });
++            }];
++        }
++        if (drawable && _traceGeometry)
+         {
+             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin, session = _traceID;
+             double acquired = CACurrentMediaTime();
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 52af849..98a06a5 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -332,6 +332,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+         struct {
+             void           *client_surface;
+             uint64_t        geometry_ticket;
++            uint64_t        metal_layer;
+         }                                           client_surface_presented;
+         struct {
+             bool activating;
+@@ -577,6 +578,7 @@ extern void macdrv_get_input_source_info(CFDataRef* uchr,CGEventSourceKeyboardTy
+ #if defined(__x86_64__)
+ extern void macdrv_metal_invalidate_geometry(void);
+ extern void macdrv_metal_accept_geometry(uint64_t ticket);
++extern bool macdrv_metal_layer_active(WineWindow *window, uint64_t token);
+ #else
+ static inline void macdrv_metal_invalidate_geometry(void) {}
+ #endif
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 21e645c..6bd1941 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1302,14 +1302,12 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
+     struct macdrv_client_surface *surface;
+
+     surface = client_surface_create(&macdrv_client_surface_funcs, hwnd, pixel_format, raw);
++    if (!surface) return NULL;
+     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
+     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
+
+-    if (surface)
+-    {
+-        macdrv_client_surface_update(&surface->client);
+-        macdrv_client_surface_present(&surface->client, 0);
+-    }
++    macdrv_client_surface_update(&surface->client);
++    macdrv_client_surface_present(&surface->client, 0);
+
+     return &surface->client;
+ }

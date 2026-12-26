@@ -165,7 +165,9 @@ def build(work, cache, mirror, jobs, win64_only=False, offline=False):
     run(support / "lib", "support", "tar", "-xf", archives["moltenvk"], "--strip-components", "5",
         "MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib")
     shutil.copy2(support / "lib/libMoltenVK.dylib", deps / "lib")
-    env.update(PATH=env["PATH"] + ":" + str(llvm / "bin"), CFLAGS="-O3 -gline-tables-only",
+    # The macOS 27 SDK exposes pipe2 even for the macOS 26 deployment target.
+    # Use Wine's portable pipe implementation on both systems.
+    env.update(PATH=env["PATH"] + ":" + str(llvm / "bin"), ac_cv_func_pipe2="no", CFLAGS="-O3 -gline-tables-only",
                OBJCFLAGS="-O3", CROSSCFLAGS="-O3", LDFLAGS=env["LDFLAGS"] + " -Wl,-rpath,@loader_path/../..",
                ac_cv_lib_soname_MoltenVK="libMoltenVK.dylib", ac_cv_lib_soname_gnutls="libgnutls.30.dylib",
                ac_cv_lib_soname_freetype="libfreetype.6.dylib", ac_cv_lib_soname_SDL2="libSDL2-2.0.0.dylib")

@@ -7,9 +7,10 @@ import os
 import plistlib
 import subprocess
 
-from assemble import CACHE_TREE, DISPLAY_TREE, POE_TREE, VERSION, require
+from assemble import CACHE_TREE, DISPLAY_TREE, POE_TREE, SPACE_TREE, VERSION, require
 
-RELEASE = "0.4.0"
+RELEASE = "0.5.0"
+HOST_TREES = (POE_TREE, SPACE_TREE)
 GAME_APP = "lib/wine/x86_64-unix/PoE2Wine.app"
 GAME_ID = "org.poe2-wine-mac.game"
 GAME_INFO = dict(CFBundleIdentifier=GAME_ID, CFBundleExecutable="wine", CFBundlePackageType="APPL",
@@ -36,7 +37,7 @@ def manifest(engine, tree=POE_TREE):
     if wow:
         files += ["lib/wine/i386-windows/ntdll.dll", "lib/wine/x86_64-windows/wow64cpu.dll"]
     # Installed 0.1 and 0.2 launchers still pin the original file list for rollback.
-    if tree == POE_TREE:
+    if tree in HOST_TREES:
         files += [GAME_APP + "/Contents/Info.plist", GAME_APP + "/Contents/MacOS/wine",
                   "lib/wine/x86_64-unix/dnsapi.so", "lib/wine/x86_64-windows/dnsapi.dll"]
         if wow:
@@ -46,7 +47,7 @@ def manifest(engine, tree=POE_TREE):
         path = engine / relative
         require(path.is_file() and path.resolve() == path, "Missing Wine file " + relative)
         results[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-    if tree == POE_TREE:
+    if tree in HOST_TREES:
         verify_host(engine / GAME_APP)
     return dict(wine=VERSION, tree=tree, wow64=wow, files=results)
 
@@ -69,7 +70,7 @@ def verify_build(engine, *, installed=False):
     require(path.is_file() and path.resolve() == path and path.stat().st_size < 8192,
             "Missing source build receipt. Build the engine using engine/build.py.")
     data = json.loads(path.read_bytes())
-    allowed = (POE_TREE, CACHE_TREE, DISPLAY_TREE) if installed else (POE_TREE,)
+    allowed = HOST_TREES + (CACHE_TREE, DISPLAY_TREE) if installed else (POE_TREE,)
     require(isinstance(data, dict) and data.get("tree") in allowed
             and data == manifest(engine, data["tree"]), "This Wine build does not match a supported engine.")
     return data

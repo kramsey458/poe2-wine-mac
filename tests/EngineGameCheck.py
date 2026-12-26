@@ -69,6 +69,11 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(set(data["files"]), set(self.legacy + host + dns))
         self.receipt.write_text(json.dumps(data))
         self.assertEqual(receipt.verify_build(self.engine), data)
+        previous = dict(data, tree=receipt.SPACE_TREE)
+        self.receipt.write_text(json.dumps(previous))
+        self.assertEqual(receipt.verify_build(self.engine, installed=True), previous)
+        with self.assertRaises(SystemExit):
+            receipt.verify_build(self.engine)
         self.files(self.wow)
         with self.assertRaises(SystemExit):
             receipt.manifest(self.engine)
@@ -78,17 +83,20 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(set(data["files"]), set(self.legacy + self.wow + host + dns + [dns32]))
         self.receipt.write_text(json.dumps(data))
         self.assertEqual(receipt.verify_build(self.engine, installed=True), data)
+        self.receipt.write_text(json.dumps(dict(data, tree=receipt.SPACE_TREE)))
+        self.assertEqual(receipt.verify_build(self.engine, installed=True)["files"], data["files"])
         for name in host + dns + [dns32]:
             original = self.engine / name
             saved = original.rename(self.root / "saved")
             original.symlink_to(saved)
             with self.assertRaises(SystemExit):
-                receipt.verify_build(self.engine)
+                receipt.verify_build(self.engine, installed=True)
             saved.replace(original)
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "example.wrong",
                         self.engine / app], check=True, stderr=subprocess.PIPE)
-        with self.assertRaises(SystemExit):
-            receipt.manifest(self.engine)
+        for tree in receipt.HOST_TREES:
+            with self.assertRaises(SystemExit):
+                receipt.manifest(self.engine, tree)
 
 
 if __name__ == "__main__":

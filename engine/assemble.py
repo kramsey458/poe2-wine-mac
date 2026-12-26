@@ -43,7 +43,8 @@ MAC_TREE = "2c90a5887734985e17a13feed53ba1d180046405"
 DISPLAY_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
 CACHE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
 DNS_TREE = "2298345258aa92b7a923d0229c3eefe4384924d2"
-POE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
+SPACE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
+POE_TREE = "11f91bea0c6ba7b03cd64a13770048a73c431922"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -155,6 +156,9 @@ def assemble(src, cache, mirror=None, offline=False):
     tree = git("write-tree").decode().strip()
     require(tree == DNS_TREE, "Unexpected DNS source tree " + tree)
     git("apply", "--index", Path(__file__).resolve().with_name("game-space.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == SPACE_TREE, "Unexpected Game Space source tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("display-readers.patch"))
     tree = git("write-tree").decode().strip()
     require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
     print("PoE 2", tree, flush=True)

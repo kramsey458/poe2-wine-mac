@@ -14,6 +14,12 @@ A separate evaluation profile reached DirectX 12 at 2560 × 1440. The old build 
 
 This establishes persistence. It does not measure a hit rate, shader compilation time, endgame performance or a frame-rate gain. The launcher copies only the two size readings or a generic failure notice to its startup summary.
 
+## Multiple readers
+
+In 0.5.0, a reader that faults on a newly backed page can retry after another thread has already made that page accessible. The retry checks the page, view identity and requested access under Wine’s virtual memory lock. A second fault from the same thread on the same page cannot keep retrying. Existing file permissions, guard pages and the end of the file still apply.
+
+In a local x64 Wine test, eight simultaneous readers visited each of 48 newly backed pages. The earlier engine reported 336 access violations in 384 reads. Eight writers using separate bytes saw 336 in 384 attempts. The corrected build reported zero in both runs. The test uses a temporary file. It measures correctness under contention, without estimating how often the game encounters it.
+
 ## Independent check
 
 [FileViewCheck.c](../tests/FileViewCheck.c) creates a temporary Windows file. It checks rejected operations, partial pages, writes, offsets, two views, repeated commits and a 100 GiB reservation. Compile it with the same LLVM MinGW toolchain as Wine and run in an expendable prefix. No game or Apple graphics files are required.
@@ -21,6 +27,8 @@ This establishes persistence. It does not measure a hit rate, shader compilation
 ```sh
 "$BUILD/llvm/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror tests/FileViewCheck.c -lntdll -o "$SCRATCH/FileViewCheck.exe"
 WINEPREFIX="$SCRATCH/Prefix" POE_WINE_FILE_RESERVE=1 "$BUILD/engine/bin/wine" "$SCRATCH/FileViewCheck.exe"
+"$BUILD/llvm/bin/x86_64-w64-mingw32-clang" -fms-extensions -O2 -Wall -Werror tests/ConcurrentViewCheck.c -lntdll -o "$SCRATCH/ConcurrentViewCheck.exe"
+WINEPREFIX="$SCRATCH/Prefix" POE_WINE_FILE_RESERVE=1 "$BUILD/engine/bin/wine" "$SCRATCH/ConcurrentViewCheck.exe"
 WINEPREFIX="$SCRATCH/Prefix" "$BUILD/engine/bin/wineserver" -w
 ```
 
