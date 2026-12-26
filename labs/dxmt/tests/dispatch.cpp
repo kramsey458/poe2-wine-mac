@@ -109,6 +109,11 @@ int main() {
                 UINT base=start+job*threads, code=run*1000000+round*100+job;
                 UINT args[]{base,prior,n,code};
                 cmd->SetComputeRoot32BitConstants(1,4,args,0);
+                if (!job) {
+                    cmd->Dispatch(0,1,1);
+                    cmd->Dispatch(1,0,1);
+                    cmd->Dispatch(1,1,0);
+                }
                 cmd->Dispatch(threads/64,1,1);
                 ++dispatches;
                 for (UINT lane=0;lane<threads;lane++) {

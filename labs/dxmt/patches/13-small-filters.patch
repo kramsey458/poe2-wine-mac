@@ -1,0 +1,196 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -115,6 +115,7 @@
+ struct RenderEncoderData : EncoderData {
+   TileEdges leading, trailing;
+   bool has_draws = false, outputs_only = true, placed = false;
++  bool single_sample = true;
+   unsigned repeated_bindings = 0;
+   bool has_barrier = false;
+   std::array<RenderEncoderColorAttachmentData, 8> colors{{}};
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -297,9 +297,11 @@
+   struct Target {
+     TextureViewRef view;
+     UINT width = 0, height = 0, layers = 0, plane = 0, flags = 0, aspects = 0;
++    bool single_sample = false;
+     bool operator==(const Target &b) const {
+       return view.ptr() == b.view.ptr() && width == b.width && height == b.height &&
+-             layers == b.layers && plane == b.plane && flags == b.flags && aspects == b.aspects;
++             layers == b.layers && plane == b.plane && flags == b.flags && aspects == b.aspects &&
++             single_sample == b.single_sample;
+     }
+   };
+   struct Targets {
+@@ -324,6 +326,7 @@
+     if (!view.texture || target.RenderTargetArrayLength > UINT16_MAX) return false;
+     out.view = view;
+     out.width = target.Width;
++    out.single_sample = target.Texture->sampleCount() == 1;
+     out.height = target.Height;
+     out.layers = target.RenderTargetArrayLength;
+     out.plane = target.DepthPlane;
+@@ -584,6 +587,7 @@
+       for (unsigned i = 0; i < targets_.count; i++) {
+         const auto &target = targets_.colors[i];
+         if (!target.view) continue;
++        render->single_sample &= target.single_sample;
+         auto &rt = render->colors[i];
+         rt.attachment = target.view;
+         rt.depth_plane = target.plane;
+@@ -1027,7 +1031,9 @@
+
+   void STDMETHODCALLTYPE
+   Dispatch(UINT X, UINT Y, UINT Z) {
+-    if (!PreDispatch())
++    // An empty grid issues no work. Do not consume a pending ordering
++    // edge or create an encoder just to dispatch zero threadgroups.
++    if (!X || !Y || !Z || !PreDispatch())
+       return;
+
+     if (type_ == D3D12_COMMAND_LIST_TYPE_DIRECT && ComputeEncoderData::group_dispatches()) {
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -99,7 +99,24 @@
+   D3D12_COMMAND_QUEUE_DESC desc_;
+   const bool compute_abba_ = env::getEnvVar("DXMT_LAB_COMPUTE") == "abba";
+   uint64_t presents_ = 0;
++  bool distribute_ = false, distribute_abba_ = false;
+
++  bool distribute() const {
++    return distribute_ && (!distribute_abba_ || ((presents_ / 240 + 1) & 2));
++  }
++
++  // A small color filter can leave GPU cores idle. On the tested device
++  // a 188 x 106 pass has 24 default tiles and 84 with a 16 x 16 tile.
++  static bool underfilled(const RenderEncoderData &pass) {
++    if (pass.render_target_count != 1 || !pass.colors[0].attachment || !pass.single_sample ||
++        pass.depth.attachment || pass.stencil.attachment || pass.colors[0].resolve_attachment ||
++        !pass.has_draws || !pass.outputs_only || pass.use_visibility_result || pass.default_raster_sample_count ||
++        pass.render_target_array_length || pass.cmd_prepass_tail->type != WMTComputeCommandNop) return false;
++    const unsigned cols = (pass.render_target_width + 31) / 32;
++    const unsigned rows = (pass.render_target_height + 31) / 32;
++    return cols > 1 && rows > 1 && cols * rows <= 32;
++  }
++
+   bool parallel_compute() const {
+     return desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && ComputeEncoderData::group_dispatches() &&
+            (!compute_abba_ || ((presents_ / 240 + 1) & 2));
+@@ -124,6 +141,10 @@
+     unsigned folded = 0, repeated = 0, parallel = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+     uint64_t start = 0, end = 0;
++    uint64_t ticket = 0;
++    bool policy = false;
++    bool small_tiles = false;
++    unsigned distributed = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -139,7 +160,7 @@
+     unsigned frames = 0, buffers = 0, invalid = 0, render = 0, compute = 0, blit = 0, clear = 0;
+     uint64_t busy = 0, present = 0, last = 0, first = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+-    unsigned folded = 0, repeated = 0;
++    unsigned folded = 0, repeated = 0, parallel = 0, distributed = 0;
+
+     void add(const Timing &s) {
+       const bool displayed = !std::strcmp(s.kind, "present");
+@@ -152,6 +173,8 @@
+       repeated += s.repeated;
+       joined += s.joined;
+       joined_pixels += s.joined_pixels;
++      parallel += s.parallel;
++      distributed += s.distributed;
+       clear_pixels += s.clear_pixels;
+       folded_pixels += s.folded_pixels;
+       if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
+@@ -167,7 +190,9 @@
+       if (!displayed || ++frames < 60) return;
+       Logger::info(str::format("LABFRAME ", frames, " ", buffers, " ", render, " ", compute, " ", blit,
+                                " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid,
+-                               " ", folded, " ", clear_pixels, " ", folded_pixels, " ", repeated));
++                               " ", folded, " ", clear_pixels, " ", folded_pixels, " ", repeated,
++                               " ", s.ticket + 1, " ", unsigned(s.policy), " ", parallel,
++                               " ", unsigned(s.small_tiles), " ", distributed));
+       if (TileEdges::enabled())
+         Logger::info(str::format("LABTILES ", joined, " ", joined_pixels));
+       *this = {};
+@@ -210,6 +235,10 @@
+         stats.start = MTLCommandBuffer_property(inflight.cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
+         stats.end = inflight.cmdbuf.gpuEndTime();
+         stats.failed = inflight.cmdbuf.status() != WMTCommandBufferStatusCompleted;
++        // Keep window markers on the completion thread alongside the
++        // frames they describe, irrespective of the CPU's queue lead.
++        if (frames_ && compute_abba_ && !std::strcmp(stats.kind, "present") && stats.ticket % 240 == 0)
++          Logger::info(str::format("LABWINDOW ", stats.ticket, " ", unsigned(stats.policy)));
+         if (frames_)
+           cost.add(stats);
+         else
+@@ -284,8 +313,9 @@
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+-      unsigned parallel = 0, joined = 0;
++      unsigned parallel = 0, joined = 0, distributed = 0;
+       for (const auto &s : samples_) {
++        distributed += s.distributed;
+         parallel += s.parallel;
+         joined += s.joined;
+         Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",
+@@ -295,6 +325,8 @@
+         Logger::info(str::format("LABPARALLEL ", parallel));
+       if (TileEdges::enabled())
+         Logger::info(str::format("LABTILES ", joined));
++      if (distribute_)
++        Logger::info(str::format("LABGRID ", distributed));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+     }
+   }
+@@ -306,6 +338,10 @@
+     desc_.NodeMask = 1; // typically 1 GPU only
+
+     auto metal_device = device_->GetMTLDevice();
++    const auto grid = env::getEnvVar("DXMT_LAB_DISTRIBUTE");
++    distribute_abba_ = grid == "abba";
++    distribute_ = (distribute_abba_ || grid == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
++                  metal_device.supportsFamily(WMTGPUFamilyApple9);
+     queue_ = metal_device.newCommandQueue(kCommandQueueSize);
+     if (!queue_)
+       return E_FAIL;
+@@ -494,6 +530,10 @@
+             render_pass_info.render_target_array_length = data->render_target_array_length;
+             render_pass_info.render_target_width = data->render_target_width;
+             render_pass_info.render_target_height = data->render_target_height;
++            if (distribute() && underfilled(*data)) {
++              render_pass_info.tile_width = render_pass_info.tile_height = 16;
++              if (timing_) ++scope.inflight.stats.distributed;
++            }
+             if (data->use_visibility_result)
+               render_pass_info.visibility_buffer = visibility_buffer;
+           }
+@@ -549,7 +589,7 @@
+           auto data = static_cast<ComputeEncoderData *>(current);
+           if (timing_) ++scope.inflight.stats.compute;
+           const bool concurrent = data->independent && !data->generated && parallel_compute();
+-          if (timing_ && !frames_ && concurrent) ++scope.inflight.stats.parallel;
++          if (timing_ && concurrent) ++scope.inflight.stats.parallel;
+           auto encoder = cmdbuf.computeCommandEncoder(concurrent);
+           encoder.waitForFence(fence_);
+           encoder.encodeCommands(&data->cmd_head);
+@@ -678,9 +718,12 @@
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "present";
+-    if (compute_abba_ && frames_ && presents_ % 240 == 0)
+-      Logger::info(str::format("LABWINDOW ", presents_, " ", unsigned(parallel_compute())));
++    if (frames_) {
++      scope.inflight.stats.ticket = presents_;
++      scope.inflight.stats.policy = parallel_compute();
++      scope.inflight.stats.small_tiles = distribute();
++    }
+     ++presents_;
+     auto &cmdbuf = scope.inflight.cmdbuf;
+
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);

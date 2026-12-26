@@ -7,7 +7,12 @@
 
 enum test { SCISSOR, REPLACE_SLOT, SIBLINGS, SPLIT, ACQUIRE, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
 static const char *const test_name[] = {"scissor", "slot", "siblings", "split", "acquire", "array", "barrier", "mrt", "depth", "prepass"};
-enum { W = 79, H = 43, PITCH = 512, STRIDE = H * PITCH + GUARD_BYTES, CAPACITY = 2 };
+#ifdef FILTER_TARGET
+enum { W = 188, H = 106, PITCH = 768 };
+#else
+enum { W = 79, H = 43, PITCH = 512 };
+#endif
+enum { STRIDE = H * PITCH + GUARD_BYTES, CAPACITY = 2 };
 enum { A, B, ALIAS_A, ALIAS_B, MUTABLE, SLICE0, SLICE1, VIEW_COUNT };
 enum shade { BLACK, BLUE, YELLOW, CYAN, RED, GREEN, COORDINATES };
 static const uint32_t packed[] = {0xff000000, 0xffff0000, 0xff00ffff, 0xffffff00, 0xff0000ff, 0xff00ff00};

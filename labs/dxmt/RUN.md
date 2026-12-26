@@ -33,8 +33,16 @@ transitions at the start of the second list must keep two encoders. The
 runner checks for exactly four joins and compares all pixels and padding
 in both modes.
 
+On Apple GPU family 9 and newer, add an explicit `--case filters` with the
+source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
+output and checks 597,840 pixels with guard bytes. The lab must report 18
+eligible encoders and exactly four joins. Depth, array and multi-target
+workloads retain the default tile size. On older hardware leave this optional
+probe out. The driver keeps the default tile size there.
+
 The dispatch probe enables concurrent compute for its own process. It checks
-1,584 dispatches across 16 submissions, compares 4,353,024 results with an
+empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
+compares 4,353,024 results with an
 integer CPU reference and checks guard bytes on every run. It requires 16
 concurrent encoders and alternates global UAV barriers, resource UAV barriers
 and pairs of transitions. Run it with `--case dispatch --dxc dxc_2026_11_26.zip`.

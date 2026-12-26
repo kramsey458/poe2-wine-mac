@@ -23,6 +23,14 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
 
+## Small filters in 0.5.0
+
+In a lab process with the source-built bridge, set `DXMT_LAB_DISTRIBUTE=1` to split some small render targets into 16 × 16 Metal tiles on Apple GPU family 9 and newer. This changes how the GPU divides the existing pixels among cores. It leaves the image size, shader math, samples and effects intact.
+
+The policy counts how many 32 × 32 tiles cover a target. It chooses smaller tiles for a two-dimensional grid with at most 32 tiles and at least two along each axis. A 188 × 106 filter then has 84 work units instead of 24. It requires a direct queue, one single-sample color target, known shader outputs, and no depth, stencil, array, resolve, query or indirect prepass. Larger passes use the Metal default. The policy defaults to off. Use `abba` in place of `1` to alternate the policy in 240-present blocks.
+
+On an M5 Pro in Clearfell at 3016 × 1702, the instrumented build displayed 60.55 FPS with the default tile size and 62.87 with this policy. That saved 0.61 ms per displayed frame. The two arms alternated in the same launch for 16 blocks after 3,840 presents. All blocks had 180 consecutive display intervals after excluding the first 60. Both used concurrent dispatch, render-pass sharing and native color layouts. A separate compiler experiment was balanced across both arms and had no measurable effect. These figures describe this scene and cannot be added to figures from other sessions.
+
 ## Keep adjacent draws on the GPU tiles in 0.4.0
 
 Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive draws share a Metal render encoder. Across command lists in the same submission, the queue checks that the views, sizes, load and store actions, and attachment transitions agree. It replays both streams without rewriting either list. This can avoid writing the image out to memory and immediately fetching it again.
@@ -50,7 +58,7 @@ The driver now captures render target and depth views at bind time. Reusing a de
 - The draw probe compares every pixel of a 3016 × 1702 target. The pass probe separates full clears, repeated bindings, disjoint strips and a single draw. The compute probes compare four channels per pixel across three threadgroup shapes.
 - The switch probe checks a shader that has multiple edges from one block into a join. The compiler must retain one incoming value per edge. The runner rejects this case on the original v0.81 bridge.
 - `DXMT_LAB_TIMING=1` records up to 4,096 command buffers per queue during short probes. The transcript includes encoder counts and GPU timestamps. The runner rejects missing or incomplete batches.
-- `DXMT_LAB_FRAMES=1` reports totals per 60 presents on the presenting queue. `LABFRAME` fields are presents, buffers, render encoders, compute encoders, blit encoders, standalone clears, GPU interval union in ns, present buffer time in ns, first start, last end, invalid samples, merged clears, total clear pixels, merged clear pixels and repeated bindings. Standalone clears also count as render encoders. Pixel counts describe attachment areas. They cannot predict physical memory traffic. Discard invalid timing bins. Never sum times across overlapping queues.
+- `DXMT_LAB_FRAMES=1` reports totals per 60 presents on the presenting queue. `LABFRAME` fields are presents, buffers, render encoders, compute encoders, blit encoders, standalone clears, GPU interval union in ns, present buffer time in ns, first start, last end, invalid samples, merged clears, total clear pixels, merged clear pixels and repeated bindings. Starting in 0.5.0 the last five fields give the cumulative present count, concurrent policy, actual concurrent encoder count, small-tile policy and actual small-tile pass count. `LABWINDOW` now runs on the same completion thread. Standalone clears also count as render encoders. Pixel counts describe attachment areas. They cannot predict physical memory traffic. Discard invalid GPU timing bins. Never sum times across overlapping queues.
 - `DXMT_LAB_PRESENT=1` reports when Metal actually displays or drops a drawable. This is independent of command completion. The probe does not capture any images.
 
 ## Scope
