@@ -6,7 +6,6 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,7 +26,7 @@ import client
 import graphics
 import receipt
 from build import check_host
-from assemble import POE_TREE, require
+from assemble import POE_TREE, digest, require
 
 VERSION = receipt.RELEASE
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -63,14 +62,14 @@ def runtime(engine, *, installed=False):
     files = receipt.verify_build(engine, installed=installed)["files"].copy()
     lib = engine / "lib"
     graphics.verify(lib, original=False)
-    for name, digest in graphics.BRIDGES.items():
-        files[f"lib/wine/x86_64-windows/{name}.dll"] = digest
-    for name, (_, digest) in graphics.SIGNED.items():
+    for name, sha in graphics.BRIDGES.items():
+        files[f"lib/wine/x86_64-windows/{name}.dll"] = sha
+    for name, (_, sha) in graphics.SIGNED.items():
         suffix = "/Versions/A/D3DMetal" if name.endswith(".framework") else ""
-        files["lib/external/" + name + suffix] = digest
+        files["lib/external/" + name + suffix] = sha
     for dep in sorted(lib.glob("*.dylib")):
         require(dep.resolve() == dep and dep.is_file(), "Unexpected Wine library.")
-        files["lib/" + dep.name] = hashlib.sha256(dep.read_bytes()).hexdigest()
+        files["lib/" + dep.name] = digest(dep)
     return files
 
 
@@ -187,11 +186,11 @@ def previous_app(current, app):
     require(record.is_file() and record.resolve() == record and record.stat().st_size < 512,
             "No previous app and engine pair is available for this installation.")
     entry = record.read_text().strip().split()
-    require(len(entry) == 2 and re.fullmatch(r"PoE-Wine-\d+\.\d+\.\d+-[0-9a-f]{10}\.zip", entry[0]),
+    require(len(entry) == 2 and re.fullmatch(r"[0-9a-f]{64}", entry[1]) and
+            re.fullmatch(r"PoE-Wine-\d+\.\d+\.\d+-[0-9a-f]{10}\.zip", entry[0]),
             "Invalid rollback record.")
     archive = RELEASES / entry[0]
-    require(archive.resolve() == archive and archive.is_file() and archive.stat().st_size <= 32 << 20 and
-            hashlib.sha256(archive.read_bytes()).hexdigest() == entry[1], "The saved launcher changed.")
+    require(archive.resolve() == archive and digest(archive, 32 << 20) == entry[1], "The saved launcher changed.")
     subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, app.parent], check=True)
     require(active(app)[0] != current[0], "The previous app uses the current engine.")
 
@@ -205,19 +204,19 @@ def activate(candidate, current):
         staged = Path(folder) / backup.name
         subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", APP, staged], check=True)
         subprocess.run(["/usr/bin/unzip", "-tq", staged], check=True)
-        publish(staged, backup)
         original = APP.stat()
         if target[0] != current[0]:
             # Prepare the reverse link for the incoming engine before the single
             # commit point. App-only refreshes keep the last engine rollback.
             record = Path(folder) / "rollback"
-            record.write_text(f"{backup.name} {hashlib.sha256(backup.read_bytes()).hexdigest()}\n")
+            record.write_text(f"{backup.name} {digest(staged, 32 << 20)}\n")
             link = RELEASES / (target[0].name + ".rollback")
             previous = os.path.lexists(link)
             require(not previous or (link.is_file() and link.resolve() == link), "Invalid rollback record.")
             # Exchange an existing record into the staging directory until
             # the app check passes. Never discard the old link on a failed swap.
             replacement = record.stat()
+        publish(staged, backup)
         try:
             if target[0] != current[0]:
                 publish(record, link, swap=previous)

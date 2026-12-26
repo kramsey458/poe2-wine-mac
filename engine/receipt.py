@@ -1,14 +1,13 @@
 """Bind a locally built Wine engine to the assembled source tree and architecture."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import plistlib
 import subprocess
 
 from assemble import (CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE, QUEUE_TREE, READERS_TREE,
-                      REPLY_TREE, SPACE_TREE, VERSION, require)
+                      REPLY_TREE, SPACE_TREE, VERSION, digest, require)
 
 RELEASE = "0.6.2"
 HOST_TREES = (POE_TREE, REPLY_TREE, QUEUE_TREE, READERS_TREE, SPACE_TREE)
@@ -47,7 +46,7 @@ def manifest(engine, tree=POE_TREE):
     for relative in files:
         path = engine / relative
         require(path.is_file() and path.resolve() == path, "Missing Wine file " + relative)
-        results[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        results[relative] = digest(path)
     if tree in HOST_TREES or tree == LAB_GRID_TREE:
         verify_host(engine / GAME_APP)
     return dict(wine=VERSION, tree=tree, wow64=wow, files=results)

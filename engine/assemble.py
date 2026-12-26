@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -139,13 +140,24 @@ def fetch(cache, name, url, expected, offline=False):
     return path
 
 
-def digest(path):
-    require(path.is_file() and not path.is_symlink(), "Expected a regular source file " + path.name)
-    h = hashlib.sha256()
-    with path.open("rb") as file:
-        for piece in iter(lambda: file.read(1 << 20), b""):
-            h.update(piece)
-    return h.hexdigest()
+def digest(path, max_bytes=None):
+    """Hash a regular file with one bounded buffer, including large Wine libraries."""
+    invalid = "Expected a regular file " + path.name
+    require(path.is_file() and not path.is_symlink(), invalid)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb", buffering=0) as file:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and os.path.samestat(info, path.lstat()), invalid)
+        require(max_bytes is None or info.st_size <= max_bytes, "File too large " + path.name)
+        h = hashlib.sha256()
+        block = memoryview(bytearray(min(info.st_size + 1, 256 << 10)))
+        total = 0
+        while count := file.readinto(block):
+            total += count
+            require(total <= info.st_size, "File grew while hashing " + path.name)
+            h.update(block[:count])
+        require(total == info.st_size, "File shrank while hashing " + path.name)
+        return h.hexdigest()
 
 
 def verify(path, expected):
