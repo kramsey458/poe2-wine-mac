@@ -37,6 +37,14 @@ FIXTURES = {
     "loop-varying": ("native/stress.hlsl", "STRESS_RS", ["-DVARYING_TRIPS=1"]),
     "loop-fixed": ("native/stress.hlsl", "STRESS_RS", ["-DFIXED_TRIPS=1"]),
     "loop-even": ("native/stress.hlsl", "STRESS_RS", ["-DEVEN_TRIPS=1"]),
+    "quad": ("native/layer.hlsl", "LAYER_RS", []),
+    "quad-strict": ("native/layer.hlsl", "LAYER_RS", ["-Gis"]),
+    "quad-records": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "quad-loop": ("native/stress.hlsl", "STRESS_RS", []),
+    "edges": ("native/edges.hlsl", "EDGE_RS", []),
+    "wave": ("native/edges.hlsl", "EDGE_RS", ["-DWAVE=1"]),
+    "early": ("native/edges.hlsl", "EDGE_RS", ["-DEARLY=1"]),
+    "depth": ("native/edges.hlsl", "EDGE_RS", ["-DDEPTH=1"]),
 }
 
 
@@ -113,17 +121,27 @@ def main():
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env)
     for name in FIXTURES:
-        verify_only = name in ("bounds", "sparse") or (name.startswith("loop") and name not in ("loop", "loop-strict"))
+        exclusion = name in ("wave", "early", "depth")
+        verify_only = exclusion or name in ("bounds", "sparse", "edges") or (
+            name.startswith("loop") and name not in ("loop", "loop-strict"))
         flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
                              cwd=output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (output / f"{name}.log").write_text(run.stdout)
         print(run.stdout, end="", flush=True)
         run.check_returncode()
+        sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        quads = name.startswith("quad") or name == "edges"
+        eligible = "1" if name == "quad-loop" else "3"
+        require(sites == ([("3", eligible)] if quads else []), f"{name} unexpected quad exits")
+        if name == "edges" or exclusion:
+            continue
         counts = re.findall(r"^LABREAD (\d+) (\d+) (\d+)$", run.stdout, re.MULTILINE)
         loops = name.startswith("loop")
-        require(len(counts) == (2 if loops else 1) and all(int(x) > 0 for x in counts[0][1:]),
+        require(len(counts) == (2 if loops or quads else 1) and all(int(x) > 0 for x in counts[0][1:]),
                 f"{name} must exercise the grouped reader with triples and quads")
+        if quads:
+            require(counts[0] == counts[1], f"Grouped reads changed in {name}")
         expanded = [s.split() for s in run.stdout.splitlines() if s.startswith("LABLOOP")]
         if loops:
             require(counts[0] == counts[1], f"Grouped reads changed in {name}")

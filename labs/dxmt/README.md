@@ -39,6 +39,16 @@ Omit `--time` for a pixel check. After a build, run `cd metal-out` and `./materi
 * `layer` and `strict` compare both packed color targets under three discard masks. The latter uses DXC's strict math option. `stress` uses a dynamic loop and mixed data types. Every candidate pixel must match before timing that material.
 * Times use GPU command-buffer intervals for three draws per submission. Each mask gets two warmup blocks and twelve measured blocks alternating ABBA and BAAB. The logs show each median and the median paired saving in microseconds, followed by the fourth and tenth ordered savings. Negative values mean a slower candidate. This measures shader and render-target work only. A real frame includes CPU work, other passes and presentation.
 
+## Stop shading discarded pixel groups in 0.10.0
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_QUAD_EXIT=1` in the isolated lab process. The early exit defaults to off. Neighboring pixels use each other to compute gradients for texture sampling. When a DXIL pixel shader reaches a discard together, the translator checks the four pixels of each 2 × 2 group before they take different branches. Every original discard still runs. The group can skip the rest of the shader only if all four pixels take that discard.
+
+The pass targets single-sample color draws on Apple GPU family 9 and newer. It skips shaders with unordered access views, early depth tests, depth or stencil outputs, wider group operations or unknown side effects. Starting at the first branch, it follows up to eight consecutive discard conditions. It stops at any other branch or loop. A site must have at least 256 instructions or four texture operations left. Each lane reads the three other votes directly so an earlier discard cannot interrupt the exchange.
+
+The native `edges` case cycles through all 4,096 combinations of three four-bit masks. It compares 320,936 pixels including small triangles and odd scissor edges and checks surviving horizontal and vertical gradients against a CPU calculation. The `wave`, `early` and `depth` cases require identical compiled bytes with the switch on and off. The same check covers a regular shader when grouped reads are off.
+
+On one M5 Pro with grouped reads in both variants, `quad-records` saved a median 0.73 ms at full coverage and 0.28 ms at medium coverage. It cost 0.11 ms with heavy discard. The simpler `quad` material saved 0.25 ms at full coverage. The numbers cover individual synthetic draws. A scene can contain many different materials and coverage patterns.
+
 ## Share structured record addresses in 0.9.0
 
 The grouped reader now handles scalar and nonadjacent fields. Adjacent fields can share a bounds check and base address even when loaded in separate instructions. The translator keeps the requested word order, skips unused lanes and starts a fresh group when a load would run past the eight-word zero row. This keeps large invalid indices from wrapping back to the start of a view. Failed heap allocations return an error before the driver writes the zero row.

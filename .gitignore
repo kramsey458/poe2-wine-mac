@@ -31,6 +31,8 @@
 !/labs/dxmt/patches/
 !/labs/dxmt/patches/*.patch
 !/labs/dxmt/native/
+!/labs/dxmt/native/edges.hlsl
+!/labs/dxmt/native/edges.hpp
 !/labs/dxmt/native/layer.hlsl
 !/labs/dxmt/native/stress.hlsl
 !/labs/dxmt/native/material.mm

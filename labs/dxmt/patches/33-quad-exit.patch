@@ -1,0 +1,286 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -1,6 +1,5 @@
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+-#include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Module.h"
+@@ -25,6 +24,8 @@
+ #include "llvm/Transforms/Utils/Mem2Reg.h"
+ #include "llvm/Analysis/AssumptionCache.h"
+ #include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/IRBuilder.h"
+ #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
+ #include "llvm/Analysis/TargetTransformInfo.h"
+@@ -250,6 +251,179 @@
+       expandPixelLoop(fn, FAM);
+ }
+
++// A discarded fragment can still supply gradients to a live neighbor.
++// Vote only on a straight sequence of discard diamonds starting at entry.
++// Keep the original discard diamond intact for mixed quads.
++static bool
++ordinaryColorOutputs(Function &fn) {
++  auto *entry = fn.getParent()->getNamedMetadata("air.fragment");
++  if (!entry || entry->getNumOperands() != 1)
++    return false;
++  auto *record = entry->getOperand(0);
++  if (record->getNumOperands() != 3)
++    return false;
++  auto *value = dyn_cast_or_null<ValueAsMetadata>(record->getOperand(0));
++  auto *out = dyn_cast_or_null<MDNode>(record->getOperand(1));
++  if (!value || value->getValue() != &fn || !out || out->getNumOperands() == 0)
++    return false;
++  for (const auto &field : out->operands()) {
++    auto *info = dyn_cast_or_null<MDNode>(field);
++    if (!info || !info->getNumOperands())
++      return false;
++    auto *kind = dyn_cast_or_null<MDString>(info->getOperand(0));
++    if (!kind || kind->getString() != "air.render_target")
++      return false;
++  }
++  SmallPtrSet<MDNode *, 32> seen;
++  SmallVector<MDNode *, 16> pending{record};
++  while (!pending.empty()) {
++    auto *node = pending.pop_back_val();
++    if (!seen.insert(node).second)
++      continue;
++    for (const auto &op : node->operands()) {
++      if (auto *list = dyn_cast_or_null<MDNode>(op))
++        pending.push_back(list);
++      if (auto *attr = dyn_cast_or_null<MDString>(op)) {
++        StringRef name = attr->getString();
++        if (name == "air.sample" || name.startswith("air.sample_") || name == "air.raster_order_group" ||
++            name == "early_fragment_tests")
++          return false;
++      }
++    }
++  }
++  return true;
++}
++
++void
++retirePixelQuads(Function &fn) {
++  auto *module = fn.getParent();
++  if (fn.isDeclaration() || fn.hasOptNone() || fn.getInstructionCount() > 8000 ||
++      module->getNamedValue("air.quad_shuffle_xor.u.i32"))
++    return;
++  auto *pred = &fn.getEntryBlock();
++  auto *test = dyn_cast<BranchInst>(pred->getTerminator());
++  if (!test || !test->isConditional() || !ordinaryColorOutputs(fn))
++    return;
++  SmallVector<CallInst *, 8> derivatives;
++  unsigned discards = 0;
++  for (auto &bb : fn) {
++    for (auto &i : bb) {
++      if (auto *s = dyn_cast<StoreInst>(&i)) {
++        if (!s->isSimple() || !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
++          return;
++      } else if (auto *l = dyn_cast<LoadInst>(&i)) {
++        if (!l->isSimple())
++          return;
++      } else if (auto *call = dyn_cast<CallInst>(&i)) {
++        auto *callee = call->getCalledFunction();
++        if (!callee || !callee->isDeclaration())
++          return;
++        auto name = callee->getName();
++        if (name == "air.discard_fragment") {
++          if (&bb == pred || call->arg_size() || !call->getType()->isVoidTy())
++            return;
++          ++discards;
++          continue;
++        }
++        if (name.startswith("air.dfdx.") || name.startswith("air.dfdy.")) {
++          derivatives.push_back(call);
++          continue;
++        }
++        if (!call->onlyReadsMemory())
++          return;
++        if (name.startswith("air.sample_") || name.startswith("air.gather") || name.startswith("air.read_texture"))
++          continue;
++        if (call->isConvergent() ||
++            !(name.startswith("air.fast_") || name.startswith("air.precise_") || name.startswith("air.convert.") ||
++              name.startswith("air.dot.") || name.startswith("air.fma.") || name.startswith("air.fabs.") ||
++              name.startswith("air.min.") || name.startswith("air.max.") || name.startswith("air.saturate.") ||
++              name.startswith("air.sqrt.") || name.startswith("air.rsqrt.") ||
++              (callee->isIntrinsic() && call->doesNotAccessMemory() && !name.contains("wave") &&
++               !name.contains("simd") && !name.contains("quad"))))
++          return;
++      } else if (i.mayWriteToMemory() || i.isAtomic() || isa<CallBase>(i)) {
++        return;
++      }
++    }
++  }
++  if (!discards || fn.getReturnType()->isVoidTy())
++    return;
++  SmallVector<std::pair<BranchInst *, BranchInst *>, 8> pairs;
++  unsigned remaining = fn.getInstructionCount(), samples = 0;
++  auto count = [](BasicBlock &bb) {
++    unsigned n = 0;
++    for (auto &i : bb)
++      if (auto *call = dyn_cast<CallInst>(&i)) {
++        auto name = call->getCalledFunction()->getName();
++        n += name.startswith("air.sample_") || name.startswith("air.read_texture") || name.startswith("air.gather");
++      }
++    return n;
++  };
++  for (auto &bb : fn)
++    samples += count(bb);
++  for (unsigned k = 0; k < 8; ++k) {
++    auto *t = dyn_cast<BranchInst>(pred->getTerminator());
++    if (!t || !t->isConditional())
++      break;
++    auto *a = t->getSuccessor(0), *b = t->getSuccessor(1);
++    if (a->size() != 2 || a->getSinglePredecessor() != pred)
++      std::swap(a, b);
++    if (a->size() != 2 || a->getSinglePredecessor() != pred)
++      break;
++    auto *drop = dyn_cast<CallInst>(&a->front());
++    auto *out = dyn_cast<BranchInst>(a->getTerminator());
++    if (!drop || drop->getCalledFunction()->getName() != "air.discard_fragment" ||
++        !out || !out->isUnconditional() || out->getSuccessor(0) != b || pred_size(b) != 2)
++      break;
++    // Two predecessors and a two-instruction discard arm guarantee
++    // the next site is only reached from this diamond. No partial
++    // votes after a loop, an unrelated branch or a nested discard.
++    remaining -= pred->size() + 2;
++    samples -= count(*pred);
++    if (remaining < 256 && samples < 4)
++      break;
++    pairs.emplace_back(t, out);
++    pred = b;
++  }
++  if (pairs.empty())
++    return;
++  auto &ctx = fn.getContext();
++  for (auto *d : derivatives)
++    d->setConvergent();
++  auto *word = Type::getInt32Ty(ctx);
++  auto *vote = Function::Create(FunctionType::get(word, {word, Type::getInt16Ty(ctx)}, false),
++                                Function::ExternalLinkage, "air.quad_shuffle_xor.u.i32", *module);
++  vote->addFnAttr(Attribute::Convergent);
++  vote->addFnAttr(Attribute::NoUnwind);
++  vote->addFnAttr(Attribute::WillReturn);
++  auto *done = BasicBlock::Create(ctx, "all.discarded", &fn);
++  IRBuilder<> end(done);
++  end.CreateRet(Constant::getNullValue(fn.getReturnType()));
++  for (auto [branch, out] : pairs) {
++    auto *cond = branch->getCondition();
++    if (auto *comparison = dyn_cast<FCmpInst>(cond); comparison && comparison->hasOneUse()) {
++      comparison->setHasNoNaNs(false);
++      comparison->setHasNoInfs(false);
++    }
++    IRBuilder<> b(branch);
++    auto *stable = b.CreateFreeze(cond);
++    branch->setCondition(stable);
++    Value *dead = branch->getSuccessor(1) == out->getParent() ? b.CreateNot(stable) : stable;
++    // Every participating lane reads each neighbor directly. An earlier
++    // discard must never make a missing helper the relay for a live lane.
++    // Freeze the branch predicate once and isolate undefined helper bits.
++    auto *lane = b.CreateZExt(dead, word);
++    Value *quad = lane;
++    for (unsigned k : {1, 2, 3})
++      quad = b.CreateAnd(quad, b.CreateFreeze(b.CreateCall(vote, {lane, b.getInt16(k)})));
++    // The original discard dominates the new return for every lane.
++    BranchInst::Create(done, out->getSuccessor(0), b.CreateICmpNE(quad, b.getInt32(0)), out);
++    out->eraseFromParent();
++  }
++  if (std::getenv("DXMT_LAB_GROUP_LOG"))
++    std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
++}
++
+ // These DX12 helpers match the upstream MSAD and sample-position MSL.
+ // Building directly in the destination LLVM context also preserves typed
+ // pointers on hosts without Xcode's offline Metal tools.
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -7,6 +7,7 @@
+ void initializeModule(llvm::Module &M);
+
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
++void retirePixelQuads(llvm::Function &fn);
+
+ void linkMSAD(llvm::Module &M);
+
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -252,6 +252,7 @@
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+   SM50_SHADER_FLAG_SRV_ZERO_ROW = 1 << 2,
+   SM50_SHADER_FLAG_PIXEL_LOOPS = 1 << 3,
++  SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+ };
+
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1342,11 +1342,14 @@
+   }
+   auto *shader = (SM50ShaderInternal *)pShader;
+   SM50_SHADER_COMMON_DATA *common = nullptr;
+-  const bool loops = shader->dxil && shader_info.uavMap.empty() &&
++  const bool pixel = shader->dxil && shader_info.uavMap.empty() &&
+                      shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER &&
+-                     args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
+-                     (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS);
+-  runOptimizationPasses(*pModule, loops);
++                     args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common);
++  runOptimizationPasses(*pModule, pixel && (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS));
++  if (pixel && (common->flags & SM50_SHADER_FLAG_SRV_ZERO_ROW) &&
++      (common->flags & SM50_SHADER_FLAG_QUAD_EXIT))
++    if (auto *entry = pModule->getFunction(FunctionName))
++      retirePixelQuads(*entry);
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -30,10 +30,15 @@
+ namespace dxmt {
+
+ static SM50_SHADER_FLAG
+-labGraphicsFlags() {
++labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device metal) {
+   static const bool expand = env::getEnvVar("DXMT_LAB_PIXEL_LOOPS") == "1";
++  static const bool quads = env::getEnvVar("DXMT_LAB_QUAD_EXIT") == "1";
++  bool vote = quads && desc->SampleDesc.Count == 1 && desc->RasterizerState.ForcedSampleCount == 0 &&
++              !desc->BlendState.AlphaToCoverageEnable && desc->SampleMask == ~0u &&
++              metal.supportsFamily(WMTGPUFamilyApple9);
+   return SM50_SHADER_FLAG((UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
+-                          (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0));
++                          (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
++                          (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+
+ constexpr WMTCompareFunction kCompareFunctionMap[] = {
+@@ -505,7 +510,7 @@
+     WMT::Reference<WMT::Function> vs_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = labGraphicsFlags();
++    common.flags = labGraphicsFlags(pDesc, metal);
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -751,7 +756,7 @@
+     WMT::Reference<WMT::Function> vsgs_func_strip, vsgs_func_nonstrip, gs_func_strip, gs_func_nonstrip, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = labGraphicsFlags();
++    common.flags = labGraphicsFlags(pDesc, metal);
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -982,7 +987,7 @@
+     WMT::Reference<WMT::Function> vshs_func, ds_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = labGraphicsFlags();
++    common.flags = labGraphicsFlags(pDesc, metal);
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;

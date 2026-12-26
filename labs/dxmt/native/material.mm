@@ -60,7 +60,7 @@ static NSData *readShader(NSString *base, NSString *ext) {
   return b;
 }
 static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
-                                           NSData **capture = nullptr) {
+                                           NSData **capture = nullptr, bool quads = false) {
   const char *name = "ps_material";
   auto bin = readShader(base, @"bin"), rs = readShader(base, @"sig");
   sm50_shader_t s = nullptr;
@@ -70,7 +70,8 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   converted(rc, err);
   SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, SM50_SHADER_METAL_310, {}};
   common.flags = SM50_SHADER_FLAG((grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
-                                  (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0));
+                                  (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
+                                  (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
   SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common,
                                        SM50_SHADER_PSO_PIXEL_SHADER,
                                        ~0u,
@@ -92,7 +93,7 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   if (capture)
     *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  printf("strategy %s, %llu bytes\n", loops ? "expanded" : grouped ? "groups" : "base",
+  printf("strategy %s, %llu bytes\n", quads ? "quads" : loops ? "expanded" : grouped ? "groups" : "base",
          (unsigned long long)bits.Size);
   SM50DestroyBitcode(obj);
   SM50Destroy(s);
@@ -100,6 +101,8 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   auto lib = [gpu newLibraryWithData:data error:&e];
   check(lib != nil, "AIR library", e);
   auto d = [MTLRenderPipelineDescriptor new];
+  if ([base isEqualToString:@"depth"])
+    d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
   d.vertexFunction = vertex;
   d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
   check(d.fragmentFunction != nil, "fragment");
@@ -258,6 +261,7 @@ static double median(std::vector<double> &v) {
   return .5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]);
 }
 #include "views.hpp"
+#include "edges.hpp"
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, nullptr);
@@ -267,17 +271,21 @@ int main(int argc, char **argv) {
     printf("device=%s fixture=%s\n", gpu.name.UTF8String, argv[1]);
     if ([name isEqualToString:@"bounds"] || [name isEqualToString:@"sparse"])
       return verifyViews(name);
+    if ([@[@"edges", @"wave", @"depth", @"early"] containsObject:name])
+      return verifyEdges(name);
     check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
-              @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even" ]
+              @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even",
+              @"quad", @"quad-strict", @"quad-records", @"quad-loop" ]
               containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
+    bool quads = [name hasPrefix:@"quad"];
     bool fixed = [name isEqualToString:@"loop-fixed"];
     bool even = [name isEqualToString:@"loop-even"];
     bool skipped = [name isEqualToString:@"loop-eight"] || fixed || even;
     unsigned start = [name isEqualToString:@"loop-eight"] ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
     NSData *baseline = nil, *candidate = nil;
-    id<MTLRenderPipelineState> p[] = {pipeline(name, loops, false, false, &baseline),
-                                      pipeline(name, true, false, loops, &candidate)};
+    id<MTLRenderPipelineState> p[] = {pipeline(name, loops || quads, false, false, &baseline),
+                                      pipeline(name, true, false, loops, &candidate, quads)};
     if (skipped)
       check([baseline isEqualToData:candidate], "skipped loop changed AIR");
     unsigned errors = 0;
