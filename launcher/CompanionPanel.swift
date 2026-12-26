@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
+final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     let library: ScriptLibrary
     private let title: String
     private let required: String
@@ -19,7 +19,9 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.required = required
     }
 
-    func installMenu() {
+    enum Renderer { case apple, dxmt, dxmtGrid }
+
+    func installMenu(renderer: Renderer = .apple) {
         guard item == nil else { return }
         let icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let button = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: title)
@@ -43,7 +45,11 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
                tip: "Request a full-screen Space at each launch. macOS decides whether to enable Game Mode. Hold Shift at launch to skip once.")
         option("Shorter Metal Queue", key: LaunchOptions.lowLatencyKey,
                tip: "Request two Metal drawables. This can reduce the time frames spend in the queue, but may lower FPS.")
-        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
+        if renderer == .dxmtGrid {
+            option("Reduce Input Delay (Experimental)", key: LaunchOptions.inputPacingKey,
+                   tip: "Requires Shorter Metal Queue. Wait briefly before the game starts another frame. Turn off if motion feels uneven.")
+        }
+        if renderer == .apple && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
             option("Use Metal 3 for DX12", key: LaunchOptions.metal3Key,
                    tip: "Keep DirectX 12 and the installed toolkit. Clear this choice to request Metal 4 where supported.")
         }
@@ -59,6 +65,14 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
         let summary = PresentationSummary.read(library.root.appendingPathComponent("Logs/Game.log"))
         heading.subtitle = summary.map { "Last measured · \($0.menuTitle)" }
         heading.toolTip = summary?.logLine
+    }
+
+    func validateMenuItem(_ entry: NSMenuItem) -> Bool {
+        guard entry.representedObject as? String == LaunchOptions.inputPacingKey else { return true }
+        let prefs = UserDefaults.standard
+        let shortQueue = prefs.bool(forKey: LaunchOptions.lowLatencyKey)
+        entry.state = shortQueue && prefs.bool(forKey: LaunchOptions.inputPacingKey) ? .on : .off
+        return shortQueue
     }
 
     @objc private func toggleOption(_ sender: NSMenuItem) {
