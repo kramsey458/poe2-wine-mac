@@ -1,0 +1,50 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1300,9 +1300,39 @@
+   return STATUS_SUCCESS;
+ }
+
++// Presentation is distinct from command completion. The callbacks report
++// aggregate timings only. They never request drawable or texture contents.
++static void
++trace_drawable(id<MTLDrawable> drawable) {
++  static dispatch_once_t once;
++  static bool enabled;
++  dispatch_once(&once, ^{
++    const char *value = getenv("DXMT_LAB_PRESENT");
++    enabled = value && !strcmp(value, "1");
++  });
++  if (!enabled)
++    return;
++  if (!drawable) {
++    fprintf(stderr, "LABPRESENT missing drawable\n");
++    return;
++  }
++  static atomic_uint_fast64_t submitted, displayed, dropped;
++  uint64_t ticket = atomic_fetch_add_explicit(&submitted, 1, memory_order_relaxed) + 1;
++  if (ticket == 1)
++    fprintf(stderr, "LABPRESENT first submission\n");
++  [drawable addPresentedHandler:^(id<MTLDrawable> result) {
++    double time = result.presentedTime;
++    uint64_t n = atomic_fetch_add_explicit(time > 0 ? &displayed : &dropped, 1, memory_order_relaxed) + 1;
++    if (n <= 3 || n % 120 == 0)
++      fprintf(stderr, "LABPRESENT ticket=%llu %s=%llu time=%.6f\n",
++              (unsigned long long)ticket, time > 0 ? "displayed" : "dropped", (unsigned long long)n, time);
++  }];
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
++  trace_drawable((id<MTLDrawable>)params->arg);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -1310,6 +1340,7 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  trace_drawable((id<MTLDrawable>)params->arg0);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;

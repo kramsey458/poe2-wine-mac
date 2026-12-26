@@ -1,0 +1,139 @@
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -130,7 +130,8 @@
+     return cp_active;
+   }
+
+-  if ((read_pairs_ || read_triples_ || read_quads_) && std::getenv("DXMT_LAB_GROUP_LOG"))
++  const char *group_log = std::getenv("DXMT_LAB_GROUP_LOG");
++  if ((read_pairs_ || read_triples_ || read_quads_) && group_log && group_log[0] == '1' && !group_log[1])
+     std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
+   return block_map_[&entry.function->getEntryBlock()];
+ }
+@@ -1246,10 +1247,10 @@
+   return (llvm::Value *)nullptr;
+ }
+
+-// Group only the words the original shader consumes. Status reads, unknown
+-// uses, variable field offsets and sparse swizzles retain the original path.
++// Include scalar and sparse accessors. A valid mask only covers requested
++// fields in a single structure. Status and unknown uses take the legacy path.
+ static unsigned
+-groupedReadWidth(CallInst &call, unsigned stride, unsigned &first) {
++structuredReadMask(CallInst &call, unsigned stride, unsigned &field) {
+   auto offset = asU32(call.getArgOperand(3));
+   if (!stride || stride % 4 || !offset || *offset % 4)
+     return 0;
+@@ -1260,11 +1261,9 @@
+       return 0;
+     mask |= 1u << extract->getIndices()[0];
+   }
+-  if (mask != 15 && mask != 7 && mask != 14 && mask != 3 && mask != 6 && mask != 12)
+-    return 0;
+-  first = llvm::countTrailingZeros(mask);
+-  const unsigned width = llvm::countPopulation(mask);
+-  return uint64_t(*offset) + 4 * (first + width) <= stride ? width : 0;
++  field = *offset / 4;
++  const unsigned span = llvm::Log2_32(mask | 1) + 1;
++  return uint64_t(field) + span <= stride / 4 ? mask : 0;
+ }
+
+ llvm::Expected<llvm::Value *>
+@@ -1307,27 +1306,34 @@
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+
+   Value *Words = Constant::getNullValue(FixedVectorType::get(ir.getInt32Ty(), 4));
+-  unsigned first = 0, width = 0;
++  unsigned field = 0, mask = 0;
+   if (Handle->resource_class == ResourceClass::SRV && Buffer->ZeroRow && Buffer->Metadata && !Buffer->GlobalCoherent)
+-    width = groupedReadWidth(Call, Buffer->StructureStride, first);
+-  if (width) {
++    mask = structuredReadMask(Call, Buffer->StructureStride, field);
++  if (mask) {
+     // Compare the element index before byte multiplication can wrap. Even
+     // the last used word is within a complete structure. A null descriptor
+     // has zero length and selects a resident row of zeros in its own heap.
+     auto *bytes = ir.CreateTrunc(Buffer->Metadata, ir.getInt32Ty());
+     auto *length = ir.CreateUDiv(bytes, ir.getInt32(Buffer->StructureStride));
+-    auto *index = ir.CreateAdd(Base, ir.getInt32(first));
++    // Neighboring fields share a checked base. The selected pointer can
++    // reference a 32-byte zero row, so never index it past its eighth word.
++    const unsigned span = llvm::Log2_32(mask) + 1;
++    const unsigned within = (field % 8) + span <= 8 ? field % 8 : 0;
++    auto *start = ir.CreateMul(*Index, ir.getInt32(Buffer->StructureStride / 4));
++    auto *index = ir.CreateAdd(start, ir.getInt32(field - within));
+     auto *address = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {index});
+     auto *ptr = ir.CreateSelect(ir.CreateICmpULT(*Index, length), address, Buffer->ZeroRow);
+-    for (unsigned i = 0; i < width; ++i) {
+-      auto *p = ir.CreateGEP(ir.getInt32Ty(), ptr, {ir.getInt32(i)});
+-      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(first + i));
++    for (unsigned i = 0; i < span; ++i) {
++      if (!(mask & (1u << i)))
++        continue;
++      auto *p = ir.CreateGEP(ir.getInt32Ty(), ptr, {ir.getInt32(within + i)});
++      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(i));
+     }
+-    if (width == 2)
++    if (mask == 3 || mask == 6 || mask == 12)
+       ++read_pairs_;
+-    else if (width == 3)
++    else if (mask == 7 || mask == 14)
+       ++read_triples_;
+-    else
++    else if (mask == 15)
+       ++read_quads_;
+   } else {
+     for (unsigned i = 0; i < 4; i++) {
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -112,6 +112,13 @@
+       mapped_argument_buffer_ =
+           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
+       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
++      if (!mapped_argument_buffer_ || !argument_buffer_gpu_address_) {
++        // Registration happens below. The destructor must neither unregister
++        // this allocation nor free Metal's host mapping as a CPU allocation.
++        mapped_argument_buffer_ = nullptr;
++        buffer_ = nullptr;
++        return E_OUTOFMEMORY;
++      }
+       if (tail) {
+         // One immutable zero row outside the addressable descriptors. It
+         // shares the heap's residency, lifetime and command submission.
+@@ -123,6 +130,8 @@
+       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
+           malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
++      if (!mapped_argument_buffer_)
++        return E_OUTOFMEMORY;
+     }
+
+     return S_OK;
+@@ -326,8 +335,7 @@
+     cpu_storage.type = ShaderVisibleDescriptorType::Null;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+-      gpu_storage.ZeroFilled = {{}};
+-      gpu_storage.ZeroFilled[3] = zero_address_;
++      gpu_storage.ZeroFilled = {0, 0, 0, zero_address_};
+     }
+     return S_OK;
+   }
+@@ -361,8 +369,7 @@
+     for (unsigned i = 0; i < CopyCount; i++) {
+       const auto &origin = descriptors_[From + i];
+       dst->descriptors_[DescriptorTo + i] = origin;
+-      auto &entry = dst->mapped_argument_buffer_[DescriptorTo + i];
+-      entry = mapped_argument_buffer_[From + i];
++      auto entry = mapped_argument_buffer_[From + i];
+       // A staging heap has no GPU address and a source heap can be
+       // released immediately. Resolve the guard in the destination.
+       if (dst->zero_address_) {
+@@ -371,6 +378,7 @@
+         else if (origin.type == ShaderVisibleDescriptorType::Null)
+           entry.ZeroFilled[3] = dst->zero_address_;
+       }
++      dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
+     }
+   }
+ };

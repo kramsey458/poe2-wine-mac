@@ -1,0 +1,88 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -24,6 +24,7 @@
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include <atomic>
++#include <cstring>
+ #include <memory>
+ #include <vector>
+ #include "d3d10_1.h"
+@@ -59,8 +60,39 @@
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+-  const bool timing_ = env::getEnvVar("DXMT_LAB_TIMING") == "1";
++  const bool frames_ = env::getEnvVar("DXMT_LAB_FRAMES") == "1";
++  const bool timing_ = frames_ || env::getEnvVar("DXMT_LAB_TIMING") == "1";
+   std::vector<Timing> samples_;
++
++  // Completion thread only. Keep the union of ordered intervals on this
++  // queue. Other queues can overlap this one and must not be added to it.
++  struct FrameCost {
++    unsigned frames = 0, buffers = 0, invalid = 0, render = 0, compute = 0, blit = 0, clear = 0;
++    uint64_t busy = 0, present = 0, last = 0, first = 0;
++
++    void add(const Timing &s) {
++      const bool displayed = !std::strcmp(s.kind, "present");
++      ++buffers;
++      render += s.render;
++      compute += s.compute;
++      blit += s.blit;
++      clear += s.clear;
++      if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
++        ++invalid;
++      } else {
++        if (!first) first = s.start;
++        if (s.end > last) {
++          busy += s.end - std::max(last, s.start);
++          last = s.end;
++        }
++        if (displayed) present += s.end - s.start;
++      }
++      if (!displayed || ++frames < 60) return;
++      Logger::info(str::format("LABFRAME ", frames, " ", buffers, " ", render, " ", compute, " ", blit,
++                               " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid));
++      *this = {};
++    }
++  };
+
+   struct InflightCommandBuffer {
+     Timing stats{};
+@@ -79,7 +111,8 @@
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+-    if (timing_) samples_.reserve(sample_limit);
++    FrameCost cost{};
++    if (timing_ && !frames_) samples_.reserve(sample_limit);
+     uint64_t internal_seq = 1;
+     for (;;) {
+       inflight_cmdbuf_seq_.wait(internal_seq, std::memory_order_acquire);
+@@ -92,12 +125,15 @@
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+
+-      if (timing_ && samples_.size() < sample_limit) {
++      if (timing_ && (frames_ || samples_.size() < sample_limit)) {
+         auto &stats = inflight.stats;
+         stats.start = MTLCommandBuffer_property(inflight.cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
+         stats.end = inflight.cmdbuf.gpuEndTime();
+         stats.failed = inflight.cmdbuf.status() != WMTCommandBufferStatusCompleted;
+-        samples_.push_back(stats);
++        if (frames_)
++          cost.add(stats);
++        else
++          samples_.push_back(stats);
+       }
+       if (inflight.semaphore)
+         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+@@ -166,7 +202,7 @@
+     inflight_cmdbuf_seq_.store(stop + 1, std::memory_order_release);
+     inflight_cmdbuf_seq_.notify_one();
+     inflight_cmdbuf_wait_thread_.join();
+-    if (timing_) {
++    if (timing_ && !frames_) {
+       unsigned n = 0;
+       for (const auto &s : samples_)
+         Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",

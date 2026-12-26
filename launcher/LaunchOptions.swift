@@ -4,6 +4,7 @@ import Foundation
 struct LaunchOptions {
     static let gameSpaceKey = "RequestGameSpace"
     static let lowLatencyKey = "ShorterMetalQueue"
+    static let inputPacingKey = "DXMTInputPacing"
     static let metal3Key = "UseMetal3"
     static let recordTimingsKey = "RecordFrameTimings"
 
@@ -17,7 +18,7 @@ struct LaunchOptions {
             !flags.isSuperset(of: ["--queue-2", "--standard-queue"])
     }
 
-    let trace, conservative, gameSpace, twoSlots, metal3: Bool
+    let trace, conservative, gameSpace, twoSlots, inputPacing, metal3: Bool
 
     init(_ flags: Set<String>, shift: Bool, defaults: UserDefaults = .standard) {
         conservative = shift || flags.contains("--compatibility")
@@ -26,6 +27,7 @@ struct LaunchOptions {
             (flags.contains("--game-space") || defaults.bool(forKey: Self.gameSpaceKey))
         twoSlots = !conservative && !flags.contains("--standard-queue") &&
             (flags.contains("--queue-2") || defaults.bool(forKey: Self.lowLatencyKey))
+        inputPacing = twoSlots && defaults.bool(forKey: Self.inputPacingKey)
         metal3 = conservative || flags.contains("--metal3") ||
             (!flags.contains("--metal4") && defaults.bool(forKey: Self.metal3Key))
     }

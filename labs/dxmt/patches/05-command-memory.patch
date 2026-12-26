@@ -1,0 +1,109 @@
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -58,23 +58,19 @@
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+
+-  if (!gpu_heap_)
+-    gpu_heap_ = malloc(kGPUHeapSize);
+-  if (!gpu_heap_)
+-    return E_OUTOFMEMORY;
+-  gpu_heap_offset_ = 0;
+-
+-  WMTBufferInfo buffer_info;
+-  buffer_info.memory.set(gpu_heap_);
+-  buffer_info.length = kGPUHeapSize;
+-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+-  gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+-
++  // The shared buffer owns its mapping. A legal Reset already requires
++  // completion of every earlier submission using this allocator's memory.
+   if (!gpu_heap_buffer_) {
+-    ERR("CommandAllocator: failed to allocate gpu buffer");
+-    return E_FAIL;
++    WMTBufferInfo buffer_info{};
++    buffer_info.length = kGPUHeapSize;
++    buffer_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
++    if (!gpu_heap_buffer_ || !buffer_info.memory.get())
++      return E_OUTOFMEMORY;
++    gpu_heap_ = buffer_info.memory.get();
++    gpu_heap_buffer_address_ = buffer_info.gpu_address;
+   }
+-  gpu_heap_buffer_address_ = buffer_info.gpu_address;
++  gpu_heap_offset_ = 0;
+
+   encoder_current = nullptr;
+   encoder_last = nullptr;
+@@ -113,9 +109,16 @@
+   if (encoder_last)
+     return E_FAIL;
+
++  ReleaseRecordings();
++  return Initialize();
++}
++
++void
++MTLD3D12CommandAllocatorImpl::ReleaseRecordings() {
+   for (auto &encoder_list : encoder_lists_) {
+     EncoderData *next = encoder_list.next;
+     while (next) {
++      auto *after = next->next;
+       switch (next->type) {
+       case EncoderType::Null:
+         break;
+@@ -138,7 +141,7 @@
+         reinterpret_cast<OcclusionQueryResolveEncoderData *>(next)->~OcclusionQueryResolveEncoderData();
+         break;
+       }
+-      next = next->next;
++      next = after;
+     }
+   }
+   encoder_lists_.clear();
+@@ -146,9 +149,7 @@
+   for (auto ptr : spilled_cpu_heap_)
+     free(ptr);
+   spilled_cpu_heap_.clear();
+-
+-  return Initialize();
+-};
++}
+
+ IndirectComputeCommandData *
+ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+@@ -548,4 +549,4 @@
+   draw.instance_count = instance_count;
+ }
+
+-}; // namespace dxmt
+\ No newline at end of file
++}; // namespace dxmt
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -109,15 +109,14 @@
+   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator_;
+   uint64_t copy_temp_version_;
+
++  void ReleaseRecordings();
++
+ public:
+   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
+
+   ~MTLD3D12CommandAllocatorImpl() {
++    ReleaseRecordings();
+     free(cpu_heap_);
+-    cpu_heap_ = nullptr;
+-    gpu_heap_buffer_ = {};
+-    free(gpu_heap_);
+-    gpu_heap_ = nullptr;
+   }
+
+   HRESULT
+@@ -270,4 +269,4 @@
+   );
+ };
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt

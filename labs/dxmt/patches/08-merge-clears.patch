@@ -1,0 +1,182 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -40,6 +40,8 @@
+ };
+
+ struct ClearEncoderData : EncoderData {
++  bool barrier_after = false;
++  bool folded = false;
+   union {
+     WMTClearColor color;
+     std::pair<float, uint8_t> depth_stencil;
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -21,9 +21,90 @@
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_occlusion_query.hpp"
++#include "util_env.hpp"
+
+ namespace dxmt {
+
++// Keep the recorded clear alive for the allocator's ordinary cleanup path.
++// Only coalesce consecutive full clears at Close, when prepasses, queries
++// and the complete attachment set are known. Replay stays read-only.
++static bool
++FoldLoadAction(RenderEncoderData &pass, const ClearEncoderData &clear) {
++  const auto *view = clear.attachment.ptr();
++  if (!view || !view->texture || clear.width != pass.render_target_width ||
++      clear.height != pass.render_target_height || clear.array_length != pass.render_target_array_length ||
++      clear.array_length > 1 || clear.depth_plane || pass.default_raster_sample_count ||
++      pass.use_visibility_result || pass.cmd_prepass_tail->type != WMTComputeCommandNop)
++    return false;
++
++  RenderEncoderColorAttachmentData *color = nullptr;
++  for (auto &rt : pass.colors) {
++    if (!rt.attachment || rt.attachment->allocation != view->allocation)
++      continue;
++    if (color || clear.clear_dsv || rt.attachment.ptr() != view || rt.slice || rt.level || rt.depth_plane ||
++        rt.resolve_attachment || rt.store_action != WMTStoreActionStore || rt.load_action != WMTLoadActionLoad)
++      return false;
++    color = &rt;
++  }
++  auto &depth = pass.depth;
++  auto &stencil = pass.stencil;
++  if (!clear.clear_dsv) {
++    if (!color || (depth.attachment && depth.attachment->allocation == view->allocation) ||
++        (stencil.attachment && stencil.attachment->allocation == view->allocation))
++      return false;
++    color->clear_color = clear.color;
++    color->load_action = WMTLoadActionClear;
++    return true;
++  }
++  auto accepts = [view](const auto &rt) {
++    return rt.attachment.ptr() == view && !rt.level && !rt.slice && !rt.depth_plane &&
++           rt.load_action == WMTLoadActionLoad && rt.store_action == WMTStoreActionStore;
++  };
++  if ((clear.clear_dsv & ~pass.dsv_planar_flags) || (clear.clear_dsv & pass.dsv_readonly_flags) ||
++      ((clear.clear_dsv & 1) && !accepts(depth)) || ((clear.clear_dsv & 2) && !accepts(stencil)))
++    return false;
++  if (clear.clear_dsv & 1) {
++    depth.clear_depth = clear.depth_stencil.first;
++    depth.load_action = WMTLoadActionClear;
++  }
++  if (clear.clear_dsv & 2) {
++    stencil.clear_stencil = clear.depth_stencil.second;
++    stencil.load_action = WMTLoadActionClear;
++  }
++  return true;
++}
++
++static void
++CombineClears(EncoderData *entry) {
++  static const bool enabled = env::getEnvVar("DXMT_LAB_NO_FOLD") != "1";
++  if (!enabled)
++    return;
++  // Work backwards from the draw. A non-matching clear may overlap a later
++  // one, so never move any earlier operation past it.
++  std::array<ClearEncoderData *, 10> pending{};
++  size_t count = 0;
++  for (auto *it = entry; it; it = it->next) {
++    if (it->type == EncoderType::Clear) {
++      auto *clear = static_cast<ClearEncoderData *>(it);
++      if (clear->barrier_after || count == pending.size())
++        count = 0;
++      if (!clear->barrier_after)
++        pending[count++] = clear;
++      continue;
++    }
++    if (it->type == EncoderType::Render) {
++      auto &pass = *static_cast<RenderEncoderData *>(it);
++      while (count) {
++        auto &clear = *pending[--count];
++        if (!FoldLoadAction(pass, clear))
++          break;
++        clear.folded = true;
++      }
++    }
++    count = 0;
++  }
++}
++
+ enum class DirtyState {
+   VertexBuffer,
+   GraphicsRootArguments,
+@@ -359,6 +440,7 @@
+     // StartRecord's sentinel moves as encoder_lists_ grows. Real passes are
+     // in the allocator's CPU heap until Reset. Empty lists have no passes.
+     entry = entry->next;
++    CombineClears(entry);
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
+     if (!cmdlist_valid_)
+@@ -1322,6 +1404,9 @@
+   };
+
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    if (Count && allocator_ && !allocator_->encoder_current && allocator_->encoder_last &&
++        allocator_->encoder_last->type == EncoderType::Clear)
++      static_cast<ClearEncoderData *>(allocator_->encoder_last)->barrier_after = true;
+     // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+     // optimization hints later)
+   };
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -56,6 +56,8 @@
+   struct Timing {
+     const char *kind = "execute";
+     unsigned render = 0, compute = 0, blit = 0, clear = 0;
++    unsigned folded = 0;
++    uint64_t clear_pixels = 0, folded_pixels = 0;
+     uint64_t start = 0, end = 0;
+     bool failed = false;
+   };
+@@ -69,6 +71,8 @@
+   struct FrameCost {
+     unsigned frames = 0, buffers = 0, invalid = 0, render = 0, compute = 0, blit = 0, clear = 0;
+     uint64_t busy = 0, present = 0, last = 0, first = 0;
++    uint64_t clear_pixels = 0, folded_pixels = 0;
++    unsigned folded = 0;
+
+     void add(const Timing &s) {
+       const bool displayed = !std::strcmp(s.kind, "present");
+@@ -77,6 +81,9 @@
+       compute += s.compute;
+       blit += s.blit;
+       clear += s.clear;
++      folded += s.folded;
++      clear_pixels += s.clear_pixels;
++      folded_pixels += s.folded_pixels;
+       if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
+         ++invalid;
+       } else {
+@@ -89,7 +96,8 @@
+       }
+       if (!displayed || ++frames < 60) return;
+       Logger::info(str::format("LABFRAME ", frames, " ", buffers, " ", render, " ", compute, " ", blit,
+-                               " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid));
++                               " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid,
++                               " ", folded, " ", clear_pixels, " ", folded_pixels));
+       *this = {};
+     }
+   };
+@@ -308,8 +316,18 @@
+         case EncoderType::Null:
+           break;
+         case EncoderType::Clear: {
+-          if (timing_) ++scope.inflight.stats.clear;
+           auto data = static_cast<ClearEncoderData *>(current);
++          if (frames_) {
++            auto &stats = scope.inflight.stats;
++            auto pixels = uint64_t(data->width) * data->height * std::max(1u, data->array_length);
++            stats.clear_pixels += pixels;
++            if (data->folded) {
++              ++stats.folded;
++              stats.folded_pixels += pixels;
++            }
++          }
++          if (data->folded) break;
++          if (timing_) ++scope.inflight.stats.clear;
+           {
+             WMTRenderPassInfo info;
+             WMT::InitializeRenderPassInfo(info);

@@ -1,0 +1,23 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -97,7 +97,12 @@
+ struct MTL_PIXEL_SHADER_REFLECTION {
+   uint32_t ValidRenderTargets;
+   uint32_t HasCoverageOutput;
++  uint32_t OutputsOnly;
+ };
++
++// Positive capability in the existing 12-byte stage union. Old shader
++// libraries leave it unset, so their draw streams keep separate passes.
++enum { SM50_OUTPUTS_ONLY = 0x4f555450 };
+
+ struct MTL_SHADER_REFLECTION {
+   uint32_t ConstanttBufferTableBindIndex;
+@@ -106,6 +111,7 @@
+   uint32_t NumArguments;
+   union {
+     uint32_t ThreadgroupSize[3];
++    uint32_t VertexOutputsOnly;
+     struct MTL_TESSELLATOR_REFLECTION Tessellator;
+     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
+     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;

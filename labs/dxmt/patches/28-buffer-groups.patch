@@ -1,0 +1,299 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -250,6 +250,7 @@
+ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
++  SM50_SHADER_FLAG_SRV_ZERO_ROW = 1 << 2,
+ };
+
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -281,7 +281,17 @@
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset
+     );
+
+-    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false};
++    llvm::Value *zero = nullptr;
++    if (Builder.hasSRVZeroRow() && SRV.structure_stride) {
++      // The fourth word is populated only by the matching D3D12 heap.
++      auto &b = Builder.builder;
++      auto *slot = b.CreateAdd(b.CreateSub(Index, Builder.getInt(SRV.range.lower_bound)), Builder.getInt(DescriptorOffset));
++      auto *type = Builder.getIntTy()->getPointerTo(1);
++      auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), b.getInt64Ty(), type});
++      auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
++      zero = b.CreateLoad(type, b.CreateGEP(entry, table, {slot, Builder.getInt(3)}));
++    }
++    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero};
+   }
+
+   virtual llvm::Optional<BufferDescriptor>
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -388,6 +388,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .srvZeroRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_ZERO_ROW),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -109,6 +109,7 @@
+ public:
+   bool sampleNaNToZero = false;
+   bool defuseFma = false;
++  bool srvZeroRow = false;
+ };
+
+ class AIRBuilder {
+@@ -119,6 +120,8 @@
+       builder(ir_builder),
+       debug(debug),
+       options(options) {}
++
++  bool hasSRVZeroRow() const { return options.srvZeroRow; }
+
+   /* Texture Operations */
+
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -32,6 +32,7 @@
+   llvm::Value *Metadata;
+   uint32_t StructureStride;
+   bool GlobalCoherent;
++  llvm::Value *ZeroRow = nullptr;
+ };
+
+ struct CounterDescriptor {
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -13,8 +13,11 @@
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/Support/Error.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
+
++#include <cstdio>
++#include <cstdlib>
+ #include <string>
+ #include <utility>
+
+@@ -127,6 +130,8 @@
+     return cp_active;
+   }
+
++  if ((read_pairs_ || read_triples_ || read_quads_) && std::getenv("DXMT_LAB_GROUP_LOG"))
++    std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
+   return block_map_[&entry.function->getEntryBlock()];
+ }
+
+@@ -1241,6 +1246,27 @@
+   return (llvm::Value *)nullptr;
+ }
+
++// Group only the words the original shader consumes. Status reads, unknown
++// uses, variable field offsets and sparse swizzles retain the original path.
++static unsigned
++groupedReadWidth(CallInst &call, unsigned stride, unsigned &first) {
++  auto offset = asU32(call.getArgOperand(3));
++  if (!stride || stride % 4 || !offset || *offset % 4)
++    return 0;
++  unsigned mask = 0;
++  for (auto *user : call.users()) {
++    auto *extract = dyn_cast<ExtractValueInst>(user);
++    if (!extract || extract->getNumIndices() != 1 || extract->getIndices()[0] >= 4)
++      return 0;
++    mask |= 1u << extract->getIndices()[0];
++  }
++  if (mask != 15 && mask != 7 && mask != 14 && mask != 3 && mask != 6 && mask != 12)
++    return 0;
++  first = llvm::countTrailingZeros(mask);
++  const unsigned width = llvm::countPopulation(mask);
++  return uint64_t(*offset) + 4 * (first + width) <= stride ? width : 0;
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::EmitBufferLoad(CallInst &Call) {
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+@@ -1281,11 +1307,35 @@
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+
+   Value *Words = Constant::getNullValue(FixedVectorType::get(ir.getInt32Ty(), 4));
+-  for (unsigned i = 0; i < 4; i++) {
+-    auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
+-    Value *Word = Coherent ? (Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+-                           : (Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
+-    Words = ir.CreateInsertElement(Words, Word, (uint64_t)i);
++  unsigned first = 0, width = 0;
++  if (Handle->resource_class == ResourceClass::SRV && Buffer->ZeroRow && Buffer->Metadata && !Buffer->GlobalCoherent)
++    width = groupedReadWidth(Call, Buffer->StructureStride, first);
++  if (width) {
++    // Compare the element index before byte multiplication can wrap. Even
++    // the last used word is within a complete structure. A null descriptor
++    // has zero length and selects a resident row of zeros in its own heap.
++    auto *bytes = ir.CreateTrunc(Buffer->Metadata, ir.getInt32Ty());
++    auto *length = ir.CreateUDiv(bytes, ir.getInt32(Buffer->StructureStride));
++    auto *index = ir.CreateAdd(Base, ir.getInt32(first));
++    auto *address = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {index});
++    auto *ptr = ir.CreateSelect(ir.CreateICmpULT(*Index, length), address, Buffer->ZeroRow);
++    for (unsigned i = 0; i < width; ++i) {
++      auto *p = ir.CreateGEP(ir.getInt32Ty(), ptr, {ir.getInt32(i)});
++      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(first + i));
++    }
++    if (width == 2)
++      ++read_pairs_;
++    else if (width == 3)
++      ++read_triples_;
++    else
++      ++read_quads_;
++  } else {
++    for (unsigned i = 0; i < 4; i++) {
++      auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
++      Value *Word = Coherent ? (Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
++                             : (Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
++      Words = ir.CreateInsertElement(Words, Word, (uint64_t)i);
++    }
+   }
+
+   auto *TyStruct = cast<StructType>(MapType(Call.getType()));
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -40,6 +40,7 @@
+   llvm::IRBuilder<> &ir;
+   llvm::air::AIRBuilder &air;
+   const EntryPoint &entry;
++  unsigned read_pairs_ = 0, read_triples_ = 0, read_quads_ = 0;
+
+   const llvm::Function *pcf_ = nullptr;
+   uint32_t output_control_point_count_ = 0;
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -80,6 +80,7 @@
+   Rc<Buffer> buffer_;
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
++  uint64_t zero_address_ = 0;
+
+ public:
+   MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
+@@ -99,7 +100,9 @@
+     descriptors_.resize(pDesc->NumDescriptors);
+
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+-      buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
++      const auto bytes = descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage);
++      const auto tail = UseGroupedBufferReads() ? sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
++      buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
+
+       Flags<BufferAllocationFlag> flags;
+ #ifdef __i386__
+@@ -109,6 +112,12 @@
+       mapped_argument_buffer_ =
+           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
+       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
++      if (tail) {
++        // One immutable zero row outside the addressable descriptors. It
++        // shares the heap's residency, lifetime and command submission.
++        zero_address_ = argument_buffer_gpu_address_ + bytes;
++        mapped_argument_buffer_[descriptors_.size()].ZeroFilled = {};
++      }
+       device_->RegisterResidencyAndVA(buffer_->current());
+     } else {
+       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
+@@ -299,6 +308,7 @@
+         gpu_storage.SRVBuffer.pointer = 0;
+         gpu_storage.SRVBuffer.metadata = 0;
+       }
++      gpu_storage.SRVBuffer.padding = zero_address_;
+     }
+     return S_OK;
+   }
+@@ -317,6 +327,7 @@
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
++      gpu_storage.ZeroFilled[3] = zero_address_;
+     }
+     return S_OK;
+   }
+@@ -346,10 +357,20 @@
+
+   virtual void
+   CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
++    auto *dst = static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo);
+     for (unsigned i = 0; i < CopyCount; i++) {
+-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->descriptors_[DescriptorTo + i] = descriptors_[From + i];
+-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
+-          mapped_argument_buffer_[From + i];
++      const auto &origin = descriptors_[From + i];
++      dst->descriptors_[DescriptorTo + i] = origin;
++      auto &entry = dst->mapped_argument_buffer_[DescriptorTo + i];
++      entry = mapped_argument_buffer_[From + i];
++      // A staging heap has no GPU address and a source heap can be
++      // released immediately. Resolve the guard in the destination.
++      if (dst->zero_address_) {
++        if (origin.type == ShaderVisibleDescriptorType::SRVBuffer)
++          entry.SRVBuffer.padding = dst->zero_address_;
++        else if (origin.type == ShaderVisibleDescriptorType::Null)
++          entry.ZeroFilled[3] = dst->zero_address_;
++      }
+     }
+   }
+ };
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -20,6 +20,7 @@
+ #include "d3d12.h"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
++#include "util_env.hpp"
+ #include <cstdint>
+
+ #if UINTPTR_MAX == 0xffffffffffffffffULL
+@@ -27,6 +28,13 @@
+ #endif
+
+ namespace dxmt {
++
++// Capture once. Heap layout and PS compilation must always agree.
++inline bool
++UseGroupedBufferReads() {
++  static const bool enabled = env::getEnvVar("DXMT_LAB_BUFFER_GROUPS") == "1";
++  return enabled;
++}
+
+ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -498,7 +498,7 @@
+     WMT::Reference<WMT::Function> vs_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = {};
++    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -744,7 +744,7 @@
+     WMT::Reference<WMT::Function> vsgs_func_strip, vsgs_func_nonstrip, gs_func_strip, gs_func_nonstrip, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = {};
++    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -975,7 +975,7 @@
+     WMT::Reference<WMT::Function> vshs_func, ds_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = {};
++    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;

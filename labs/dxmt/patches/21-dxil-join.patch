@@ -1,0 +1,38 @@
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -5,7 +5,6 @@
+ #include "dxil_constants.hpp"
+
+ #include "llvm/ADT/DenseMap.h"
+-#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+@@ -404,11 +403,11 @@
+   }
+
+   auto *NewBB = ir.GetInsertBlock();
+-  SmallPtrSet<BasicBlock *, 4> Seen;
++  // LLVM needs one incoming value per edge, even when multiple switch
++  // cases share a target. For repeated edges that value is identical.
+   for (auto *Succ : successors(Inst->getParent())) {
+-    auto Found = block_map_.find(Succ);
+-    if (Found == block_map_.end() || !Seen.insert(Succ).second)
+-      continue;
++    if (block_map_.find(Succ) == block_map_.end())
++      return unsupported("dxil: missing translated successor");
+     for (auto &InstInSucc : *Succ) {
+       auto *PHI = dyn_cast<PHINode>(&InstInSucc);
+       if (!PHI)
+@@ -416,7 +415,10 @@
+       auto MapFound = value_map_.find(PHI);
+       if (MapFound == value_map_.end())
+         return unsupported("dxil: phi without translation");
+-      auto Incoming = Get(PHI->getIncomingValueForBlock(Inst->getParent()));
++      auto Index = PHI->getBasicBlockIndex(Inst->getParent());
++      if (Index < 0)
++        return unsupported("dxil: phi missing incoming edge");
++      auto Incoming = Get(PHI->getIncomingValue(Index));
+       if (!Incoming)
+         return Incoming.takeError();
+       cast<PHINode>(MapFound->second)->addIncoming(*Incoming, NewBB);

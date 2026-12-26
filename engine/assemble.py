@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 BASE = "wine-11.23"
 VERSION = "wine-12.0-rc3"
@@ -45,7 +46,11 @@ DISPLAY_TREE = "bb13fd16c87b26a418f7dec5e273f84e3746925a"
 CACHE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
 DNS_TREE = "2298345258aa92b7a923d0229c3eefe4384924d2"
 SPACE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
-POE_TREE = "11f91bea0c6ba7b03cd64a13770048a73c431922"
+READERS_TREE = "11f91bea0c6ba7b03cd64a13770048a73c431922"
+QUEUE_TREE = "a6b5ec499d4311122d2470c4a8a0d1bc28cb089e"
+REPLY_TREE = "6dbdcb236fef0b13c90a9bf9b1bd54f20d89ebe3"
+POE_TREE = "d7962be4b223545e99aa4f631f80ad027b42a609"
+LAB_GRID_TREE = "693db70d4ef8b23422ee686aaf1e8aee34bffbb3"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -58,6 +63,58 @@ RESOLVE = {
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+# A slow but healthy transfer can use the full budget. A dropped connection
+# only loses bytes if the publisher cannot serve the remainder of that file.
+DOWNLOAD_SECONDS = 3600
+STALL_SECONDS = 120
+MAX_BYTES = 2 << 30
+
+
+def download(url, tmp, expected):
+    deadline = time.monotonic() + DOWNLOAD_SECONDS
+    reset, idle = False, 0
+    for attempt in range(12):
+        left = deadline - time.monotonic()
+        require(left > 0, "Source download timed out.")
+        saved = tmp.stat().st_size
+        require(saved < MAX_BYTES, "Source archive is too large.")
+        # Keep retries in one place. curl's automatic retries can discard
+        # partial output and restart the per-attempt time limit.
+        cmd = ["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--connect-timeout", "30",
+               "--max-time", str(max(1, int(left))), "--speed-limit", "1", "--speed-time", str(STALL_SECONDS),
+               "--max-filesize", str(MAX_BYTES - saved), "-w", "%{http_code}", "-o", tmp]
+        if saved:
+            cmd += ["-C", "-"]
+        try:
+            result = subprocess.run([*cmd, url], stdout=subprocess.PIPE, timeout=left)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("Source download timed out.") from None
+        status = result.stdout.strip()
+        code = result.returncode
+        size = tmp.stat().st_size
+        require(size <= MAX_BYTES, "Source archive is too large.")
+        if not code or status == b"416":
+            if digest(tmp) == expected:
+                return
+        if saved and (code in (0, 33) or status == b"416" or (status == b"200" and code == 63)):
+            # Ignored range, changed file, or corrupt splice. Try one clean
+            # start. A later interruption can still resume the clean copy.
+            require(not reset, "Source did not resume cleanly.")
+            reset, idle = True, 0
+            os.truncate(tmp, 0)
+        else:
+            require(code, "Source SHA-256 mismatch.")
+            if code == 22:
+                if status not in (b"408", b"429", b"500", b"502", b"503", b"504"):
+                    result.check_returncode()
+            elif code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92):
+                result.check_returncode()
+            idle = 0 if size > saved else idle + 1
+        pause = min(1 << max(0, idle - 1), 8)
+        require(idle < 4 and attempt < 11 and time.monotonic() + pause < deadline, "Source download interrupted.")
+        time.sleep(pause)
 
 
 def fetch(cache, name, url, expected, offline=False):
@@ -75,9 +132,7 @@ def fetch(cache, name, url, expected, offline=False):
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as file:
             tmp = Path(file.name)
         try:
-            subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
-                            "--max-time", "1200", "-o", tmp, url], check=True)
-            verify(tmp, expected)
+            download(url, tmp, expected)
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -109,7 +164,7 @@ def verify(path, expected):
     require(digest(path) == expected, "Bad SHA-256 for " + path.name)
 
 
-def assemble(src, cache, mirror=None, offline=False):
+def assemble(src, cache, mirror=None, offline=False, *, lab_grid=False):
     require(not offline or (mirror and mirror.startswith("file:///")), "Offline mode needs a local --mirror.")
     src.mkdir()
     cache.mkdir(parents=True, exist_ok=True)
@@ -172,8 +227,20 @@ def assemble(src, cache, mirror=None, offline=False):
     require(tree == SPACE_TREE, "Unexpected Game Space source tree " + tree)
     git("apply", "--index", Path(__file__).resolve().with_name("display-readers.patch"))
     tree = git("write-tree").decode().strip()
+    require(tree == READERS_TREE, "Unexpected frame and cache recovery tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("frame-queue.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == REPLY_TREE, "Unexpected Wine frame queue tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("activation.patch"))
+    tree = git("write-tree").decode().strip()
     require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
     print("PoE 2", tree, flush=True)
+    if lab_grid:
+        patch = Path(__file__).resolve().parents[1] / "labs/dxmt/wine-grid.patch"
+        git("apply", "--index", "--whitespace=error", patch)
+        tree = git("write-tree").decode().strip()
+        require(tree == LAB_GRID_TREE, "Unexpected DXMT display grid source tree " + tree)
+        print("DXMT display grid", tree, flush=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,60 @@
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1192,8 +1192,17 @@
+     pRefl->UAVSlotMask = binding_uav_mask;
+     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
+     pRefl->NumArguments = sm50_shader->args_reflection.size();
+-    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
+-      pRefl->VertexOutputsOnly = shader_info->uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
++    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER) {
++      using Type = dxmt::shader::common::ResourceType;
++      bool safe = shader_info->uavMap.empty();
++      bool buffers = safe;
++      for (const auto &[_, srv] : shader_info->srvMap)
++        buffers &= srv.resource_type == Type::TextureBuffer || srv.resource_type == Type::NonApplicable;
++      pRefl->VertexInputs.OutputsOnly = safe ? SM50_OUTPUTS_ONLY : 0;
++      pRefl->VertexInputs.BuffersOnly = buffers ? SM50_VERTEX_BUFFERS : 0;
++      pRefl->VertexInputs.NoInputs =
++          safe && shader_info->srvMap.empty() && shader_info->cbufferMap.empty() ? SM50_VERTEX_EMPTY : 0;
++    }
+     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER) {
+       pRefl->ThreadgroupSize[0] = sm50_shader->threadgroup_size[0];
+       pRefl->ThreadgroupSize[1] = sm50_shader->threadgroup_size[1];
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1216,10 +1216,23 @@
+     pRefl->ConstanttBufferTableBindIndex = ~0u;
+     pRefl->ArgumentBufferBindIndex = ~0u;
+     pRefl->NumOutputElement = shader->max_output_register;
++    // A heap-indexed view can be absent from the static binding maps.
++    bool known = shader->shader_info.uavMap.empty();
++    for (const auto &f : *shader->dxil)
++      if (f.getName().startswith("dx.op.createHandleFromHeap") && !f.use_empty())
++        known = false;
+     switch (shader->shader_type) {
+-    case microsoft::D3D10_SB_VERTEX_SHADER:
+-      pRefl->VertexOutputsOnly = shader->shader_info.uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
+-      break;
++    case microsoft::D3D10_SB_VERTEX_SHADER: {
++      using Type = dxmt::shader::common::ResourceType;
++      const auto &info = shader->shader_info;
++      bool buffers = known;
++      for (const auto &[_, srv] : info.srvMap)
++        buffers &= srv.resource_type == Type::TextureBuffer || srv.resource_type == Type::NonApplicable;
++      pRefl->VertexInputs.OutputsOnly = known ? SM50_OUTPUTS_ONLY : 0;
++      pRefl->VertexInputs.BuffersOnly = buffers ? SM50_VERTEX_BUFFERS : 0;
++      pRefl->VertexInputs.NoInputs = known && info.srvMap.empty() && info.cbufferMap.empty() ? SM50_VERTEX_EMPTY : 0;
++      break;
++    }
+     case microsoft::D3D11_SB_COMPUTE_SHADER:
+       pRefl->ThreadgroupSize[0] = shader->threadgroup_size[0];
+       pRefl->ThreadgroupSize[1] = shader->threadgroup_size[1];
+@@ -1228,7 +1241,7 @@
+     case microsoft::D3D10_SB_PIXEL_SHADER:
+       pRefl->PixelShader.ValidRenderTargets = shader->pso_valid_output_reg_mask;
+       pRefl->PixelShader.HasCoverageOutput = shader->ps_has_coverage_output;
+-      pRefl->PixelShader.OutputsOnly = shader->shader_info.uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
++      pRefl->PixelShader.OutputsOnly = known ? SM50_OUTPUTS_ONLY : 0;
+       break;
+     case microsoft::D3D10_SB_GEOMETRY_SHADER:
+       pRefl->GeometryShader.GSPassThrough = ~0u;

@@ -69,11 +69,20 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(set(data["files"]), set(self.legacy + host + dns))
         self.receipt.write_text(json.dumps(data))
         self.assertEqual(receipt.verify_build(self.engine), data)
-        previous = dict(data, tree=receipt.SPACE_TREE)
-        self.receipt.write_text(json.dumps(previous))
-        self.assertEqual(receipt.verify_build(self.engine, installed=True), previous)
         with self.assertRaises(SystemExit):
-            receipt.verify_build(self.engine)
+            receipt.verify_build(self.engine, lab_grid=True)
+        lab = receipt.manifest(self.engine, receipt.LAB_GRID_TREE)
+        self.receipt.write_text(json.dumps(lab))
+        self.assertEqual(receipt.verify_build(self.engine, lab_grid=True), lab)
+        for args in ({}, {"installed": True}, {"installed": True, "lab_grid": True}):
+            with self.assertRaises(SystemExit):
+                receipt.verify_build(self.engine, **args)
+        for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE, receipt.REPLY_TREE):
+            previous = dict(data, tree=tree)
+            self.receipt.write_text(json.dumps(previous))
+            self.assertEqual(receipt.verify_build(self.engine, installed=True), previous)
+            with self.assertRaises(SystemExit):
+                receipt.verify_build(self.engine)
         self.files(self.wow)
         with self.assertRaises(SystemExit):
             receipt.manifest(self.engine)

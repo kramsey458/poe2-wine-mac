@@ -1,0 +1,353 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -22,6 +22,7 @@
+ #include "util_env.hpp"
+ #include "util_svector.hpp"
+ #include <cstdint>
++#include <vector>
+
+ namespace dxmt {
+
+@@ -94,7 +95,26 @@
+   uint8_t clear_stencil;
+ };
+
++// Between adjacent render encoders there may be state changes but no
++// accesses. Keep the ordered changes, including list release/acquire
++// pairs. Use allocation identities only, never dereference them at replay.
++struct TileEdges {
++  struct Transition {
++    const TextureAllocation *key;
++    uint32_t subresource, before, after;
++  };
++  std::vector<Transition> changes;
++  bool blocked = false;
++
++  static bool enabled() {
++    static const bool on = env::getEnvVar("DXMT_LAB_TILES") == "1";
++    return on;
++  }
++};
++
+ struct RenderEncoderData : EncoderData {
++  TileEdges leading, trailing;
++  bool has_draws = false, outputs_only = true, placed = false;
+   unsigned repeated_bindings = 0;
+   bool has_barrier = false;
+   std::array<RenderEncoderColorAttachmentData, 8> colors{{}};
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -355,6 +355,7 @@
+   UINT8 stencil_ref_;
+
+   bool cmdlist_valid_ = true;
++  TileEdges before_first_draw_;
+
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+@@ -429,6 +430,7 @@
+       allocator_ = allocator;
+
+     ResetState(pInitialPipelineState);
++    before_first_draw_ = {};
+     encoder_count = std::numeric_limits<size_t>::max();
+     visibility_result_count = 0;
+     return S_OK;
+@@ -561,12 +563,19 @@
+     if (list_current_encoder_type_ != EncoderType::Render) {
+
+       auto render = StartCommandListPass<RenderEncoderData>();
++      if (TileEdges::enabled()) {
++        render->leading = std::move(before_first_draw_);
++        before_first_draw_ = {};
++      }
+       render->render_target_count = targets_.count;
+
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+
+       unsigned effective_rtvs = 0;
+       auto include = [&](const Target &t) {
++        if (TileEdges::enabled() && (!t.view->allocation ||
++            t.view->allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap)))
++          render->placed = true;
+         ++effective_rtvs;
+         render_target_width = std::min(render_target_width, t.width);
+         render_target_height = std::min(render_target_height, t.height);
+@@ -1446,6 +1455,31 @@
+   };
+
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    if (Count && allocator_ && TileEdges::enabled()) {
++      auto *prev = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
++      // A non-render operation naturally separates the two streams.
++      if (prev && (prev->type == EncoderType::Null || prev->type == EncoderType::Render)) {
++        auto &edges = prev->type == EncoderType::Null ? before_first_draw_ :
++                          static_cast<RenderEncoderData *>(prev)->trailing;
++        for (UINT i = 0; i < Count && !edges.blocked; ++i) {
++          const auto &b = barriers[i];
++          if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
++              b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE || !b.Transition.pResource) {
++            edges.blocked = true;
++            break;
++          }
++          const auto &change = b.Transition;
++          auto *resource = static_cast<MTLD3D12Resource *>(change.pResource);
++          if (resource->buffer) continue;
++          auto *key = resource->texture ? resource->texture->current() : nullptr;
++          if (!key || edges.changes.size() == 128) {
++            edges.blocked = true;
++            break;
++          }
++          edges.changes.push_back({key, change.Subresource, change.StateBefore, change.StateAfter});
++        }
++      }
++    }
+     if (Count && allocator_ && list_current_encoder_type_ == EncoderType::Compute &&
+         ComputeEncoderData::group_dispatches())
+       static_cast<ComputeEncoderData *>(allocator_->encoder_current)->pending_edge = true;
+@@ -1958,6 +1992,8 @@
+   BumpVisibilityResultOffset() {
+     assert(allocator_->encoder_current->type == EncoderType::Render);
+     auto encoder = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++    encoder->has_draws = true;
++    encoder->outputs_only &= pso_graphics_->outputs_only;
+     bool has_outstanding_query = occlusion_query_state_.HasOutstandingQuery();
+     encoder->use_visibility_result = encoder->use_visibility_result || has_outstanding_query;
+
+@@ -2050,6 +2086,7 @@
+     DrawCallStatus status = PreDraw(encode_binding);
+     if (status == DrawCallStatus::Invalid)
+       return;
++    static_cast<RenderEncoderData *>(allocator_->encoder_current)->outputs_only = false;
+
+     BumpVisibilityResultOffset();
+     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, topology_);
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -38,6 +38,62 @@
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+
++// A barrier is observable if another command uses the resource. Compare
++// only immediately adjacent streams with identical attachments. A release
++// to a read state and an acquire back to the same write state can then
++// stay on tile. A real copy, query, dispatch or resolve ends the search.
++static bool
++CanShareTile(const RenderEncoderData &a, const RenderEncoderData &b, bool across) {
++  auto eligible = [](const RenderEncoderData &r) {
++    return r.has_draws && r.outputs_only && !r.use_visibility_result && !r.default_raster_sample_count &&
++           r.render_target_array_length <= 1 && r.cmd_prepass_tail->type == WMTComputeCommandNop;
++  };
++  if (!eligible(a) || !eligible(b) || a.trailing.blocked || b.leading.blocked ||
++      a.render_target_array_length != b.render_target_array_length ||
++      a.render_target_count != b.render_target_count || a.render_target_width != b.render_target_width ||
++      a.render_target_height != b.render_target_height || a.dsv_planar_flags != b.dsv_planar_flags ||
++      a.dsv_readonly_flags != b.dsv_readonly_flags)
++    return false;
++  // Keep heap aliasing local to one command list and one active color
++  // binding. An aliasing barrier always blocks the join, even there.
++  if ((a.placed || b.placed) && (across || a.depth.attachment || a.stencil.attachment || a.render_target_count != 1))
++    return false;
++
++  auto compatible = [&](const auto &x, const auto &y, unsigned expected) {
++    if (x.attachment.ptr() != y.attachment.ptr()) return false;
++    if (!x.attachment) return true;
++    if (!x.attachment->allocation || x.level != y.level || x.slice != y.slice || x.depth_plane != y.depth_plane ||
++        x.store_action != WMTStoreActionStore || y.store_action != WMTStoreActionStore ||
++        y.load_action != WMTLoadActionLoad)
++      return false;
++    uint32_t state = expected, subresource = 0;
++    bool seen = false;
++    auto visit = [&](const TileEdges &edges) {
++      for (const auto &t : edges.changes) {
++        if (t.key != x.attachment->allocation) continue;
++        if ((seen && t.subresource != subresource) || t.before != state) return false;
++        constexpr unsigned read = D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ;
++        if (t.after != expected && ((t.after & ~read) ||
++            (t.after == D3D12_RESOURCE_STATE_COPY_SOURCE && (!across || a.trailing.changes.empty()))))
++          return false;
++        state = t.after;
++        subresource = t.subresource;
++        seen = true;
++      }
++      return true;
++    };
++    return visit(a.trailing) && (!across || visit(b.leading)) && state == expected;
++  };
++  if (!compatible(a.depth, b.depth, D3D12_RESOURCE_STATE_DEPTH_WRITE) ||
++      !compatible(a.stencil, b.stencil, D3D12_RESOURCE_STATE_DEPTH_WRITE))
++    return false;
++  for (unsigned i = 0; i < a.colors.size(); ++i)
++    if (a.colors[i].resolve_attachment || b.colors[i].resolve_attachment ||
++        !compatible(a.colors[i], b.colors[i], D3D12_RESOURCE_STATE_RENDER_TARGET))
++      return false;
++  return true;
++}
++
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+
+   D3D12_COMMAND_QUEUE_DESC desc_;
+@@ -61,6 +117,8 @@
+   // Diagnostics for the offscreen lab. The completion worker already waits
+   // for each buffer. Don't serialize encoding or log in the measured loop.
+   struct Timing {
++    unsigned joined = 0;
++    uint64_t joined_pixels = 0;
+     const char *kind = "execute";
+     unsigned render = 0, compute = 0, blit = 0, clear = 0;
+     unsigned folded = 0, repeated = 0, parallel = 0;
+@@ -76,6 +134,8 @@
+   // Completion thread only. Keep the union of ordered intervals on this
+   // queue. Other queues can overlap this one and must not be added to it.
+   struct FrameCost {
++    unsigned joined = 0;
++    uint64_t joined_pixels = 0;
+     unsigned frames = 0, buffers = 0, invalid = 0, render = 0, compute = 0, blit = 0, clear = 0;
+     uint64_t busy = 0, present = 0, last = 0, first = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+@@ -90,6 +150,8 @@
+       clear += s.clear;
+       folded += s.folded;
+       repeated += s.repeated;
++      joined += s.joined;
++      joined_pixels += s.joined_pixels;
+       clear_pixels += s.clear_pixels;
+       folded_pixels += s.folded_pixels;
+       if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
+@@ -106,6 +168,8 @@
+       Logger::info(str::format("LABFRAME ", frames, " ", buffers, " ", render, " ", compute, " ", blit,
+                                " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid,
+                                " ", folded, " ", clear_pixels, " ", folded_pixels, " ", repeated));
++      if (TileEdges::enabled())
++        Logger::info(str::format("LABTILES ", joined, " ", joined_pixels));
+       *this = {};
+     }
+   };
+@@ -220,14 +284,17 @@
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+-      unsigned parallel = 0;
++      unsigned parallel = 0, joined = 0;
+       for (const auto &s : samples_) {
+         parallel += s.parallel;
++        joined += s.joined;
+         Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",
+                                  s.blit, " ", s.clear, " ", s.start, " ", s.end, " ", unsigned(s.failed)));
+       }
+       if (ComputeEncoderData::group_dispatches())
+         Logger::info(str::format("LABPARALLEL ", parallel));
++      if (TileEdges::enabled())
++        Logger::info(str::format("LABTILES ", joined));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+     }
+   }
+@@ -442,6 +509,28 @@
+           auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+           encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           encoder.encodeCommands(&data->cmd_head);
++          // Each stream rebinds graphics state. Use local cursors only,
++          // so replay never changes the recorded list or skips work.
++          while (TileEdges::enabled() && !visibility_buffer) {
++            auto *neighbor = current->next;
++            const bool across = !neighbor;
++            if (across && i + 1 < Count) {
++              auto *list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i + 1]);
++              if (!list->visibility_result_count) neighbor = list->entry;
++            }
++            if (!neighbor || neighbor->type != EncoderType::Render) break;
++            auto *candidate = static_cast<RenderEncoderData *>(neighbor);
++            if (!CanShareTile(*data, *candidate, across)) break;
++            encoder.encodeCommands(&candidate->cmd_head);
++            if (across) ++i;
++            current = data = candidate;
++            if (timing_) {
++              auto &s = scope.inflight.stats;
++              ++s.joined;
++              s.joined_pixels += uint64_t(data->render_target_width) * data->render_target_height;
++              s.repeated += data->repeated_bindings;
++            }
++          }
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+           encoder.endEncoding();
+           break;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -152,6 +152,7 @@
+
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+ public:
++  bool outputs_only = false;
+   uint32_t slot_mask = 0;
+   enum WMTTriangleFillMode fill_mode;
+   enum WMTCullMode cull_mode;
+@@ -383,4 +384,4 @@
+
+ bool IsD3D12BoxInBounds(D3D12_BOX &box, D3D12_BOX &bounds);
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -253,8 +253,8 @@
+
+ class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
+ protected:
+-  MTL_SHADER_REFLECTION ref_vs;
+-  MTL_SHADER_REFLECTION ref_ps;
++  MTL_SHADER_REFLECTION ref_vs{};
++  MTL_SHADER_REFLECTION ref_ps{};
+
+   WMT::Reference<WMT::DepthStencilState> dsso;
+   WMT::Reference<WMT::DepthStencilState> dsso_depth_readonly;
+@@ -564,6 +564,8 @@
+         return hr;
+     }
+
++    outputs_only = ref_vs.VertexOutputsOnly == SM50_OUTPUTS_ONLY &&
++                   (!pDesc->PS.pShaderBytecode || ref_ps.PixelShader.OutputsOnly == SM50_OUTPUTS_ONLY);
+     bool dual_source_blending = false;
+
+     if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_format.hpp"
++#include "util_env.hpp"
+ #include "com/com_pointer.hpp"
+
+ namespace dxmt {
+@@ -220,6 +221,30 @@
+
+     if (validate_only)
+       return S_FALSE;
++    // Give the Apple GPU the opportunity to compress committed color.
++    // A packed UAV can need a uint view for ClearUnorderedAccessViewUint.
++    // Leave UAV, typeless, planar, shared, placed and depth textures alone.
++    static const bool native_color = env::getEnvVar("DXMT_LAB_COLOR") == "1";
++    if (native_color && !pHeap && pHeapProps->Type == D3D12_HEAP_TYPE_DEFAULT &&
++        HeapFlags == D3D12_HEAP_FLAG_NONE && desc_.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
++        desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.SampleDesc.Count == 1 &&
++        desc_.DepthOrArraySize == 1 && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
++      switch (desc_.Format) {
++      // R11G11B10_FLOAT needs the original layout to preserve NaN bits on copies.
++      case DXGI_FORMAT_R16G16B16A16_FLOAT:
++      case DXGI_FORMAT_R8G8B8A8_UNORM:
++      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++      case DXGI_FORMAT_B8G8R8A8_UNORM:
++      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++      case DXGI_FORMAT_R16G16_FLOAT:
++      case DXGI_FORMAT_R32_FLOAT:
++      case DXGI_FORMAT_R8_UNORM:
++        texture_info.usage = WMTTextureUsage(texture_info.usage & ~WMTTextureUsagePixelFormatView);
++        break;
++      default:
++        break;
++      }
++    }
+     texture = new Texture(texture_info, device_->GetMTLDevice());
+     Flags<TextureAllocationFlag> flags = {};
+     if (pHeap) {

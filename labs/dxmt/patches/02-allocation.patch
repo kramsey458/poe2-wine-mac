@@ -1,0 +1,223 @@
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -34,7 +34,7 @@
+   HRESULT
+   Initialize(
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+-      const D3D12_CLEAR_VALUE *OptimizedClearValue, MTLD3D12Heap *pHeap, UINT64 Offset
++      const D3D12_CLEAR_VALUE *OptimizedClearValue, MTLD3D12Heap *pHeap, UINT64 Offset, bool validate_only
+   ) {
+     if (OptimizedClearValue)
+       return E_INVALIDARG;
+@@ -56,10 +56,13 @@
+
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
+-      if (size_and_align.size + Offset > pHeap->GetDesc().SizeInBytes)
++      auto capacity = pHeap->GetDesc().SizeInBytes;
++      if (Offset > capacity || size_and_align.size > capacity - Offset)
+         return E_INVALIDARG;
+     }
+
++    if (validate_only)
++      return S_FALSE;
+     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
+
+     Flags<BufferAllocationFlag> flags;
+@@ -265,11 +268,9 @@
+     REFIID riid, void **ppResource
+ ) {
+   auto buffer = Com(new MTLD3D12Buffer(pDevice));
+-  HRESULT hr = buffer->Initialize(pHeapProps, HeapFlags, pDesc, OptimizedClearValue, nullptr, 0);
+-  if (FAILED(hr))
++  HRESULT hr = buffer->Initialize(pHeapProps, HeapFlags, pDesc, OptimizedClearValue, nullptr, 0, !ppResource);
++  if (hr != S_OK)
+     return hr;
+-  if (!ppResource)
+-    return S_FALSE;
+   return buffer->QueryInterface(riid, ppResource);
+ }
+
+@@ -284,12 +285,10 @@
+   if (heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS)
+     return E_INVALIDARG;
+
+-  HRESULT hr = buffer->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, OptimizedClearValue, pHeap, Offset);
+-  if (FAILED(hr))
++  HRESULT hr = buffer->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, OptimizedClearValue, pHeap, Offset, !ppResource);
++  if (hr != S_OK)
+     return hr;
+-  if (!ppResource)
+-    return S_FALSE;
+   return buffer->QueryInterface(riid, ppResource);
+ }
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -632,6 +632,9 @@
+
+   HRESULT STDMETHODCALLTYPE
+   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
++    InitReturnPtr(ppHeap);
++    if (!pDesc)
++      return E_INVALIDARG;
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
+     if (FAILED(hr))
+@@ -1135,12 +1138,18 @@
+       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
+       ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
+   ) {
+-    return E_NOTIMPL;
++    InitReturnPtr(ppResource);
++    if (pSession)
++      return DXGI_ERROR_UNSUPPORTED;
++    return CreateCommittedResource(pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+
+   HRESULT STDMETHODCALLTYPE
+   CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppHeap) {
+-    return E_NOTIMPL;
++    InitReturnPtr(ppHeap);
++    if (pSession)
++      return DXGI_ERROR_UNSUPPORTED;
++    return CreateHeap(pDesc, riid, ppHeap);
+   }
+
+   HRESULT STDMETHODCALLTYPE
+@@ -1339,4 +1348,4 @@
+   return device->QueryInterface(riid, ppDevice);
+ };
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -57,7 +57,7 @@
+   }
+
+   HRESULT
+-  Initialize(const D3D12_HEAP_DESC *pDesc) {
++  Initialize(const D3D12_HEAP_DESC *pDesc, bool validate_only) {
+     if (pDesc->Flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY)
+       return E_INVALIDARG; // must be committed resource
+
+@@ -78,8 +78,10 @@
+     }
+
+     auto size_aligned = align(pDesc->SizeInBytes, desc_.Alignment);
+-    if (!size_aligned)
++    if (!size_aligned || size_aligned < pDesc->SizeInBytes)
+       return E_INVALIDARG;
++    if (validate_only)
++      return S_FALSE;
+
+     WMTHeapInfo info;
+     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
+@@ -107,12 +109,10 @@
+ CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
+   InitReturnPtr(ppHeap);
+   auto heap = Com(new MTLD3D12HeapImpl(pDevice));
+-  HRESULT hr = heap->Initialize(pDesc);
+-  if (FAILED(hr))
++  HRESULT hr = heap->Initialize(pDesc, !ppHeap);
++  if (hr != S_OK)
+     return hr;
+-  if (!ppHeap)
+-    return S_FALSE;
+   return heap->QueryInterface(riid, ppHeap);
+ }
+
+-}; // namespace dxmt
+\ No newline at end of file
++}; // namespace dxmt
+--- a/src/d3d12/d3d12_resource_helper.cpp
++++ b/src/d3d12/d3d12_resource_helper.cpp
+@@ -311,6 +311,8 @@
+
+ HRESULT
+ ValidateResourceDescs(const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps) {
++  if (!pDesc || !pDesc->Width || !pDesc->Height || !pDesc->DepthOrArraySize || !pDesc->SampleDesc.Count)
++    return E_INVALIDARG;
+   auto HeapType = pHeapProps->Type;
+   switch (HeapType) {
+   case D3D12_HEAP_TYPE_UPLOAD: {
+@@ -370,6 +372,10 @@
+
+ HRESULT
+ ValidateHeapProperties(const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS Flags, bool AdapterIsNUMA) {
++  if (!pHeapProps)
++    return E_INVALIDARG;
++  if (Flags & D3D12_HEAP_FLAG_HARDWARE_PROTECTED)
++    return DXGI_ERROR_UNSUPPORTED;
+   switch (pHeapProps->Type) {
+   case D3D12_HEAP_TYPE_DEFAULT:
+   case D3D12_HEAP_TYPE_READBACK: {
+@@ -483,4 +489,4 @@
+   return true;
+ }
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -181,7 +181,7 @@
+   HRESULT
+   Initialize(
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+-      D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset
++      D3D12_RESOURCE_STATES InitialState, MTLD3D12Heap *pHeap, UINT64 HeapOffset, bool validate_only
+   ) {
+     // TODO: validate and normalize
+     desc_ = *pDesc;
+@@ -213,10 +213,13 @@
+
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
+-      if (size_and_align.size + HeapOffset > pHeap->GetDesc().SizeInBytes)
++      auto capacity = pHeap->GetDesc().SizeInBytes;
++      if (HeapOffset > capacity || size_and_align.size > capacity - HeapOffset)
+         return E_INVALIDARG;
+     }
+
++    if (validate_only)
++      return S_FALSE;
+     texture = new Texture(texture_info, device_->GetMTLDevice());
+     Flags<TextureAllocationFlag> flags = {};
+     if (pHeap) {
+@@ -851,11 +854,9 @@
+     REFIID riid, void **ppResource
+ ) {
+   auto texture = Com(new MTLD3D12Texture(pDevice));
+-  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0);
+-  if (FAILED(hr))
++  HRESULT hr = texture->Initialize(pHeapProps, HeapFlags, pDesc, InitialState, nullptr, 0, !ppResource);
++  if (hr != S_OK)
+     return hr;
+-  if (!ppResource)
+-    return S_FALSE;
+   return texture->QueryInterface(riid, ppResource);
+ }
+
+@@ -875,12 +876,10 @@
+       return E_INVALIDARG;
+   }
+
+-  HRESULT hr = texture->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, InitialState, pHeap, HeapOffset);
+-  if (FAILED(hr))
++  HRESULT hr = texture->Initialize(&heap_desc.Properties, heap_desc.Flags, pDesc, InitialState, pHeap, HeapOffset, !ppResource);
++  if (hr != S_OK)
+     return hr;
+-  if (!ppResource)
+-    return S_FALSE;
+   return texture->QueryInterface(riid, ppResource);
+ }
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt

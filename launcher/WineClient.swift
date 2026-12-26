@@ -141,11 +141,49 @@ struct WineClient {
         }.value
     }
 
+    // Only skip ps after two complete snapshots of our user's executable paths.
+    // A launcher can exec into a different image without changing PID. Re-read
+    // every path and let the full role scan decide on truncation or uncertainty.
+    private static func noneRunning(_ loaders: [String]) -> Bool {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let stride = MemoryLayout<pid_t>.stride, size = Int32(pids.count * stride)
+        var previous = Set<pid_t>()
+        var missing = [pid_t: UInt64]()
+        for pass in 0..<2 {
+            let used = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), &pids, size)
+            guard used > 0, used < size, Int(used) % stride == 0 else { return false }
+            let listed = pids.prefix(Int(used) / stride)
+            guard listed.contains(getpid()) else { return false }
+            for pid in listed {
+                guard pid > 0 else { return false }
+                errno = 0
+                let length = proc_pidpath(pid, &path, UInt32(path.count)), failure = errno
+                // Updates can unlink an unrelated executable that is still running.
+                // The full scanner also requires a path. Allow two identical misses
+                // only for the same live process. A new miss needs the full scan.
+                if length <= 0 {
+                    guard failure == ENOENT, let born = startTime(pid) else { return false }
+                    if pass == 0 { missing[pid] = born }
+                    else if missing[pid] != born { return false }
+                    continue
+                }
+                guard length < path.count else { return false }
+                let file = String(decoding: path.prefix(Int(length)), as: UTF8.self)
+                if loaders.contains(file) { return false }
+            }
+            if pass == 0 { previous = Set(listed) }
+            else if !previous.isSuperset(of: listed) { return false }
+        }
+        return true
+    }
+
     // Only enumerate executable names during startup or handoff. Never read
     // command arguments, account data or another process's environment.
     private static func scan(in engine: URL, notBefore: UInt64) throws -> Match {
         let wine = engine.appendingPathComponent(loaderDirectory + "/wine").path
         let host = engine.appendingPathComponent(gameLoader).path
+        if noneRunning([host, wine]) { return Match() }
         let ps = Process(), pipe = Pipe()
         ps.executableURL = URL(fileURLWithPath: "/bin/ps")
         ps.arguments = ["-xww", "-o", "pid=,comm="]

@@ -1,0 +1,147 @@
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -17,6 +17,7 @@
+  */
+
+ #pragma once
++#include <memory>
+ #include "d3d12.h"
+ #include "com/com_object.hpp"
+ #include "d3d12_command_encoder.hpp"
+@@ -56,9 +57,25 @@
+   ) = 0;
+ };
+
++// A completion can outlive its swapchain. Keep only the signal alive, never
++// the swapchain or queue. Ordinary swaps don't need any Win32 signal.
++struct FrameSignal final {
++  HANDLE handle;
++  explicit FrameSignal(unsigned initial) :
++      handle(CreateSemaphoreW(nullptr, initial, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr)) {}
++  FrameSignal(const FrameSignal &) = delete;
++  FrameSignal &operator=(const FrameSignal &) = delete;
++  ~FrameSignal() {
++    if (handle) CloseHandle(handle);
++  }
++  void release(unsigned count = 1) const {
++    if (handle) ReleaseSemaphore(handle, count, nullptr);
++  }
++};
++
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after) = 0;
+ };
+
+ class MTLD3D12Resource : public ID3D12Resource1 {
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -229,7 +229,7 @@
+     Timing stats{};
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+-    HANDLE semaphore{};
++    std::shared_ptr<FrameSignal> signal;
+   };
+
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -270,8 +270,8 @@
+         else
+           samples_.push_back(stats);
+       }
+-      if (inflight.semaphore)
+-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
++      if (inflight.signal)
++        inflight.signal->release();
+
+       inflight = {};
+
+@@ -819,7 +819,7 @@
+   }
+
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
++  Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after) {
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "present";
+     if (frames_) {
+@@ -846,7 +846,7 @@
+       cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+     else
+       cmdbuf.presentDrawable(drawable);
+-    scope.inflight.semaphore = hLantecyWaitable;
++    scope.inflight.signal = signal;
+
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -135,8 +135,7 @@
+   DXGI_SWAP_CHAIN_DESC1 desc_;
+   D3D12_RESOURCE_DESC backbuffer_desc_;
+   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
+-  HANDLE present_semaphore_;
+-  std::unique_ptr<CpuFence> frame_latency_fence_;
++  std::shared_ptr<FrameSignal> signal_;
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+@@ -196,11 +195,8 @@
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, 1.0f, desc_.SampleDesc.Count));
+
+     frame_latency = kSwapchainLatency;
+-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+-
+-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+-      frame_latency_fence_ = std::make_unique<CpuFence>();
+-    }
++    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
++      signal_ = std::make_shared<FrameSignal>(frame_latency);
+
+     if (desc_.Width == 0 || desc_.Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+@@ -244,7 +240,6 @@
+   ~MTLD3D12SwapChain() {
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+-    CloseHandle(present_semaphore_);
+   };
+
+   HRESULT
+@@ -749,7 +744,7 @@
+     );
+
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), signal_, vsync_duration);
+
+     presentation_count_ += 1;
+
+@@ -808,8 +803,8 @@
+     if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+       return E_INVALIDARG;
+     }
+-    if (max_latency > frame_latency) {
+-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
++    if (signal_ && max_latency > frame_latency) {
++      signal_->release(max_latency - frame_latency);
+     }
+     frame_latency = max_latency;
+
+@@ -826,13 +821,13 @@
+
+   HANDLE STDMETHODCALLTYPE
+   GetFrameLatencyWaitableObject() override {
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
++    if (!signal_ || !signal_->handle) {
+       return nullptr;
+     }
+
+     HANDLE result = nullptr;
+     HANDLE processHandle = GetCurrentProcess();
+
+-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
++    if (!DuplicateHandle(processHandle, signal_->handle, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+       return nullptr;
+     }

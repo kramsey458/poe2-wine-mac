@@ -1,0 +1,125 @@
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -19,6 +19,8 @@
+ #pragma once
+ #include <memory>
+ #include "d3d12.h"
++#include "present_lead.hpp"
++#include "thread.hpp"
+ #include "com/com_object.hpp"
+ #include "d3d12_command_encoder.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+@@ -41,6 +43,17 @@
+   } while (0);
+
+ namespace dxmt {
++
++struct PresentTimer {
++  using Mutex = dxmt::mutex;
++  using Condition = dxmt::condition_variable;
++  static int64_t now() {
++    using namespace std::chrono;
++    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
++  }
++  static void pad() { Sleep(1); }
++};
++using PresentLead = FramePacing<PresentTimer>;
+
+ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
+ public:
+@@ -75,7 +88,8 @@
+
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after) = 0;
++  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after,
++                          const PresentLead::Sample *sample) = 0;
+ };
+
+ class MTLD3D12Resource : public ID3D12Resource1 {
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -230,6 +230,7 @@
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+     std::shared_ptr<FrameSignal> signal;
++    PresentLead::Sample lead;
+   };
+
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -256,6 +257,11 @@
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+
++      if (inflight.lead.source) {
++        const auto gpu = inflight.cmdbuf.status() == WMTCommandBufferStatusCompleted
++            ? int64_t(inflight.cmdbuf.gpuEndTime() / 1000) : 0;
++        inflight.lead.source->complete(inflight.lead.id, gpu);
++      }
+       if (timing_ && (frames_ || samples_.size() < sample_limit)) {
+         auto &stats = inflight.stats;
+         stats.start = MTLCommandBuffer_property(inflight.cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
+@@ -819,7 +825,8 @@
+   }
+
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after) {
++  Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after,
++          const PresentLead::Sample *sample) {
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "present";
+     if (frames_) {
+@@ -847,6 +854,7 @@
+     else
+       cmdbuf.presentDrawable(drawable);
+     scope.inflight.signal = signal;
++    if (sample) scope.inflight.lead = *sample;
+
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -136,6 +136,8 @@
+   D3D12_RESOURCE_DESC backbuffer_desc_;
+   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
+   std::shared_ptr<FrameSignal> signal_;
++  std::shared_ptr<PresentLead> lead_;
++  bool scaled_ = false;
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+@@ -197,6 +199,8 @@
+     frame_latency = kSwapchainLatency;
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+       signal_ = std::make_shared<FrameSignal>(frame_latency);
++    if (grid_ && !signal_ && env::getEnvVar("DXMT_LAB_INPUT_PACING") == "1")
++      lead_ = std::make_shared<PresentLead>();
+
+     if (desc_.Width == 0 || desc_.Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+@@ -602,6 +606,7 @@
+         desc_.SampleDesc.Count == 1 &&
+         (desc_.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+         colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
++    scaled_ = scaled;
+     const auto dimension = [&](uint32_t n) -> double {
+       return scaled ? double(n * 94 / grid_) : double(n);
+     };
+@@ -744,9 +749,16 @@
+     );
+
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), signal_, vsync_duration);
++    PresentLead::Sample stamp;
++    if (lead_ && scaled_ && !SyncInterval && vsync_duration == 0 &&
++        (PresentFlags == 0 || PresentFlags == DXGI_PRESENT_ALLOW_TEARING)) {
++      stamp = PresentLead::begin(lead_, uint64_t(presentation_count_) + 1);
++    }
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), signal_, vsync_duration,
++                         stamp.source ? &stamp : nullptr);
+
+     presentation_count_ += 1;
++    if (hr == S_OK && stamp.source) stamp.source->finish(stamp);
+
+     return hr;
+   };

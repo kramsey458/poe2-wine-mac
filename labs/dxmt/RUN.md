@@ -1,0 +1,143 @@
+# Offline D3D12 probes
+
+To check the [input pacing](README.md#input-pacing-in-0150) logic without running Wine, use the following commands at the repository root. This replaces the clock and wakeups, so it checks timing decisions without measuring real latency.
+
+```sh
+out="$(mktemp -d)" &&
+  xcrun clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined \
+  labs/dxmt/tests/present_lead.cpp -o "$out/present-lead" &&
+  "$out/present-lead"
+```
+
+## Wine and Metal probes
+
+Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+
+and the x86_64 LLVM-MinGW Clang wrappers on `PATH`. Use trusted local builds
+from `engine/build.py` and `labs/dxmt/build.py`. Choose a **new directory**
+under an existing parent outside both builds for every run. For the [source build](README.md#reproduce-the-source-build),
+set `BRIDGE_SHA256` to the 64 hexadecimal digits printed after `--bridge-sha256`
+by your trusted local builder. Its value depends on the build.
+
+```sh
+: "${BRIDGE_SHA256:?Set BRIDGE_SHA256 to the local builder digest}"
+export PATH="$PWD/wine-build/llvm/bin:$PATH"
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-01 --case draw --case passes --case clears
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-02
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-03 --dxc dxc_2026_11_26.zip
+```
+
+Omit `--case` for draw, passes, clears, device4, cast4, list4, list4-entry, allocator
+and compute. A local, hash-checked DXC 1.10.2611 ZIP adds dxil and dispatch. To run just
+that case, use `--case dxil --dxc dxc_2026_11_26.zip`.
+
+The passes probe expects 1, 8, 1 and 1 render encoders for the four workloads.
+The clears probe checks 101,910 pixels plus guard regions across 20 executions.
+It covers scissor changes, descriptor replacement, adjacent lists with and
+without a resource transition, array slices, a copy between
+passes, multiple color targets, reversed depth and a depth-only prepass.
+
+For a source-built bridge with `--bridge-sha256`, the suite also runs `tiles`.
+It repeats the same readbacks with `DXMT_LAB_TILES=1` and `DXMT_LAB_COLOR=1`.
+Both replays of adjacent compatible lists and both replays of a matched
+release and acquire must each use a single render encoder. A pair of copy
+transitions at the start of the second list must keep two encoders. The
+runner checks for exactly four joins and compares all pixels and padding
+in both modes.
+
+Use a source build and the pinned DXC archive for the grouped-read probe.
+Pass the printed bridge hash from that build.
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-groups \
+  --case groups --dxc dxc_2026_11_26.zip
+```
+
+The probe uses four structured strides, four lengths, three starting offsets
+and four combinations of live, short and null descriptors. It draws from a
+heap populated directly, with a contiguous copy, and with a split copy.
+It releases the staging heap before submission. The CPU reference checks
+1,925,616 integer pixels and 475,392 padding bytes. It includes an index
+whose byte offset wraps to zero if multiplied in 32 bits before validation.
+`LABREAD 7 1 5` confirms that the shader compiler actually grouped seven
+pairs, one triple and five four-word reads. Leave `DXMT_LAB_GROUP_LOG`
+unset for normal use.
+
+On Apple GPU family 9 and newer, add an explicit `--case filters` with the
+source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
+output and checks 597,840 pixels with guard bytes. The lab must report 18
+eligible encoders and exactly four joins. Depth, array and multi-target
+workloads retain the default tile size. On older hardware leave this optional
+probe out. The driver keeps the default tile size there.
+
+Add `--case filters-mid --case filters-wide --case filters-limit` to check
+the larger grid. The first two cases render the same 377 × 212 image with
+the old and new policies. Each checks 2,397,720 pixels. The encoder count
+must go from zero to 18. The last case uses 385 × 226, which requires
+104 default tiles. It checks 2,610,300 pixels and requires zero selections.
+
+With the source-built bridge, `--case color-copy` enables `DXMT_LAB_COLOR`
+and round-trips arbitrary bits through nine render-target formats. It checks
+589,824 pixels without a draw, including packed HDR NaNs and every 16-bit
+value at each half-float lane.
+
+On Apple GPU family 9 and newer, use `--case lead --case lead-tiles` with
+the source-built bridge digest. Both cases enable `DXMT_LAB_LEAD=1`. The
+second also enables render-pass sharing. A writer draws a changing pattern
+and a distinct corner. Two overlapping draws read either the texture or a
+freshly copied index buffer, constant buffer and structured view. Their
+order alternates so a late texture read still forces a wait for the entire
+group. A third target exercises two indexed draws.
+
+Each case runs adjacent lists, separate submissions, copy transitions and
+two overlapping placed input buffers, then replays the lists. The probe
+compares all 8,810,064 pixels to the CPU reference, verifies row padding
+and guards, and checks the replay. The runner also checks the queue
+sequence and the two `LABLEAD` counts for independent and buffer-only waits.
+
+Use the same engine and bridge with a fresh scratch directory to test
+texture dependencies and partial heap aliasing on Apple GPU family 9 or newer.
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-fixed \
+  --scratch lab-tex --bridge-sha256 "$BRIDGE_SHA256" \
+  --case lead-textures --case lead-texture-tiles --case lead-mixed --case lead-overlap
+```
+
+The texture cases change a descriptor after recording and replay the same
+lists. They alternate between a texture written before the fence and one
+that still depends on the previous draw. A second run exercises tile
+sharing. The placed cases add a buffer after the first submission, then
+release it. The runner requires the second submission to keep its early
+starts on separate pages and lose them on overlapping pages. All four
+cases compare the three output images with the CPU reference.
+
+The dispatch probe enables concurrent compute for its own process. It checks
+empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
+compares 4,353,024 results with an
+integer CPU reference and checks guard bytes on every run. It requires 16
+concurrent encoders and alternates global UAV barriers, resource UAV barriers
+and pairs of transitions. Run it with `--case dispatch --dxc dxc_2026_11_26.zip`.
+
+**DXMT v0.81 can crash on the switch shader.** The runner blocks switch on
+that bridge. For a trusted source build containing the fix, set `BRIDGE_SHA256`
+to the independently recorded SHA-256 of the new `winemetal.so` and use
+the matching build directory. With this digest and `--dxc`, the default
+suite also runs switch. Each of the three group sizes must retain a duplicate
+predecessor in a DXIL float phi instruction.
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-fixed \
+  --scratch lab-04 --bridge-sha256 "$BRIDGE_SHA256" \
+  --dxc dxc_2026_11_26.zip --case switch
+```
+
+The runner verifies Wine before and after cloning, stages DXMT only in the
+clone and uses a private home and prefix. Wine is not a security sandbox.
+Scratch retains `*.out` transcripts, build logs and, after all checks and
+server shutdown succeed, `results.json`. Recompute GPU summaries with
+`python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
+These measurements describe synthetic offscreen workloads.

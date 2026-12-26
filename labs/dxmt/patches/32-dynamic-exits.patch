@@ -1,0 +1,43 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -82,11 +82,16 @@
+   for (auto &i : *body) {
+     if (auto *op = dyn_cast<CallBase>(&i)) {
+       auto *fn = op->getCalledFunction();
+-      if (!fn || op->cannotDuplicate() || !isa<CallInst>(i))
++      if (!fn || !fn->isDeclaration() || op->cannotDuplicate() || !isa<CallInst>(i))
++        return false;
++      auto name = fn->getName();
++      if ((!name.startswith("air.") && !name.startswith("llvm.")) || name.startswith("air.dfd") ||
++          name.contains("helper") || name.contains("quad") || name.contains("simd") ||
++          name.contains("discard") || name.contains("interpolate") || name.contains("barrier"))
+         return false;
+       if (fn->getName() == "air.sample_texture_2d.v4f32" && op->arg_size() == 9 && op->onlyReadsMemory()) {
+         auto *explicitLOD = dyn_cast<ConstantInt>(op->getArgOperand(5));
+-        if (!explicitLOD || !explicitLOD->isOne())
++        if (!explicitLOD || !explicitLOD->getType()->isIntegerTy(1) || !explicitLOD->isOne())
+           return false;
+         ++samples;
+       } else if (!op->doesNotAccessMemory() || op->isConvergent() || !op->doesNotThrow() ||
+@@ -113,6 +118,11 @@
+       continue;
+     auto &se = am.getResult<ScalarEvolutionAnalysis>(f);
+     const unsigned limit = se.getSmallConstantMaxTripCount(loop);
++    // LLVM can also remove intermediate exits when a trip count is
++    // fixed or a known multiple. Reject both before modifying the IR.
++    if (se.getSmallConstantTripCount(loop, loop->getHeader()) ||
++        se.getSmallConstantTripMultiple(loop, loop->getHeader()) != 1)
++      continue;
+     if (limit <= 8 || limit > 64)
+       continue;
+
+@@ -122,7 +132,8 @@
+     // the loop boundary changed packed color and discard results in Metal.
+     // Leave the final iteration behind the original backedge even for a
+     // constant trip count. A zero upper bound means "unknown".
+-    if (se.getSmallConstantMaxTripCount(loop) != limit) {
++    if (se.getSmallConstantMaxTripCount(loop) != limit || se.getSmallConstantTripCount(loop, loop->getHeader()) ||
++        se.getSmallConstantTripMultiple(loop, loop->getHeader()) != 1) {
+       am.invalidate(f, PreservedAnalyses::none());
+       return;
+     }

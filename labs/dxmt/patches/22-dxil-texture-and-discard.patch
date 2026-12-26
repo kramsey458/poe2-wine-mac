@@ -1,0 +1,42 @@
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1396,7 +1396,8 @@
+
+   auto [Position, Slice, SampleIndex] = *Address;
+   auto Texture = MakeTexture(*Descriptor);
+-  Value *Level = SampleIndex ? air.getInt(0) : *MipOrSampleIndex;
++  // UAVs are bound to one mip. DXIL can leave that operand undefined.
++  Value *Level = SampleIndex || isa<UndefValue>(*MipOrSampleIndex) ? air.getInt(0) : *MipOrSampleIndex;
+   bool Coherent = Descriptor->GlobalCoherent && SupportsMemoryCoherency();
+   auto [Value, Residency] =
+       air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent);
+@@ -1432,6 +1433,8 @@
+   auto Level = Get(Call.getArgOperand(2));
+   if (!Level)
+     return Level.takeError();
++  if (isa<UndefValue>(*Level))
++    *Level = air.getInt(0);
+
+   Value *C1 = llvm::UndefValue::get(ir.getInt32Ty());
+   Value *C2 = llvm::UndefValue::get(ir.getInt32Ty());
+@@ -2187,7 +2190,7 @@
+     FPUnOp = AIRBuilder::sin;
+     break;
+   case kOpTan:
+-    FPUnOp = AIRBuilder::sin;
++    FPUnOp = AIRBuilder::tan;
+     break;
+   case kOpAcos:
+     FPUnOp = AIRBuilder::acos;
+@@ -2535,8 +2538,9 @@
+   auto Cond = Get(Call.getArgOperand(1));
+   if (!Cond)
+     return Cond.takeError();
+-  if (Call.getNextNonDebugInstruction() && !Call.getNextNonDebugInstruction()->isTerminator())
+-    return unsupported("dxil: discard is not the last instruction in a basic block");
++  // Discard masks pixel writes, but helper lanes may still be needed for
++  // derivatives. Both paths resume at the next instruction. The translator
++  // already takes the predecessor of each phi from the final insert block.
+   auto *DiscardBB = llvm::BasicBlock::Create(air.getContext(), "discard", ctx.function);
+   auto *ContinueBB = llvm::BasicBlock::Create(air.getContext(), "continue", ctx.function);
+   ir.CreateCondBr(*Cond, DiscardBB, ContinueBB);
