@@ -1,16 +1,22 @@
 # PoE 2 Wine for Mac
 
-**Run the standalone Windows version of Path of Exile 2 on Apple silicon without a CrossOver subscription.** Build Wine once, then launch the game from Finder. The app keeps its Windows drive and settings separate from your existing installation.
+**A free, open-source Mac launcher for the standalone Windows version of Path of Exile 2.** Build it once on Apple silicon, then open the game from Finder.
 
-[Set up the launcher](#set-up-the-launcher) · [Give setup to a coding agent](#set-up-with-a-coding-agent) · [Explore the DX12 renderer](labs/dxmt/README.md)
+[Set up the launcher](#set-up-the-launcher) · [Use a coding agent](#set-up-with-a-coding-agent) · [See the performance results](docs/Performance.md)
 
-## Why use it?
+## Why choose this over CrossOver?
 
-The launcher handles the parts you’d otherwise have to tune by hand. It sets up DirectX 12, fixes Wine issues that could prevent PoE 2 from saving shader caches, and can start your optional tools when you enter a zone. A [shorter frame queue](docs/Setup.md#display-and-timing) lets you trade some throughput for quicker feedback.
+Both use [Wine](https://www.codeweavers.com/wine) to run Windows software on your Mac without installing Windows. [CrossOver](https://www.codeweavers.com/crossover) packages Wine into a [paid app with support](https://www.codeweavers.com/store) for many different programs. This launcher builds Wine directly from its open-source code and sets it up for one game.
 
-**Launcher 0.6.2** uses Apple’s evaluation environment. Moving a network lookup out of startup cut the wait for the [first game log](https://github.com/kramsey458/poe2-wine-mac/releases/tag/v0.3.0) from **37–39 seconds to 4 seconds** on two warm starts on one Mac.
+**The launcher is free.** There’s no subscription or CrossOver license to buy. You supply the game and Apple’s evaluation environment under their own terms.
 
-**Experimental renderer** · In a stationary Clearfell scene on an M5 Pro, [starting geometry work earlier](labs/dxmt/README.md#texture-aware-vertex-scheduling-in-0130) raised displayed FPS from **70.1 to 72.5** at 3016 × 1702. A [separate build](labs/dxmt/Grid.md#local-observations) reached **101 FPS, or 99 with the map open**, with a 2432 × 1368 image scaled to 3008 × 1692 and reduced shadow detail. These figures cover the DXMT lab only. We haven’t measured busy fights or established a lead over CrossOver.
+Choose this project if you want a dedicated PoE 2 app and can build it once from source. It sets up DirectX 12, keeps your game settings separate and fixes a Wine issue that could stop PoE 2 from saving shaders for the next run. You can also [shorten the frame queue](docs/Setup.md#display-and-timing) to reduce how long frames wait to appear. Choose CrossOver if you prefer a ready-made app with vendor support.
+
+## How fast is it?
+
+On one M5 Pro at the same Clearfell checkpoint and 3016 × 1702 settings, **CrossOver averaged 60.9 FPS**. Our Wine setup averaged **67.9 FPS in the fastest test (+11.5%)** and **61.9 FPS after a normal relaunch (+1.7%)**. [See every run and what changed](docs/Performance.md).
+
+The separate [DXMT renderer experiment](labs/dxmt/Grid.md#local-observations) reached **101 FPS, or 99 with the map open**, using a smaller image and less shadow detail. The standard launcher uses Apple’s renderer. We haven’t measured either setup in a busy fight.
 
 ## Set up the launcher
 
