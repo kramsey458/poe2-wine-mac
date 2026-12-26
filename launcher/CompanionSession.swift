@@ -7,6 +7,7 @@ final class CompanionSession {
     private var started = false
     private var approved: [ScriptChoice] = []
     var hasPendingTools: Bool { !approved.isEmpty }
+    func skipPendingTools() { approved.removeAll() }
 
     func prepare(_ library: ScriptLibrary, note: (String) -> Void) {
         do { approved = try library.load().filter(\.enabled) }
@@ -30,5 +31,6 @@ final class CompanionSession {
         }
     }
 
-    var activeCount: Int { children.filter(\.isRunning).count }
+    // A script can reload under a new PID after the original interpreter exits.
+    var launchedTools: Bool { !children.isEmpty }
 }

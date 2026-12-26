@@ -45,10 +45,13 @@ This verifies the local app, Wine, the Apple graphics components and the profile
 Hold **Option** when opening the app. In the gamepad menu, look under **Next game launch**. Each switch starts off and is saved locally. To try an option once, use the corresponding flag below.
 
 - **Request Full Screen & Game Mode** (`--game-space`) opens the game with its own signed Wine app in a native macOS Space. Wine keeps the requested client resolution. A smaller window can have borders. macOS controls Game Mode. The game log confirms the Space transition with `space=entered`. A request alone does not confirm Game Mode. Use `--windowed` to skip the Space once.
-- **Shorter Metal Queue** (`--queue-2`) requests two drawables. Frames may spend less time waiting to appear, but throughput can fall. Leave it off for maximum throughput. With timing enabled, look for `slots=2` in the display reports. This is a queue limit, not a measurement of how many frames are waiting.
+- **Shorter Metal Queue** (`--queue-2`) requests two drawables. Frames may spend less time waiting to appear, but throughput can fall. Use `--standard-queue` to try the normal queue once. With timing enabled, look for `slots=2` in the display reports. This is a queue limit, not a measurement of how many frames are waiting.
+- **Use Metal 3 for DX12** (`--metal3`) requests Metal 3 from the same installed toolkit. On macOS 27 and later, turn it off or use `--metal4` once to request Metal 4. Earlier supported systems use Metal 3. Both options keep the game on DirectX 12 and leave render scale, texture quality and resolution unchanged.
 - **Record Frame Timings** (`--trace`) adds presentation reports to `Game.log`. Reopen the gamepad menu for the latest summary or read `Session.log` after exit. Keep the game running beyond the first complete four-second reporting window. These timings include menus and loading. Compare the same scene and resolution, and treat drawable age as a presentation metric. It does not measure input latency.
 
-Hold **Shift** at launch or use `--compatibility` to skip both the Space and shorter queue once and request the conservative graphics and Wine settings. The preferences remain saved. The game, installer and scripts share a profile, but only the game requests a Space.
+The summary combines consecutive complete reports with the same layer, size, queue and sync setting. It covers up to 30 seconds, or just the newest report if a stall lasted longer. FPS uses total intervals divided by elapsed time. Drawable age is weighted by sample count. The p95 bucket applies to the most recent report only. Partial timestamps can hide missed frames. Trace recording starts off.
+
+Hold **Shift** at launch or use `--compatibility` to skip the Space and shorter queue once and request Metal 3 with conservative Wine settings. The preferences remain saved. The game, installer and scripts share a profile, but only the game requests a Space.
 
 To record presentation timing for one run, use
 
@@ -64,7 +67,7 @@ If the first launch fails, try holding Shift during startup. If initialization w
 
 With the game, companion tools and launcher closed, open **Update.command** in the new source checkout. Setup verifies the existing installation, builds the required Wine revision with the same architecture, and reuses your already verified Apple 4.0 beta 4 components. It checks the replacement launcher before switching it into place. Running Update again with the same release and Wine revision leaves the previous engine available.
 
-Open **Rollback.command** to return to the preceding app and Wine engine. Running it a second time returns to the engine you just left. Both directions verify the saved app, its signature and its matching engine. An update that changes only the app saves an archive and keeps the last engine rollback. The single Windows drive, installed game, preferences, caches and tools are shared across these updates. Rollback does not undo a game patch, reset settings or restore registry data. Back up valuable local files before an upgrade.
+Open **Rollback.command** to return to the preceding app and Wine engine. Running it a second time returns to the engine you just left. Both directions verify the saved app, its signature and its matching engine. An update that changes only the app saves an archive and keeps the last engine rollback. If the app swap or activation check fails during an engine upgrade, the installer attempts to restore the previous app and its rollback record together. The single Windows drive, installed game, preferences, caches and tools are shared across these updates. Rollback does not undo a game patch, reset settings or restore registry data. Back up valuable local files before an upgrade.
 
 Use these commands for a source build or diagnostics. Each runs separately.
 

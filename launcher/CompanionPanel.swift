@@ -5,12 +5,6 @@ import UniformTypeIdentifiers
 @MainActor
 final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
     let library: ScriptLibrary
-    private static let gameSpaceKey = "RequestGameSpace"
-    private static let lowLatencyKey = "ShorterMetalQueue"
-    private static let recordTimingsKey = "RecordFrameTimings"
-    var gameSpace: Bool { UserDefaults.standard.bool(forKey: Self.gameSpaceKey) }
-    var lowLatency: Bool { UserDefaults.standard.bool(forKey: Self.lowLatencyKey) }
-    var recordTimings: Bool { UserDefaults.standard.bool(forKey: Self.recordTimingsKey) }
     private let title: String
     private let required: String
     private var item: NSStatusItem?
@@ -45,11 +39,15 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate {
             entry.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
             entry.toolTip = tip
         }
-        option("Request Full Screen & Game Mode", key: Self.gameSpaceKey,
+        option("Request Full Screen & Game Mode", key: LaunchOptions.gameSpaceKey,
                tip: "Request a full-screen Space at each launch. macOS decides whether to enable Game Mode. Hold Shift at launch to skip once.")
-        option("Shorter Metal Queue", key: Self.lowLatencyKey,
+        option("Shorter Metal Queue", key: LaunchOptions.lowLatencyKey,
                tip: "Request two Metal drawables. This can reduce the time frames spend in the queue, but may lower FPS.")
-        option("Record Frame Timings", key: Self.recordTimingsKey,
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
+            option("Use Metal 3 for DX12", key: LaunchOptions.metal3Key,
+                   tip: "Keep DirectX 12 and the installed toolkit. Clear this choice to request Metal 4 where supported.")
+        }
+        option("Record Frame Timings", key: LaunchOptions.recordTimingsKey,
                tip: "Save Metal display timings to Game.log. Reopen this menu to see the latest measurements.")
         menu.delegate = self
         icon.menu = menu

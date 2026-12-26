@@ -9,7 +9,7 @@ import subprocess
 
 from assemble import CACHE_TREE, DISPLAY_TREE, POE_TREE, VERSION, require
 
-RELEASE = "0.3.0"
+RELEASE = "0.4.0"
 GAME_APP = "lib/wine/x86_64-unix/PoE2Wine.app"
 GAME_ID = "org.poe2-wine-mac.game"
 GAME_INFO = dict(CFBundleIdentifier=GAME_ID, CFBundleExecutable="wine", CFBundlePackageType="APPL",

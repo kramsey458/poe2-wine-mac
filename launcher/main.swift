@@ -30,9 +30,9 @@ final class Application: NSObject, NSApplicationDelegate {
         var lock: Int32 = -1
         var status: Int32 = 0
         do {
-            let launch = flags.isSubset(of: ["--trace", "--compatibility", "--companions", "--game-space", "--windowed", "--queue-2"])
+            let launch = LaunchOptions.accepts(flags.subtracting(["--companions"]))
             guard launch || flags == ["--check"] || flags == ["--prepare"] || flags == ["--install-game"] else {
-                throw CompanionError("Expected --check, --prepare, --install-game or launch options.")
+                throw CompanionError("Check your launch options. Pick only one Metal backend and queue size.")
             }
             lock = try profile.lock()
             try profile.validate(preparing: flags == ["--prepare"])
@@ -42,11 +42,12 @@ final class Application: NSObject, NSApplicationDelegate {
                     print("PoE 2 Wine • Engine verified • Installer staged • Client pending")
                 } else { throw CompanionError("Game installation missing.") }
             } else {
-                guard try !profile.hasClient() else { throw CompanionError("Path of Exile is already open.") }
-                let active = try Session(profile)
-                session = active
-                if flags == ["--prepare"] { try await active.prepare() }
-                else {
+                guard try await !profile.hasClient() else { throw CompanionError("Path of Exile is already open.") }
+                if flags == ["--prepare"] {
+                    let active = try Session(profile)
+                    session = active
+                    try await active.prepare()
+                } else {
                     let tools = CompanionControls(root: profile.base, title: "PoE 2 Wine",
                                                   required: "Path of Exile 2 · DirectX 12")
                     controls = tools
@@ -54,16 +55,14 @@ final class Application: NSObject, NSApplicationDelegate {
                     let settings = flags.contains("--companions") || (flags.isEmpty && keys.contains(.option))
                     let play = settings ? await tools.beforeLaunch() : true
                     if play {
-                        if settings, try profile.hasClient() {
+                        if settings, try await profile.hasClient() {
                             throw CompanionError("The game opened during setup. Close it before starting a new session.")
                         }
-                        let conservative = flags.contains("--compatibility") || keys.contains(.shift)
-                        let gameSpace = (tools.gameSpace || flags.contains("--game-space")) &&
-                                        !flags.contains("--windowed") && !conservative
-                        let twoSlots = !conservative && (tools.lowLatency || flags.contains("--queue-2"))
-                        try await active.play(tools.library, trace: flags.contains("--trace") || tools.recordTimings,
-                                              conservative: conservative, installOnly: flags == ["--install-game"],
-                                              gameSpace: gameSpace, twoSlots: twoSlots)
+                        // Opening settings alone must leave the last session log intact.
+                        let active = try Session(profile)
+                        session = active
+                        let options = LaunchOptions(flags, shift: keys.contains(.shift))
+                        try await active.play(tools.library, options: options, installOnly: flags == ["--install-game"])
                     }
                 }
             }

@@ -34,8 +34,9 @@ struct Profile {
         return fd
     }
 
-    func hasClient() throws -> Bool {
-        try WineClient.find(in: engine, includeInstaller: true) != nil
+    @MainActor
+    func hasClient() async throws -> Bool {
+        try await WineClient.findAsync(in: engine, includeInstaller: true) != nil
     }
 
     func validate(preparing: Bool) throws {
@@ -68,7 +69,7 @@ struct Profile {
                        "Program Files/Grinding Gear Games/Path of Exile 2 - poe2_production",
                        "Program Files (x86)/Grinding Gear Games/Path of Exile 2",
                        "Program Files/Grinding Gear Games/Path of Exile 2"] {
-            for name in ["PathOfExile.exe", "PathOfExile_x64.exe", "Client.exe"] {
+            for name in ["PathOfExile.exe", "PathOfExile_x64.exe", "PathOfExile2.exe", "Client.exe"] {
                 let file = drive.appendingPathComponent(folder + "/" + name)
                 if files.fileExists(atPath: file.path), file.resolvingSymlinksInPath().path == file.path {
                     return file

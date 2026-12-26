@@ -1,6 +1,6 @@
 # PoE 2 Wine for Mac
 
-**0.3.0 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
+**0.4.0 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
 
 This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The source does not include a Windows client, an Apple graphics runtime or a prebuilt app.
 
@@ -22,9 +22,13 @@ Already running an earlier preview? Quit the game and open **Update.command** fr
 
 The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official installer separately reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
 
+Version 0.4.0 lets you save a Metal backend for DX12. On macOS 27, use **Use Metal 3 for DX12** in the gamepad menu to try the other backend in the same local graphics installation. You can independently request a shorter queue and a full-screen Space. [Compare settings for one launch](docs/Setup.md#display-and-timing) without editing the game profile.
+
+The launcher now verifies which process took over after a patch and waits for a fresh scene before starting optional tools. The timing summary uses up to 30 seconds of consecutive reports from one display configuration. Failed updates preserve the previous rollback target.
+
 Version 0.3.0 moves a blocking network lookup out of Wine startup. On one Mac, the first client log arrived in 4 seconds on two warm starts, compared with 37 and 39 seconds before the change. This measures startup on that network. It says nothing about frame rate.
 
-The gamepad menu also lets you request a native full-screen Space with Game Mode, choose a shorter Metal queue and record presentation timings. All three options start off. A regular launch keeps your existing window and display settings.
+The display and timing switches start off. A regular launch keeps your existing window and display settings.
 
 Version 0.2.0 introduced [file-backed memory reservations](docs/FileViews.md) for the game’s shader and pipeline databases. On a previous engine both could fail to open with “Access denied” even in a writable folder. The launcher records the sizes the game reports in `Logs/Session.log`. Hold **Shift** to disable this change for one launch. A working cache can save work on repeat visits. It does not guarantee higher sustained FPS.
 

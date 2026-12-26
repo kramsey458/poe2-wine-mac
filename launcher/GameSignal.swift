@@ -30,6 +30,18 @@ struct GameSignal {
         if !newInstallation { try? read(baseline: true) }
     }
 
+    // A confirmed previous scene must not start helpers in a replacement.
+    // Keep the cursor, unread bytes and split lines across the handoff.
+    mutating func clearScene() {
+        dx12 = false
+        scene = false
+        enteredArea = false
+        reportsDLSS = false
+        shaders = nil
+        pipelines = nil
+        failed = false
+    }
+
     mutating func poll() {
         try? read(baseline: false)
     }
@@ -60,13 +72,7 @@ struct GameSignal {
             anchor.removeAll()
             partial.removeAll()
             fileID = info.st_ino
-            dx12 = false
-            scene = false
-            enteredArea = false
-            reportsDLSS = false
-            shaders = nil
-            pipelines = nil
-            failed = false
+            clearScene()
         }
         guard offset < end else { return }
         try log.seek(toOffset: offset)

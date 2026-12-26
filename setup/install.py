@@ -129,6 +129,11 @@ def build_engine(source, *, upgrade=False, wow64=True):
         engine = source.resolve()
     else:
         key = "poe-wine-build"
+        default = HOME / key / "engine"
+        # A finished 0.1/0.2 build belongs to the earlier checkout. Leave it
+        # intact and use the same versioned work folder as an engine upgrade.
+        if not upgrade and (default / receipt.NAME).is_file():
+            upgrade = receipt.verify_build(default, installed=True)["tree"] != POE_TREE
         if upgrade:
             key += "-" + POE_TREE[:12] + ("" if wow64 else "-x64")
         work = HOME / key
@@ -201,17 +206,34 @@ def activate(candidate, current):
         subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", APP, staged], check=True)
         subprocess.run(["/usr/bin/unzip", "-tq", staged], check=True)
         publish(staged, backup)
+        original = APP.stat()
         if target[0] != current[0]:
             # Prepare the reverse link for the incoming engine before the single
             # commit point. App-only refreshes keep the last engine rollback.
             record = Path(folder) / "rollback"
             record.write_text(f"{backup.name} {hashlib.sha256(backup.read_bytes()).hexdigest()}\n")
-            os.replace(record, RELEASES / (target[0].name + ".rollback"))
-        publish(candidate, APP, swap=True)
+            link = RELEASES / (target[0].name + ".rollback")
+            previous = os.path.lexists(link)
+            require(not previous or (link.is_file() and link.resolve() == link), "Invalid rollback record.")
+            # Exchange an existing record into the staging directory until
+            # the app check passes. Never discard the old link on a failed swap.
+            replacement = record.stat()
         try:
+            if target[0] != current[0]:
+                publish(record, link, swap=previous)
+            publish(candidate, APP, swap=True)
             require(active(APP) == target, "Activation check failed.")
         except BaseException:
-            publish(candidate, APP, swap=True)
+            # A signal can arrive just after renamex_np succeeds. If reverting
+            # the app fails, keep its new reverse link and the archived launcher.
+            if not os.path.samestat(APP.stat(), original):
+                require(os.path.samestat(candidate.stat(), original), "The launcher changed during activation.")
+                publish(candidate, APP, swap=True)
+            if target[0] != current[0] and link.exists() and os.path.samestat(link.stat(), replacement):
+                if previous:
+                    publish(record, link, swap=True)
+                else:
+                    link.unlink()
             raise
         print("Previous launcher saved in", backup)
     print("Installed launcher", target[1], "with", target[0].name)
@@ -242,8 +264,9 @@ def update(args):
             previous_app(current, app)
             activate(app, current)
             return
-        staged = Path(temp) / "Engine"
         if args.update_engine and old["tree"] != POE_TREE:
+            engine_name = "Engine-" + uuid.uuid4().hex[:16]
+            staged = Path(temp) / engine_name
             source, build = build_engine(args.wine, upgrade=True, wow64=old["wow64"])
             require(build["wow64"] == old["wow64"], "Keep the original Wine architecture for this profile.")
             copy_engine(source, staged)
@@ -260,20 +283,26 @@ def update(args):
             if int(inf.stat().st_mtime) in used:
                 newer = max(used) + 1
                 os.utime(inf, (newer, newer))
-            engine = BASE / ("Engine-" + uuid.uuid4().hex[:16])
+            engine = BASE / engine_name
         else:
             require(not args.wine, "That Wine revision is already installed. Use --refresh-launcher for app changes.")
+            staged = engine
+        # The signed bundle records only the engine's basename. Build it
+        # before publishing so compiler failures leave no installed engine.
+        application(app, staged)
         try:
             if engine != current[0]:
                 publish(staged, engine)
-            application(app, engine)
             activate(app, current)
         except BaseException:
             # A racing update or an interruption after commit must never
             # delete an engine selected by an installed or archived app.
-            if engine != current[0] and not staged.exists() and active(APP) == current and \
-                    not (RELEASES / (engine.name + ".rollback")).exists():
-                publish(engine, staged)
+            try:
+                if engine != current[0] and not staged.exists() and \
+                        not os.path.lexists(RELEASES / (engine.name + ".rollback")) and active(APP) == current:
+                    publish(engine, staged)
+            except (Exception, SystemExit) as error:
+                print("Could not safely remove", engine, error, file=sys.stderr)
             raise
 
 
