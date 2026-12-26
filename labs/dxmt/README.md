@@ -75,6 +75,14 @@ This applies to DXIL pixel shaders reading structured SRVs in descriptor tables.
 
 On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
 
+## Geometry across placed textures in 0.11.0
+
+With vertex overlap enabled, add `DXMT_LAB_HEAP_LEAD=1` to extend it to local default heaps that have only ever held textures. Use `abba` to alternate in 240-present blocks. The default is off. The fragment stage still waits for the previous render target writes.
+
+Each eligible heap has a lifetime flag. Placing a buffer anywhere in the heap sets the flag permanently, even if the buffer is released immediately. Each submission checks all attachment flags again before choosing a vertex wait. Shared heaps, missing flags and placement on a heap that has held buffers keep the conservative wait.
+
+The `lead-heaps` probe places three targets together, records a batch and runs it twice. Between runs it creates and releases a buffer in unused space on the same heap. Only the first batch may start its 15 buffer-dependent draws early. The probe checks that total alongside 48 independent starts, 24 clears and 8,810,064 output pixels.
+
 ## Overlap vertex and fragment work in 0.6.0
 
 With the source-built bridge, set `DXMT_LAB_LEAD=1` in a lab process on Apple GPU family 9 or newer. The direct queue can start geometry while an earlier pass finishes shading. It still waits for the previous fragment signal before shading the new pixels. The option defaults to off. The value `abba` alternates it in 240-present blocks.

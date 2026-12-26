@@ -225,7 +225,8 @@ struct Probe {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Fence> fence;
     HANDLE event = nullptr;
-    ComPtr<ID3D12Heap> overlap;
+    ComPtr<ID3D12Heap> overlap, targetHeap;
+    static constexpr UINT64 heapSlot = 1024 * 1024;
     ComPtr<Resource> inputs[3], upload, readback, targets[images];
     ComPtr<ID3D12DescriptorHeap> views, rtvs;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv[images]{};
@@ -298,8 +299,21 @@ struct Probe {
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         hd.NumDescriptors = images;
         OK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)));
+#ifdef TEST_PLACEMENT
+        D3D12_HEAP_DESC storage{};
+        storage.SizeInBytes = (images + 1) * heapSlot;
+        storage.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        storage.Properties.CreationNodeMask = storage.Properties.VisibleNodeMask = 1;
+        OK(device->CreateHeap(&storage, IID_PPV_ARGS(&targetHeap)));
+#endif
         for (UINT i = 0; i < images; ++i) {
-            targets[i] = resource(D3D12_HEAP_TYPE_DEFAULT, rt);
+            if (targetHeap) {
+                const auto d = desc(0);
+                OK(device->CreatePlacedResource(targetHeap.Get(), i * heapSlot, &d, rt, nullptr,
+                                                IID_PPV_ARGS(&targets[i])));
+            } else {
+                targets[i] = resource(D3D12_HEAP_TYPE_DEFAULT, rt);
+            }
             rtv[i] = rtvs->GetCPUDescriptorHandleForHeapStart();
             rtv[i].ptr += i * device->GetDescriptorHandleIncrementSize(hd.Type);
             D3D12_RENDER_TARGET_VIEW_DESC view{};
@@ -389,6 +403,17 @@ struct Probe {
         const UINT input = mode == ALIAS ? 1 + (frame & 1) : 0;
         auto *buffer = inputs[input].Get();
         auto *copy = begin();
+        if (targetHeap && !frame) {
+            // Activate each placed texture with a full clear before any draw.
+            const FLOAT black[4]{};
+            for (UINT i = 0; i < images; ++i) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                b.Aliasing.pResourceAfter = targets[i].Get();
+                copy->ResourceBarrier(1, &b);
+                copy->ClearRenderTargetView(rtv[i], black, 0, nullptr);
+            }
+        }
         if (mode == ALIAS) {
             // Both placed buffers cover heap offset zero. Activate the next one,
             // then initialize every byte. No reliance on alias data inheritance.
@@ -515,6 +540,16 @@ struct Probe {
             OK(device->GetDeviceRemovedReason());
             require(status == WAIT_OBJECT_0 && fence->GetCompletedValue() == ticket, "GPU completion (15s limit)");
             verify(mode, replay, poison);
+            if (targetHeap && mode == JOINED && replay == 1) {
+                // No overlap and no new commands. Replaying the same closed
+                // lists must observe that a buffer has existed on this heap,
+                // even though the buffer is released before the next submit.
+                const auto d = desc(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+                ComPtr<Resource> placed;
+                OK(device->CreatePlacedResource(targetHeap.Get(), images * heapSlot, &d, common, nullptr,
+                                                IID_PPV_ARGS(&placed)));
+                std::puts("placed buffer after joined replay 1");
+            }
         }
     }
 };
