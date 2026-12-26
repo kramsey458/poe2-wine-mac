@@ -2,6 +2,14 @@
 
 Wine 0.6.0 cuts the work needed to deliver bursts of window and input events. The change runs in Wine's macOS driver. It leaves the game's resolution, shaders, drawing commands and display settings alone.
 
+## Full-screen startup in 0.6.2
+
+The first frame can arrive while macOS still gives keyboard focus to the launcher. Previously, if Wine's first one-second timer fired during that handoff, the game stayed windowed for the rest of the session.
+
+The driver still tries to enter full screen on the first displayed frame. If a frame drops, the one-second timer can do the same job. The first two timer ticks now leave an ineligible window alone. On the third tick, a visible window that still lacks focus stays windowed. A hidden view keeps its existing eight-tick limit. No retry activates an application or keeps a discarded view alive.
+
+With tracing enabled, a fallback records whether the app was active, the window had focus, it was on the current Space, and it was being resized. This helps distinguish startup timing from an intentional switch to another app.
+
 ## Where the time went
 
 Each ordinary mouse or window event used to scan every waiting event to prune expired work. The new queue remembers when an event can expire and when a presentation can replace another one. Ordinary input can append directly. It keeps its order, including repeated input. One readable byte tells the server that work is available. The driver consumes that byte under the queue lock and tracks the types left behind when a caller asks for a subset of events.
@@ -40,6 +48,7 @@ Run these from the repository root on the build Mac. Set `WINE_SRC` to the assem
 /usr/bin/python3 -IB tests/FrameQueueCheck.py "$WINE_SRC"
 /usr/bin/python3 -IB tests/SurfaceOwnerCheck.py "$WINE_SRC"
 /usr/bin/python3 -IB tests/SurfacePostCheck.py "$WINE_SRC"
+/usr/bin/python3 -IB tests/GameSpaceCheck.py "$WINE_SRC"
 ```
 
 Use DriverReplyCheck and FrameQueueCheck with the 0.5.0 tree for the original throughput baseline. Use the 0.6.0 source tree to reproduce the missed notifications and surface races. The checks cover competing senders, a suspended sender, FIFO overflow, query reentry, masked input, single-delivery events and missed confirmations.

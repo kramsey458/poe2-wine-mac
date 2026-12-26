@@ -69,7 +69,7 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(set(data["files"]), set(self.legacy + host + dns))
         self.receipt.write_text(json.dumps(data))
         self.assertEqual(receipt.verify_build(self.engine), data)
-        for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE):
+        for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE, receipt.REPLY_TREE):
             previous = dict(data, tree=tree)
             self.receipt.write_text(json.dumps(previous))
             self.assertEqual(receipt.verify_build(self.engine, installed=True), previous)

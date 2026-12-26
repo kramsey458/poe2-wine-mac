@@ -1,6 +1,6 @@
 # PoE 2 Wine for Mac
 
-**0.6.1 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
+**0.6.2 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
 
 This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The source does not include a Windows client, an Apple graphics runtime or a prebuilt app.
 
@@ -19,6 +19,8 @@ On a Mac where Finder does not run scripts downloaded from the internet, review 
 Already running an earlier preview? Quit the game and open **Update.command** from this checkout. Open **Rollback.command** to return to the last engine. [How updates and rollback work](docs/Setup.md#updating-and-rolling-back).
 
 ## Scope of this preview
+
+Version 0.6.2 makes full-screen startup more reliable. If Wine draws a frame before the game has keyboard focus, the driver gives the window a little longer to become active. You can still choose windowed play.
 
 The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official installer separately reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
 

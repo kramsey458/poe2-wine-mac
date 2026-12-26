@@ -46,7 +46,8 @@ DNS_TREE = "2298345258aa92b7a923d0229c3eefe4384924d2"
 SPACE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
 READERS_TREE = "11f91bea0c6ba7b03cd64a13770048a73c431922"
 QUEUE_TREE = "a6b5ec499d4311122d2470c4a8a0d1bc28cb089e"
-POE_TREE = "6dbdcb236fef0b13c90a9bf9b1bd54f20d89ebe3"
+REPLY_TREE = "6dbdcb236fef0b13c90a9bf9b1bd54f20d89ebe3"
+POE_TREE = "d7962be4b223545e99aa4f631f80ad027b42a609"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -164,6 +165,9 @@ def assemble(src, cache, mirror=None, offline=False):
     tree = git("write-tree").decode().strip()
     require(tree == READERS_TREE, "Unexpected frame and cache recovery tree " + tree)
     git("apply", "--index", Path(__file__).resolve().with_name("frame-queue.patch"))
+    tree = git("write-tree").decode().strip()
+    require(tree == REPLY_TREE, "Unexpected Wine frame queue tree " + tree)
+    git("apply", "--index", Path(__file__).resolve().with_name("activation.patch"))
     tree = git("write-tree").decode().strip()
     require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
     print("PoE 2", tree, flush=True)
