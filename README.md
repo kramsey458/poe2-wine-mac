@@ -1,28 +1,74 @@
 # PoE 2 Wine for Mac
 
-**0.6.2 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
+Build a Mac app that launches the standalone Windows version of Path of Exile 2 through Wine and DirectX 12. The app keeps its Windows drive and game settings separate. You can use it without CrossOver.
 
-This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The source does not include a Windows client, an Apple graphics runtime or a prebuilt app.
+**Source preview · 0.6.2 · Apple silicon**
 
-## Getting started
+The [launcher](#set-up-the-launcher) uses Apple's evaluation environment. The [DXMT lab](labs/dxmt/README.md) is a separate experiment for developers working on the DirectX 12 to Metal renderer. You can run its offline graphics tests without downloading the game or the Apple kit.
 
-1. Use an Apple silicon Mac with macOS 26 or later, Rosetta, Xcode command line tools with Swift 6, and space for a game install and future patches. Use a normal user account. The first build needs network access and takes several minutes.
-2. Get the standalone Windows installer from [Grinding Gear Games](https://pathofexile2.com/) or locate an existing standalone game directory on the same APFS volume as your home folder. Steam installs and the native Mac client are outside this preview.
-3. Obtain the [Evaluation environment for Windows games](https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games) **4.0 beta 4** directly from Apple. Open the disk image and read the enclosed license. Only continue if your use is permitted.
-4. Quit the game. Open **Setup.command** in the source folder. Select the mounted Apple volume and then the installer or the game folder containing `Content.ggpk`. Setup builds the engine and reveals **PoE 2 Wine.app** in your Applications folder.
-5. Open **PoE 2 Wine**. If you selected the installer, follow the publisher's prompts and keep its default game destination. The launcher follows the installer into the game or opens the installed client when setup finishes. The game manages updates and sign-in.
+## Set up the launcher
 
-After setup a regular click starts the game. Hold **Option** at launch to open the gamepad menu for [full screen, Metal timing](docs/Setup.md#display-and-timing) and optional scripts. Hold **Shift** to use Metal 3 and standard Wine wait and layout behavior for this launch. The game can start without any scripts.
+### 1. Get the prerequisites
 
-On a Mac where Finder does not run scripts downloaded from the internet, review the source and follow the [command-line instructions](docs/Setup.md). The local app gets an ad hoc signature from your Mac. It is not a notarized binary download.
+- **Mac** — Apple silicon, macOS 26 or later, Rosetta, and Xcode Command Line Tools with Swift 6, the macOS 26 SDK or newer and Python 3.9+. Use a regular account in a native Apple silicon Terminal. Allow space for Wine, the game and future patches.
+- **Game** — Get the standalone Windows installer from [Grinding Gear Games](https://pathofexile2.com/) or use a standalone Windows game folder containing `Content.ggpk` on the same APFS volume as your home folder. Steam and native Mac installations are unsupported.
+- **Graphics** — Download [Evaluation environment for Windows games **4.0 beta 4**](https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games) from Apple. Open the disk image, review the enclosed license and leave the volume mounted. Proceed only if your use is permitted.
 
-Already running an earlier preview? Quit the game and open **Update.command** from this checkout. Open **Rollback.command** to return to the last engine. [How updates and rollback work](docs/Setup.md#updating-and-rolling-back).
+### 2. Build the app
 
-## Scope of this preview
+Quit the game and its patcher. In Terminal, get the source and open the project folder.
+
+```sh
+git clone https://github.com/kramsey458/poe2-wine-mac.git
+cd poe2-wine-mac
+```
+
+Review the [setup steps](docs/Setup.md), then run the following from that folder.
+
+```sh
+./Setup.command
+```
+
+Click **Choose files…** and select the mounted Apple volume first. Then choose `PathOfExile2Installer.exe` or your existing game folder. Setup downloads dependencies, builds Wine and reveals **PoE 2 Wine.app** in Finder. The first build takes several minutes. No `sudo` is needed.
+
+### 3. Open the game
+
+Open **PoE 2 Wine** in your home folder’s **Applications** directory. If you chose the installer, keep its default game destination. The game handles patching and sign-in. For later launches, open the same app.
+
+| If you want to… | Do this |
+| --- | --- |
+| Verify the install without starting the game | Run `./Setup.command --check` in the project folder |
+| Try compatibility settings for one launch | Hold **Shift** while opening the app |
+| Choose full screen, Metal timing or optional scripts | Hold **Option** while opening the app |
+| Update or go back one version | Close the game and use [Update.command or Rollback.command](docs/Setup.md#updating-and-rolling-back) |
+
+## Set up with a coding agent
+
+Copy this prompt into a local coding agent on your Mac. You handle the downloads, license decisions and game sign-in.
+
+```text
+Help me set up https://github.com/kramsey458/poe2-wine-mac on this Mac.
+Use an existing clean checkout or clone it into a new folder. Read README.md
+and docs/Setup.md. Check the Mac, Rosetta, compiler, SDK, Python and free space.
+If ~/Applications/PoE 2 Wine.app or ~/Library/Application Support/PoE Wine
+already exists, run ./Setup.command --check and report the result before
+changing anything. Otherwise, wait for me to mount Apple's 4.0 beta 4 image,
+review the terms and choose my standalone Windows game or installer.
+Once I confirm, run ./Setup.command and let me use the two file pickers.
+Finish with ./Setup.command --check and tell me where to open the app.
+Do not use sudo, change security settings, install optional scripts, accept
+agreements, enter credentials or start the game for me. If something fails,
+report the failing step and a redacted error without sharing my logs.
+```
+
+## What has been verified
+
+The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official Windows installer reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
+
+<details>
+<summary>Launcher changes through 0.6.2</summary>
 
 Version 0.6.2 makes full-screen startup more reliable. If Wine draws a frame before the game has keyboard focus, the driver gives the window a little longer to become active. You can still choose windowed play.
-
-The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official installer separately reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
 
 Version 0.6.1 keeps input queued while macOS and Wine exchange window requests. When a game replaces a Metal layer or moves a child window, Wine rechecks which surface owns the next frame. The [driver measurements](docs/FrameQueue.md) cover these transitions and the queue improvements from 0.6.0. Game FPS still depends on the scene and the cost of rendering it.
 
@@ -37,6 +83,8 @@ Version 0.3.0 moves a blocking network lookup out of Wine startup. On one Mac, t
 The display and timing switches start off. A regular launch keeps your existing window and display settings.
 
 Version 0.2.0 introduced [file-backed memory reservations](docs/FileViews.md) for the game’s shader and pipeline databases. On a previous engine both could fail to open with “Access denied” even in a writable folder. The launcher records the sizes the game reports in `Logs/Session.log`. Hold **Shift** to disable this change for one launch. A working cache can save work on repeat visits. It does not guarantee higher sustained FPS.
+
+</details>
 
 ## How it fits together
 
@@ -85,9 +133,11 @@ The trace measures the interval from requesting and acquiring a drawable to pres
 
 ## Experimental DX12 renderer
 
-The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack and exercises it offscreen. Setup, Update and the installed launcher continue to use their existing renderer.
+The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack. See the [offline probes](labs/dxmt/RUN.md) and [display reconstruction experiment](labs/dxmt/Grid.md). The setup and update commands above leave the launcher on Apple's graphics runtime.
 
 ## Inputs and license
+
+This is an independent project, unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The app is built and signed locally on your Mac. There is no prebuilt installer in this repository.
 
 This repo contains no game, account data or Apple runtime. The user obtains the [official game](https://pathofexile2.com/) and [Apple evaluation environment](https://developer.apple.com/games/game-porting-toolkit/) under their respective terms. Review the license bundled with your exact download. This is a local evaluation project. No permission for general gameplay or redistribution of outside components is implied.
 

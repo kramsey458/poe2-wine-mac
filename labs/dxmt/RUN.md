@@ -3,16 +3,19 @@
 Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+
 and the x86_64 LLVM-MinGW Clang wrappers on `PATH`. Use trusted local builds
 from `engine/build.py` and `labs/dxmt/build.py`. Choose a **new directory**
-under an existing parent outside both builds for every run.
+under an existing parent outside both builds for every run. For the [source build](README.md#reproduce-the-source-build),
+set `BRIDGE_SHA256` to the 64 hexadecimal digits printed after `--bridge-sha256`
+by your trusted local builder. Its value depends on the build.
 
 ```sh
+: "${BRIDGE_SHA256:?Set BRIDGE_SHA256 to the local builder digest}"
 export PATH="$PWD/wine-build/llvm/bin:$PATH"
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
-  --scratch lab-01 --case draw --case passes --case clears
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-01 --case draw --case passes --case clears
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
-  --scratch lab-02
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-02
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
-  --scratch lab-03 --dxc dxc_2026_11_26.zip
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-03 --dxc dxc_2026_11_26.zip
 ```
 
 Omit `--case` for draw, passes, clears, device4, cast4, list4, list4-entry, allocator
