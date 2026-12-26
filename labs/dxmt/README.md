@@ -39,6 +39,12 @@ Omit `--time` for a pixel check. After a build, run `cd metal-out` and `./materi
 * `layer` and `strict` compare both packed color targets under three discard masks. The latter uses DXC's strict math option. `stress` uses a dynamic loop and mixed data types. Every candidate pixel must match before timing that material.
 * Times use GPU command-buffer intervals for three draws per submission. Each mask gets two warmup blocks and twelve measured blocks alternating ABBA and BAAB. The logs show each median and the median paired saving in microseconds, followed by the fourth and tenth ordered savings. Negative values mean a slower candidate. This measures shader and render-target work only. A real frame includes CPU work, other passes and presentation.
 
+## Share structured record addresses in 0.9.0
+
+The grouped reader now handles scalar and nonadjacent fields. Adjacent fields can share a bounds check and base address even when loaded in separate instructions. The translator keeps the requested word order, skips unused lanes and starts a fresh group when a load would run past the eight-word zero row. This keeps large invalid indices from wrapping back to the start of a view. Failed heap allocations return an error before the driver writes the zero row.
+
+Run the native suite to check sparse reads against a CPU reference, including out-of-range indices and explicit null views. The `records` fixtures also exercise 32-byte and 48-byte materials, including a field crossing a group boundary. The original reader returned 60,690 unexpected pixels on the sparse probe. The new path matched all 1,925,616 reference pixels. On an M5 Pro the full-coverage material saved 0.78 ms per draw under normal math. The strict-math version showed no clear gain.
+
 ## Expand bounded pixel loops in 0.8.0
 
 Set `DXMT_LAB_PIXEL_LOOPS=1` in the lab process with a matching source build. Both this switch and grouped reads default to off. The translator considers one loop in a DXIL pixel shader with no unordered access views. It requires a single block, a known upper bound of 8 to 64 iterations, at least two 2D samples with an explicit level, and no writes, atomics or derivative-dependent sampling in the loop. It skips loops with existing metadata. The size limits are 640 instructions for the loop body and 8,000 for the input function.
@@ -53,7 +59,7 @@ Set `DXMT_LAB_BUFFER_GROUPS=1` in a lab process with a matching source-built bri
 
 The driver reserves 32 bytes of zeros at the end of each shader-visible resource heap. Its address travels in a spare descriptor word. Copying a descriptor points it at the destination heap's row. An empty view or an index beyond the last complete structure selects that row. The translator requires a flag from the new driver. Both halves default to the original path.
 
-This applies to DXIL pixel shaders reading structured SRVs in descriptor tables. Sparse swizzles, status queries, dynamic field offsets, root descriptors, raw buffers and UAVs keep their existing translation. The underlying driver still uses 32-bit view sizes and offsets.
+This applies to DXIL pixel shaders reading structured SRVs in descriptor tables. Status queries, dynamic field offsets, root descriptors, raw buffers and UAVs keep their existing translation. The underlying driver still uses 32-bit view sizes and offsets.
 
 On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
 

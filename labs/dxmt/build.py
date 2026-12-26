@@ -30,7 +30,7 @@ WINDOWS_PATCHES = (
 SOURCE_PATCHES = (
     "20-air-source", "21-dxil-join", "22-dxil-texture-and-discard",
     "23-drawable-timing", "24-dxil-order", "25-varyings",
-    "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops",
+    "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops", "30-record-fields",
 )
 
 

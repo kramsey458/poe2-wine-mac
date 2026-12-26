@@ -24,8 +24,11 @@ transforms/lower_16bit_texread transforms/simdgroup_implicit_membarrier
 """.split()
 FIXTURES = {
     "bounds": ("tests/bounds.hlsl", "TEST_RS", []),
+    "sparse": ("tests/bounds.hlsl", "TEST_RS", ["-DSPARSE=1"]),
     "layer": ("native/layer.hlsl", "LAYER_RS", []),
     "strict": ("native/layer.hlsl", "LAYER_RS", ["-Gis"]),
+    "records": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "records-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
     "stress": ("native/stress.hlsl", "STRESS_RS", []),
     "loop": ("native/stress.hlsl", "STRESS_RS", []),
     "loop-strict": ("native/stress.hlsl", "STRESS_RS", ["-Gis"]),
@@ -105,7 +108,7 @@ def main():
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env)
     for name in FIXTURES:
-        flags = ["--time"] if args.time and name != "bounds" else []
+        flags = ["--time"] if args.time and name not in ("bounds", "sparse") else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
                              cwd=output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (output / f"{name}.log").write_text(run.stdout)
@@ -121,7 +124,7 @@ def main():
                     f"{name} must change only loop expansion")
         else:
             require(not expanded, f"Unexpected loop expansion in {name}")
-        if name == "bounds":
+        if name in ("bounds", "sparse"):
             require(int(counts[0][0]) > 0, "Missing two-word reads")
     print("Native shader checks passed")
 

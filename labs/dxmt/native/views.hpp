@@ -115,12 +115,17 @@ static int verifyViews(NSString *shader) {
                   printf("view=%u skip=%u shape=%d v=%d x=%d y=%d first=%08x expected=%08x\n", n, skip,
                          shape, k, j % w, j / w, got[j][0], expected[j][0]);
                 failed[k]++;
-                // The unmodified path can wrap this invalid index to
-                // element zero. No other baseline errors are expected.
-                if (k == 0 && (j / w) % 11 == 9 && (j % w) % 2 == 1) {
+                // The old multiplication can wrap invalid indices into
+                // the view. Permit only the exact aliased baseline value.
+                if (k == 0 && (j / w) % 11 == 9) {
                   V4 aliased{};
-                  for (unsigned lane = 0; lane < 4; lane++)
-                    aliased[lane] = item(4, 0, lane);
+                  if ([shader isEqualToString:@"sparse"]) {
+                    const auto id = ((j % w) >> 3) & 15;
+                    aliased = {item(4, id, 0), item(8, id, 4), item(8, id, 6), item(2, id, 1)};
+                  } else if ((j % w) % 2 == 1) {
+                    for (unsigned lane = 0; lane < 4; lane++)
+                      aliased[lane] = item(4, 0, lane);
+                  }
                   if (got[j] == aliased)
                     wrapErrors++;
                 }

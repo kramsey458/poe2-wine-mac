@@ -12,8 +12,14 @@ cbuffer Params : register(b1) { float4 constants[128]; };
 Texture2D<float4> texA:register(t0);
 Texture2D<float4> texB:register(t1);
 Texture2D<float4> texC:register(t2);
+#if RECORDS
+struct Material { float4 shade; float2 strength; float rough; float metal; };
+StructuredBuffer<Material> coeff:register(t3);
+struct Row {float4 bias; float3 offset; float4 tint; float spec;};
+#else
 StructuredBuffer<float4> coeff:register(t3);
 struct Row {float3 v;};
+#endif
 StructuredBuffer<Row> tableB:register(t4);
 SamplerState linearRepeat:register(s0);
 struct Output {
@@ -39,8 +45,17 @@ Output ps(float4 p:SV_Position) {
     if (x.y<grid.z) discard;
     [unroll] for (uint i=0;i<10;i++) {
         float4 c=constants[4*i];
+#if RECORDS
+        // A 32-byte material and a 48-byte record with a float4 that
+        // straddles the eight-word boundary of the fallback buffer.
+        Material a0=coeff[(address+mode.x+23*i)&511];
+        float4 r=a0.shade*(.45f+.45f*a0.metal)+float4(a0.strength.xy, a0.rough, a0.shade.y)*.07f;
+        Row b0=tableB[(address+mode.y+13*i)&255];
+        float3 t=b0.offset*b0.spec + float3(b0.bias.zx,b0.tint.w)*.1f+float3(b0.tint.xz,b0.bias.y)*.13f;
+#else
         float4 r=coeff[(address+mode.x+23*i)&1023];
         float3 t=tableB[(address+mode.y+13*i)&1023].v;
+#endif
         float2 v=uv+((x.xy-.5f)*.004f+constants[4*i+1].zw*.3f)*grid.w;
         float4 a=texA.SampleLevel(linearRepeat,v,0);
         float4 b=texB.SampleLevel(linearRepeat,v.yx*c.zy+z.zw*.08f,0);

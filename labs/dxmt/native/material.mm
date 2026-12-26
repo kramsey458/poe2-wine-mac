@@ -262,9 +262,10 @@ int main(int argc, char **argv) {
     setup();
     NSString *name = [NSString stringWithUTF8String:argv[1]];
     printf("device=%s fixture=%s\n", gpu.name.UTF8String, argv[1]);
-    if ([name isEqualToString:@"bounds"])
+    if ([name isEqualToString:@"bounds"] || [name isEqualToString:@"sparse"])
       return verifyViews(name);
-    check([@[ @"layer", @"strict", @"stress", @"loop", @"loop-strict" ] containsObject:name], "unknown fixture");
+    check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict" ]
+              containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
     id<MTLRenderPipelineState> p[] = {pipeline(name, loops), pipeline(name, true, false, loops)};
     unsigned errors = 0;

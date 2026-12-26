@@ -25,7 +25,14 @@ uint4 ps(float4 pos:SV_Position):SV_Target0 {
     case 8:return uint4(B[i].a.wxyz^B[count-1].a);
     // Both large indices are outside the view. Multiplication by the
     // stride in 32 bits would turn 0x10000000 into element zero.
+#if SPARSE
+    case 9: {
+        uint huge=0x10000000u+((x>>3)&15);
+        return uint4(B[huge].a.x,D[huge].xyz.xz,A[huge+0x10000000u].a.y);
+    }
+#else
     case 9:return B[(x&1) ? 0x10000000u : ((x&2) ? 0xffffffffu : count)].a;
+#endif
     default:return uint4(A[0].a,A[count-1].a);
     }
 }

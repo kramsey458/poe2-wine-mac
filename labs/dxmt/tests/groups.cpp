@@ -225,7 +225,11 @@ int main() {
     rd.Format = format;
     d->CreateRenderTargetView(target.Get(),&rd,rtv);
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = draws*4;
+    // Put the last record at a 16 KiB boundary. The separately allocated
+    // zero row must still be mapped after the last legal descriptor.
+    constexpr UINT slots = 512;
+    static_assert(slots >= draws*4);
+    hd.NumDescriptors = slots;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     OK(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&views)));
     // For two thirds of the draws create descriptors in a CPU heap.
@@ -237,6 +241,7 @@ int main() {
     const auto source = staging->GetCPUDescriptorHandleForHeapStart();
     const UINT inc = d->GetDescriptorHandleIncrementSize(hd.Type);
     auto cpu = views->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += (slots - draws*4)*inc;
     for (UINT draw = 0; draw < draws; ++draw) {
         const auto v = viewSet(draw);
         auto dest = draw % 3 ? source : cpu;
@@ -251,6 +256,12 @@ int main() {
             srv.Buffer.StructureByteStride = words[slot]*4;
             require((srv.Buffer.FirstElement + srv.Buffer.NumElements)*words[slot] <= data.size(),
                     "view outside allocation");
+            auto prior = srv;
+            prior.Buffer.FirstElement = 0;
+            prior.Buffer.NumElements = UINT(data.size()/words[slot]);
+            // Start with a longer live view at every destination. Verify
+            // truncation and null replacement for direct and staged writes.
+            d->CreateShaderResourceView(input.Get(),&prior,{cpu.ptr+slot*inc});
             d->CreateShaderResourceView(live ? input.Get() : nullptr,&srv,dest);
             dest.ptr += inc;
         }
@@ -281,6 +292,7 @@ int main() {
     cmd->RSSetViewports(1,&viewport);
     cmd->RSSetScissorRects(1,&full);
     auto gpu = views->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (slots - draws*4)*inc;
     for (UINT draw = 0; draw < draws; ++draw) {
         const auto v = viewSet(draw);
         const V4 constants{base,v.count,step,tag};
