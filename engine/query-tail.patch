@@ -1,0 +1,22 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 9cabc78..8084522 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2321,7 +2321,16 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+     base = ROUND_ADDR( base, page_mask );
+     offset = (char *)base - (char *)view->base;
+
+-    if (view->protect & VPROT_FILE_RESERVE) refresh_file_pages( view );
++    if (view->protect & VPROT_FILE_RESERVE)
++    {
++        refresh_file_pages( view );
++        /* No page flags are ever set past the backed prefix, so skip the scan. */
++        if (!(view->protect & SEC_RESERVE) && offset >= view->file_backed)
++        {
++            *vprot = 0;
++            return min( view->size - offset, max_size );
++        }
++    }
+     if (view->protect & SEC_RESERVE)
+     {
+         size = 0;

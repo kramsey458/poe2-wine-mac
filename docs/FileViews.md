@@ -20,6 +20,12 @@ In 0.5.0, a reader that faults on a newly backed page can retry after another th
 
 In a local x64 Wine test, eight simultaneous readers visited each of 48 newly backed pages. The earlier engine reported 336 access violations in 384 reads. Eight writers using separate bytes saw 336 in 384 attempts. The corrected build reported zero in both runs. The test uses a temporary file. It measures correctness under contention, without estimating how often the game encounters it.
 
+## Querying the unused address range
+
+A query starting at or beyond the backed prefix now returns the length of the remaining reservation directly. Wine still checks the file for growth first. A query inside the prefix still inspects page permissions. Ordinary memory and server-managed reservations keep their original paths.
+
+[The timing probe](../tests/TailQueryBench.c) maps a 164 KiB file at fixed alignment and checks the start, first unbacked page and final page of 1 MiB, 4 GiB and 100 GiB views. It times 501 complete Windows `VirtualQuery` calls at each position. The placement matters because the original protection tables cover 4 GiB at a time. This measures a particular query, without assuming how often the game uses it.
+
 ## Independent check
 
 [FileViewCheck.c](../tests/FileViewCheck.c) creates a temporary Windows file. It checks rejected operations, partial pages, writes, offsets, two views, repeated commits and a 100 GiB reservation. Compile it with the same LLVM MinGW toolchain as Wine and run in an expendable prefix. No game or Apple graphics files are required.
@@ -29,6 +35,8 @@ In a local x64 Wine test, eight simultaneous readers visited each of 48 newly ba
 WINEPREFIX="$SCRATCH/Prefix" POE_WINE_FILE_RESERVE=1 "$BUILD/engine/bin/wine" "$SCRATCH/FileViewCheck.exe"
 "$BUILD/llvm/bin/x86_64-w64-mingw32-clang" -fms-extensions -O2 -Wall -Werror tests/ConcurrentViewCheck.c -lntdll -o "$SCRATCH/ConcurrentViewCheck.exe"
 WINEPREFIX="$SCRATCH/Prefix" POE_WINE_FILE_RESERVE=1 "$BUILD/engine/bin/wine" "$SCRATCH/ConcurrentViewCheck.exe"
+"$BUILD/llvm/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror tests/TailQueryBench.c -lntdll -o "$SCRATCH/TailQueryBench.exe"
+WINEPREFIX="$SCRATCH/Prefix" POE_WINE_FILE_RESERVE=1 "$BUILD/engine/bin/wine" "$SCRATCH/TailQueryBench.exe"
 WINEPREFIX="$SCRATCH/Prefix" "$BUILD/engine/bin/wineserver" -w
 ```
 
