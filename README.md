@@ -81,6 +81,10 @@ Wine can avoid repeating work for a stable window. A layout becomes reusable onl
 
 The trace measures the interval from requesting and acquiring a drawable to presentation. It cannot measure physical input latency. Compare runs only with a matching area, display, render settings and power state.
 
+## Experimental DX12 renderer
+
+The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack and exercises it offscreen. Setup, Update and the installed launcher continue to use their existing renderer.
+
 ## Inputs and license
 
 This repo contains no game, account data or Apple runtime. The user obtains the [official game](https://pathofexile2.com/) and [Apple evaluation environment](https://developer.apple.com/games/game-porting-toolkit/) under their respective terms. Review the license bundled with your exact download. This is a local evaluation project. No permission for general gameplay or redistribution of outside components is implied.

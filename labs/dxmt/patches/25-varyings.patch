@@ -1,0 +1,39 @@
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -104,10 +104,16 @@
+   switch (type) {
+   case ComponentType::I32:
+     return air::msl_int4;
++  // DXIL bool varyings use a flat, zero-extended 32-bit lane in the register file.
++  case ComponentType::I1:
+   case ComponentType::U32:
+     return air::msl_uint4;
++  case ComponentType::SNormF32:
++  case ComponentType::UNormF32:
+   case ComponentType::F32:
+     return air::msl_float4;
++  case ComponentType::SNormF16:
++  case ComponentType::UNormF16:
+   case ComponentType::F16:
+     return air::msl_half4;
+   case ComponentType::I16:
+@@ -316,7 +322,8 @@
+     case SemanticKind::Arbitrary: {
+       auto msl_type = to_signature_msl_type(element.component_type);
+       if (!msl_type)
+-        return unsupported("dxil: unsupported vertex shader output component type");
++        return unsupported("dxil: unsupported vertex shader output component type " +
++                           std::to_string((uint32_t)element.component_type));
+       for (unsigned row = 0; row < element.rows; row++) {
+         auto user = element_attribute_name(element, row);
+         if (auto err = user.takeError())
+@@ -443,7 +450,8 @@
+       auto msl_type = to_signature_msl_type(element.component_type);
+       auto interpolation = to_air_interpolation(element.interpolation);
+       if (!msl_type)
+-        return unsupported("dxil: unsupported pixel shader input component type");
++        return unsupported("dxil: unsupported pixel shader input component type " +
++                           std::to_string((uint32_t)element.component_type));
+       if (!interpolation)
+         return unsupported("dxil: unsupported interpolation mode");
+       for (unsigned row = 0; row < element.rows; row++) {

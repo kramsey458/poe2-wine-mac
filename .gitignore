@@ -24,3 +24,16 @@
 !/tests/*.ahk
 !/docs/
 !/docs/*.md
+!/labs/
+!/labs/dxmt/
+!/labs/dxmt/*.py
+!/labs/dxmt/*.md
+!/labs/dxmt/patches/
+!/labs/dxmt/patches/*.patch
+!/labs/dxmt/tests/
+!/labs/dxmt/tests/*.hlsl
+!/labs/dxmt/tests/*.c
+!/labs/dxmt/tests/*.cpp
+!/labs/dxmt/tests/passes.h
+!/labs/dxmt/tests/pattern.h
+!/labs/dxmt/tests/shaders.h

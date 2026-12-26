@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Build and run this repository's offscreen D3D12 probes in one fresh Wine prefix."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+ENGINE_CODE = HERE.parents[1] / "engine"
+SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
+BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
+DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
+DLLS = ("winemetal", "dxgi", "d3d12")
+DXC_CASES = ("dxil", "switch")
+SOURCES = {
+    "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
+    **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
+    **{name: "filter-dxil.cpp" for name in ("compute", *DXC_CASES)},
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def local(path):
+    blocked = {"applications", "application support", ".wine", "prefix", "drive_c", "dosdevices", "games"}
+    def check(item):
+        require(not any(p.casefold() in blocked or p.casefold().endswith(".app") or
+                        "game porting toolkit" in p.casefold() for p in item.parts),
+                "Choose local build paths outside apps, installations and profiles")
+        require(":" not in str(item), "A lab path cannot contain a colon")
+    path = Path(os.path.abspath(path))
+    check(path)
+    require(not path.is_symlink(), f"Refusing a symlink: {path}")
+    path = path.resolve()
+    check(path)
+    return path
+
+
+def regular(path):
+    require(path.resolve() == path and path.is_file() and path.stat().st_size > 0,
+            f"Expected a regular file: {path}")
+    return path
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with regular(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def command(args, cwd, env, log, timeout):
+    with log.open("ab") as output:
+        try:
+            subprocess.run(args, cwd=cwd, env=env, timeout=timeout, check=True,
+                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"{Path(args[0]).name} exited {error.returncode}. See {log}") from error
+
+
+def verify(engine, work, env):
+    # The receipt verifier invokes codesign. Bound the entire check in a clean interpreter.
+    for name in ("assemble.py", "receipt.py"):
+        regular(ENGINE_CODE / name)
+    code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+            "from receipt import verify_build; verify_build(Path(sys.argv[2]))")
+    command([sys.executable, "-ISB", "-c", code, ENGINE_CODE, engine], work, env, work / "verify.log", 30)
+    return regular(engine / "poe-wine.json").read_bytes()
+
+
+def clone(engine, work, env, files, hashes):
+    require(engine.is_dir(), "Expected the engine directory from engine/build.py")
+    for item in ("lib/external", "lib/wine/x86_64-unix/winemetal.so",
+                 "lib/wine/x86_64-windows/winemetal.dll", "drive_c", "system.reg", "Prefix"):
+        require(not os.path.lexists(engine / item), f"Expected a clean Wine build, found {item}")
+    receipt = verify(engine, work, env)
+    wine = work / "Wine"
+    command(["/bin/cp", "-cR", engine, wine], work, env, work / "clone.log", 240)
+    require(verify(wine, work, env) == receipt, "Cloned engine receipt changed")
+    (wine / "poe-wine.json").unlink()
+    for name, source in files.items():
+        arch = "unix" if name.endswith(".so") else "windows"
+        dest = wine / f"lib/wine/x86_64-{arch}" / name
+        require(dest.parent.resolve(strict=True) == dest.parent, f"Unsafe destination: {dest}")
+        if os.path.lexists(dest):
+            regular(dest).unlink()
+        shutil.copy2(source, dest)
+        require(digest(dest) == hashes[name], f"Changed input: {name}")
+    return json.loads(receipt)["tree"]
+
+
+def profile(work, user):
+    home, prefix, wine = work / "Home", work / "Prefix", work / "Wine"
+    drive, bin_dir = prefix / "drive_c", wine / "bin"
+    for folder in ("Library", "Temp", ".cache", ".config", "Shaders", "Documents",
+                   "Desktop", "Downloads", "Music", "Pictures", "Videos"):
+        (home / folder).mkdir(parents=True)
+    account = drive / "users" / user
+    for folder in ("Desktop", "Downloads", "Music", "Pictures", "Videos"):
+        (account / folder).mkdir(parents=True)
+    (account / "Documents").symlink_to(home / "Documents")
+    (drive / "logs").mkdir()
+    mounts = prefix / "dosdevices"
+    mounts.mkdir()
+    (mounts / "c:").symlink_to(drive)
+    (mounts / "z:").symlink_to(work)
+    host = dict(USER=user, LOGNAME=user, LANG="en_US.UTF-8", PATH=SYSTEM,
+                HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=f"{home}/Temp/",
+                XDG_CONFIG_HOME=f"{home}/.config", XDG_CACHE_HOME=f"{home}/.cache")
+    runtime = dict(host, PATH=f"{bin_dir}:{SYSTEM}", WINEPREFIX=str(prefix),
+                   WINELOADER=f"{bin_dir}/wine", WINESERVER=f"{bin_dir}/wineserver",
+                   WINEDEBUG="-all,err+all", WINEMSYNC="1", MVK_CONFIG_LOG_LEVEL="1",
+                   WINEDLLOVERRIDES="winemenubuilder.exe,mscoree,mshtml=d;dxgi,d3d12,winemetal=b",
+                   DYLD_FALLBACK_LIBRARY_PATH=f"{wine}/lib:/usr/lib",
+                   DXMT_LOG_PATH="C:/logs", DXMT_LOG_LEVEL="info", DXMT_LAB_TIMING="1",
+                   DXMT_SHADER_CACHE_PATH=f"{home}/Shaders")
+    return host, runtime
+
+
+def compile_probe(case, src, drive, host):
+    draw = case in ("draw", "passes")
+    compiler = "x86_64-w64-mingw32-clang" + ("" if draw else "++")
+    found = shutil.which(compiler)
+    require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
+    tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
+    source = SOURCES[case]
+    exe = drive / (case + ".exe")
+    flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", "-ld3dcompiler", "-ldxguid"]
+    if case == "passes":
+        flags.append("-DDO_PASSES")
+    if case == "dxil":
+        flags.append("-DUSE_DXIL")
+    if case == "switch":
+        flags.append("-DDXIL_SWITCH")
+    command([tool, "-O2", "-static", regular(src / source), *flags, "-o", exe], src,
+            dict(host, PATH=f"{tool.parent}:{SYSTEM}"), src.parent / "compile.log", 90)
+    return regular(exe)
+
+
+def stage_dxc(data, drive):
+    folder = drive / "Compiler"
+    folder.mkdir()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for name in ("dxc.exe", "dxcompiler.dll", "dxil.dll"):
+            (folder / name).write_bytes(archive.read("bin\\x64\\" + name))
+
+
+def repeated_predecessor(data):
+    for line in data.splitlines():
+        if " = phi float [" in line:
+            labels = re.findall(r"\[\s*[^,\]]+,\s*(%[-\w.$]+)\s*\]", line)
+            if len(labels) > len(set(labels)):
+                return True
+    return False
+
+
+def make_dxil(case, src, drive, env):
+    folder = drive / "Compiler"
+    shader = "switchA" if case == "switch" else "filter"
+    hlsl = folder / (shader + ".hlsl")
+    if case == "switch":
+        shutil.copyfile(src / hlsl.name, hlsl)
+    else:
+        parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "filter-dxil.cpp").read_text(), re.S)
+        require(len(parts) == 1, "Expected one embedded HLSL shader")
+        hlsl.write_text(parts[0])
+    dxc_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    with (src / (shader + ".dxil.h")).open("x") as header:
+        for x, y in ((8, 8), (16, 8), (32, 4)):
+            name = f"{shader}-{x}x{y}.h"
+            args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "cs_6_0", "-E", "main", "-O3",
+                    "-D", f"TX={x}", "-D", f"TY={y}", "-Fh", name, "-Vn", f"code{x}", hlsl.name]
+            command(args, folder, dxc_env, src.parent / "dxc.log", 45)
+            data = regular(folder / name).read_text()
+            require(len(data) < 300000 and "DXIL" in data.upper() and f"code{x}[]" in data,
+                    "Incomplete DXC header")
+            if case == "switch":
+                require(repeated_predecessor(data), f"Missing duplicate phi predecessor in {name}")
+            header.write(data + "\n")
+
+
+def evaluate(case, log, report):
+    text = log.read_text(errors="replace")
+    require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case in ("passes", "compute", *DXC_CASES):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            if case == "passes":
+                report.passes(log)
+            else:
+                report.compute(log)
+        return output.getvalue().strip()
+
+    expected = {
+        "draw": r"RESULT: PASS: all 5133232 pixels match exactly on DXMT",
+        "device4": r"PASS 0 unexpected results",
+        "cast4": r"cast4 PASS checks=2094 objects=32 transfers=4 verified_bytes=16384",
+        "list4": r"PASS list4 checks=188",
+        "list4-entry": r"PASS list4-entry",
+        "allocator": r"PASS allocator cycles=7168 batches=28 mean_cycle_median_us=\d+\.\d+ p95_us=\d+\.\d+",
+    }
+    verdict = re.findall("^" + expected[case] + "$", text, re.M)
+    require(len(verdict) == 1, f"Missing or ambiguous {case} verdict in {log}")
+    if case in ("draw", "list4-entry"):
+        rows, _ = report.parse(log)
+        require([r[0] for r in rows] == ["execute", "signal"] * (1 if case == "draw" else 2),
+                f"Unexpected queue in {log}")
+        if case == "draw":
+            require(rows[0][1] > 0 and rows[0][3] == 1 and "guard bytes changed 0" in text,
+                    f"Missing render, copy or guard check in {log}")
+        else:
+            require(all(row[3] == 257 for row in rows[::2]) and
+                    re.findall(r"PASS list4-entry round=(\d+) copies=257 empty=1 bytes=4112", text) == ["1", "2"],
+                    f"Missing copy verification in {log}")
+    if case == "cast4":
+        # Each transfer releases a separate queue. Sequence numbers restart at one.
+        records = re.findall(r"LAB(?:GPU|END).*", text)
+        require(len(records) == 12, f"Incomplete cast4 queue reports in {log}")
+        for i, line in enumerate(records):
+            pattern = (r"LABGPU 1 execute 0 0 1 0 ([1-9]\d*) ([1-9]\d*) 0",
+                       r"LABGPU 2 signal 0 0 0 0 ([1-9]\d*) ([1-9]\d*) 0", r"LABEND 2 2")[i % 3]
+            m = re.fullmatch(pattern, line)
+            require(m and (not m.groups() or int(m[1]) <= int(m[2])), f"Invalid cast4 timing: {line}")
+    return verdict[0]
+
+
+def check_prefix(work, identity, env):
+    prefix = work / "Prefix"
+    require(env["WINEPREFIX"] == str(prefix) and prefix.resolve(strict=True) == prefix
+            and os.path.samestat(identity, prefix.stat()), "Scratch prefix changed")
+    require(regular(work / "Wine/bin/wineserver") == Path(env["WINESERVER"]), "Unexpected server")
+    require(regular(work / "Wine/bin/wine") == Path(env["WINELOADER"]), "Unexpected loader")
+
+
+def stop_server(work, identity, env):
+    def server(flag, timeout):
+        check_prefix(work, identity, env)
+        command([env["WINESERVER"], flag], work, env, work / "server.log", timeout)
+    try:
+        server("-w", 15)
+    except subprocess.TimeoutExpired:
+        server("-k", 5)
+        server("-w", 10)
+        raise ValueError("Scratch wineserver required forced shutdown")
+
+
+def run_cases(work, host, env, cases, hashes, dxc):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(HERE))
+    import report
+    require(Path(report.__file__).resolve() == regular(HERE / "report.py"), "Unexpected report module")
+    prefix = work / "Prefix"
+    drive = prefix / "drive_c"
+    identity = prefix.stat()
+    src = work / "src"
+    src.mkdir()
+    inputs = {SOURCES[case] for case in cases}
+    if "dxmt_draw_test.c" in inputs:
+        inputs.update(("pattern.h", "shaders.h"))
+    if "passes" in cases:
+        inputs.add("passes.h")
+    if "switch" in cases:
+        inputs.add("switchA.hlsl")
+    for name in sorted(inputs):
+        shutil.copyfile(regular(HERE / "tests" / name), src / name)
+    programs = {case: compile_probe(case, src, drive, host) for case in cases if case not in DXC_CASES}
+    if dxc:
+        stage_dxc(dxc, drive)
+    check_prefix(work, identity, env)
+    results = {}
+    try:
+        command([env["WINELOADER"], "reg.exe", "add", r"HKCU\Software\Wine\WineDbg",
+                 "/v", "ShowCrashDialog", "/t", "REG_DWORD", "/d", "0", "/f"],
+                drive, env, work / "setup.log", 100)
+        for dll in DLLS:
+            name = dll + ".dll"
+            require(digest(drive / "windows/system32" / name) == hashes[name], f"Wrong prefix DLL: {name}")
+        for case in cases:
+            print(f"Running {case}", flush=True)
+            check_prefix(work, identity, env)
+            if case in DXC_CASES:
+                make_dxil(case, src, drive, env)
+                programs[case] = compile_probe(case, src, drive, host)
+            if case == "switch":
+                # v0.81 can crash in the host shader compiler on this input.
+                bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
+                require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, "Unsafe switch bridge")
+            log = work / (case + ".out")
+            command([env["WINELOADER"], "C:\\" + programs[case].name], drive, env, log, 90)
+            results[case] = evaluate(case, log, report)
+            print(results[case], flush=True)
+    finally:
+        stop_server(work, identity, env)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--engine", type=Path, required=True, help="Clean build from engine/build.py")
+    parser.add_argument("--build", type=Path, required=True, help="DXMT output with obj/ and winemetal.so")
+    parser.add_argument("--scratch", type=Path, required=True, help="New directory to create for this run")
+    parser.add_argument("--case", action="append", choices=tuple(SOURCES), help="Repeat to select probes")
+    parser.add_argument("--dxc", type=Path, help="Local DXC 1.10.2611 ZIP for DXIL probes")
+    parser.add_argument("--bridge-sha256", default=BRIDGE, type=str.lower,
+                        help="Explicit SHA-256 for a trusted source-built winemetal.so")
+    args = parser.parse_args()
+    cases = args.case or [case for case in SOURCES if case not in DXC_CASES]
+    if args.dxc and not args.case:
+        cases.append("dxil")
+        if args.bridge_sha256 != BRIDGE:
+            cases.append("switch")
+    require(len(set(cases)) == len(cases), "Select each case only once")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil or switch")
+    require("switch" not in cases or args.bridge_sha256 != BRIDGE,
+            "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
+    require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")
+    require(sys.platform == "darwin" and os.getuid() != 0, "Run as a regular macOS user")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    require(re.fullmatch(r"[\w-][\w.-]*", user), "Unsupported account name")
+    engine, build, work = map(local, (args.engine, args.build, args.scratch))
+    require(not os.path.lexists(work) and all(not p.samefile(engine) and not p.samefile(build) for p in work.parents),
+            "Use a new scratch directory outside the input trees")
+    files = {x + ".dll": build / "obj/src" / x / (x + ".dll") for x in DLLS}
+    files["winemetal.so"] = build / "winemetal.so"
+    hashes = {name: digest(source) for name, source in files.items()}
+    require(hashes["winemetal.so"] == args.bridge_sha256, "Unexpected winemetal.so SHA-256")
+    dxc = None
+    if args.dxc:
+        dxc = regular(local(args.dxc)).read_bytes()
+        require(hashlib.sha256(dxc).hexdigest() == DXC, "Unexpected DXC archive SHA-256")
+    work.mkdir(mode=0o700)
+    print("Scratch", work, flush=True)
+    host, env = profile(work, user)
+    tree = clone(engine, work, host, files, hashes)
+    results = run_cases(work, host, env, cases, hashes, dxc)
+    data = dict(tree=tree, sha256=hashes, dxc=DXC if dxc else None, results=results)
+    with (work / "results.json").open("x") as output:
+        json.dump(data, output, indent=2)
+        output.write("\n")
+    print("Verified", work / "results.json")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        raise SystemExit(str(error)) from None

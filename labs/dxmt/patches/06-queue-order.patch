@@ -1,0 +1,85 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -47,7 +47,7 @@
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+-  std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
++  std::atomic_uint64_t completed_seq_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+
+   // Diagnostics for the offscreen lab. The completion worker already waits
+@@ -104,13 +104,27 @@
+
+       inflight = {};
+
+-      inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
+-      inflight_cmdbuf_count_.notify_one();
++      completed_seq_.store(internal_seq, std::memory_order_release);
++      completed_seq_.notify_one();
+
+       internal_seq++;
+     }
+   };
+
++  InflightCommandBuffer &
++  AcquireSlot(uint64_t seq) {
++    // The producer already holds mutex_commit_. Only the completion worker
++    // can release this slot. Never check capacity ahead of the producer lock.
++    if (seq > kCommandQueueSize) {
++      auto completed = completed_seq_.load(std::memory_order_acquire);
++      while (completed < seq - kCommandQueueSize) {
++        completed_seq_.wait(completed, std::memory_order_acquire);
++        completed = completed_seq_.load(std::memory_order_acquire);
++      }
++    }
++    return inflight_cmdbuf_pool_[seq % kCommandQueueSize];
++  }
++
+   struct CommittingScope {
+     MTLD3D12CommandQueueImpl *queue;
+     std::lock_guard<dxmt::mutex> lock;
+@@ -122,22 +136,20 @@
+         queue(queue),
+         lock(queue->mutex_commit_),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+-        inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
++        inflight(queue->AcquireSlot(seq)),
+         pool(WMT::MakeAutoreleasePool()) {
+       inflight.cmdbuf = queue->queue_.commandBuffer();
+     };
+
+     ~CommittingScope() {
+       inflight.cmdbuf.commit();
+-      queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
++      queue->inflight_cmdbuf_seq_.store(seq + 1, std::memory_order_release);
+       queue->inflight_cmdbuf_seq_.notify_one();
+-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+     }
+   };
+
+   CommittingScope
+   StartCommitting() {
+-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+     return CommittingScope(this);
+   }
+
+@@ -148,7 +160,10 @@
+
+   ~MTLD3D12CommandQueueImpl() {
+     std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+-    inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
++    // Publish the sentinel before the waiter can observe a new sequence.
++    auto stop = inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
++    inflight_cmdbuf_stop_.store(stop, std::memory_order_relaxed);
++    inflight_cmdbuf_seq_.store(stop + 1, std::memory_order_release);
+     inflight_cmdbuf_seq_.notify_one();
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_) {
+@@ -535,4 +550,4 @@
+   return command_queue->QueryInterface(riid, ppCommandQueue);
+ };
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt

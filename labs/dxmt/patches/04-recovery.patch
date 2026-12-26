@@ -1,0 +1,64 @@
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -356,6 +356,9 @@
+     }
+
+     EndCommandListPass();
++    // StartRecord's sentinel moves as encoder_lists_ grows. Real passes are
++    // in the allocator's CPU heap until Reset. Empty lists have no passes.
++    entry = entry->next;
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
+     if (!cmdlist_valid_)
+@@ -1827,7 +1830,7 @@
+     IMPLEMENT_ME
+   };
+
+-  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) { IMPLEMENT_ME };
++  void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {};
+
+   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
+     // TODO: no-op for now
+@@ -2104,4 +2107,4 @@
+   return S_OK;
+ }
+
+-}; // namespace dxmt
+\ No newline at end of file
++}; // namespace dxmt
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -122,7 +122,7 @@
+
+   virtual HRESULT STDMETHODCALLTYPE
+   GetCachedBlob(ID3DBlob **blob) {
+-    IMPLEMENT_ME
++    InitReturnPtr(blob);
+     return E_NOTIMPL;
+   }
+ };
+@@ -138,4 +138,4 @@
+   return pso->QueryInterface(riid, ppPipelineState);
+ };
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -656,7 +656,7 @@
+
+   virtual HRESULT STDMETHODCALLTYPE
+   GetCachedBlob(ID3DBlob **blob) {
+-    IMPLEMENT_ME
++    InitReturnPtr(blob);
+     return E_NOTIMPL;
+   }
+
+@@ -1187,4 +1187,4 @@
+   return pso->QueryInterface(riid, ppPipelineState);
+ };
+
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
