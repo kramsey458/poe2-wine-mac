@@ -75,6 +75,26 @@ This applies to DXIL pixel shaders reading structured SRVs in descriptor tables.
 
 On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
 
+## Texture-aware vertex scheduling in 0.13.0
+
+On a direct queue with `DXMT_LAB_LEAD=1`, set `DXMT_LAB_TEXTURE_LEAD=1` to let a vertex shader read independent textures while earlier draws finish shading pixels. Set it to `abba` to alternate off, on, on, off in blocks of 240 presents. The default is off. Pixels still wait for every earlier attachment write.
+
+The shader converter identifies up to 16 texture descriptors per vertex shader. Each draw records table positions and checks the root layout against the shader's compiled slot. Each submission resolves the current descriptors against all color, depth and stencil writes since the last possible buffer writer. All views of one allocation conflict. All textures placed on one heap conflict with each other. Missing information, exhausted tracking capacity or a single dependent draw keeps the whole group behind the ordinary fence. A resolve ends the overlap chain. An aliasing, UAV or split barrier ends the open render pass.
+
+With `DXMT_LAB_HEAP_LEAD=1`, eligible mixed heaps also track every 64 KiB page touched by buffer placements. A texture output can keep the chain open if its entire Metal allocation is clear of those pages. Releasing a buffer never clears its history. Shared heaps and unknown or invalid placements stay conservative. The bridge reports 32-bit placement sizes, so mixed heaps rounded to 4 GiB or more cannot use this shortcut.
+
+With `DXMT_LAB_FRAMES=1`, each `LABTEXTUREWINDOW` reports the ending present ticket, current policy and count of texture-dependent vertex stages started early in the last 60 presents. With `DXMT_LAB_TIMING=1` instead, `LABTEXTURES` reports the count for the short probe. See [the four replay probes](RUN.md).
+
+At a stationary Clearfell checkpoint on M5 Pro at 3016 × 1702 with both helpers, the final build displayed 70.11 FPS with this switch off and 72.52 with it on. The difference was 0.47 ms per frame across seven complete ABBA cycles, 2,520 display intervals per policy. One of eight cycles had a block with 179 intervals. Including the incomplete cycle gave 70.04 and 72.30 FPS. An earlier prototype on the same map gave 67.09 and 67.70 FPS over six cycles. Treat the size of the gain as scene and run dependent.
+
+Both arms used concurrent compute, joined draws, native color, wide filter grids, grouped buffer reads, vertex overlap and heap tracking. The queue encoded 124 render passes per frame. Early buffer-only starts rose from 60 to 96 and early texture starts from zero to two. The comparison uses Metal display timestamps for tickets 4,800–12,480. Some command-buffer timings were invalid and none were used to estimate FPS.
+
+To reproduce, use a single session with `DXMT_LAB_PRESENT=1`, `DXMT_LAB_FRAMES=1` and `DXMT_LAB_TEXTURE_LEAD=abba`. Select a range wholly in the same gameplay scene. The reader skips 60 settling intervals per 240-present block. It reports a paired result for complete cycles and a second result counting partial display intervals when a marker count falls short.
+
+```sh
+python3 labs/dxmt/present.py "$log" --start 4800 --cycles 8
+```
+
 ## Geometry across placed textures in 0.11.0
 
 With vertex overlap enabled, add `DXMT_LAB_HEAP_LEAD=1` to extend it to local default heaps that have only ever held textures. Use `abba` to alternate in 240-present blocks. The default is off. The fragment stage still waits for the previous render target writes.

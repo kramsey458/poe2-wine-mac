@@ -28,6 +28,11 @@ constexpr auto format = DXGI_FORMAT_R8G8B8A8_UINT;
 constexpr UINT W = 317, H = 193, pitch = 1280, guard = 512;
 constexpr UINT stride = (guard + H * pitch + guard + 511) & ~511u;
 constexpr UINT frames = 6, images = 3, records = 3, rounds = 2;
+#ifdef TEST_TEXTURE_LEAD
+constexpr UINT textureOffset = 2;
+#else
+constexpr UINT textureOffset = 0;
+#endif
 constexpr UINT frameBytes = records * 512, readBytes = frames * images * stride;
 constexpr D3D12_RANGE none{0, 0}, whole{0, readBytes};
 constexpr D3D12_VIEWPORT viewport{0, 0, W, H, 0, 1};
@@ -130,7 +135,7 @@ struct Pipeline {
             param.Constants = {0, 0, 4};
         } else {
             param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            if (kind == TEXTURE) ranges[1].OffsetInDescriptorsFromTableStart = 0;
+            if (kind == TEXTURE) ranges[1].OffsetInDescriptorsFromTableStart = textureOffset;
             param.DescriptorTable = kind == TEXTURE ? D3D12_ROOT_DESCRIPTOR_TABLE{1, &ranges[1]}
                                                     : D3D12_ROOT_DESCRIPTOR_TABLE{2, ranges};
         }
@@ -322,7 +327,7 @@ struct Probe {
             device->CreateRenderTargetView(targets[i].Get(), &view, rtv[i]);
         }
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 1 + 2*records*(withAlias ? 3 : 1);
+        hd.NumDescriptors = 1 + textureOffset + 2*records*(withAlias ? 3 : 1);
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         OK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&views)));
         auto cpu = views->GetCPUDescriptorHandleForHeapStart();
@@ -330,6 +335,7 @@ struct Probe {
         const UINT inc = device->GetDescriptorHandleIncrementSize(hd.Type);
         auto next = [&]() { cpu.ptr += inc; gpu.ptr += inc; };
         textureView = gpu;
+        for (UINT j = 0; j < textureOffset; ++j) next();
         D3D12_SHADER_RESOURCE_VIEW_DESC td{};
         td.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         td.Format = format;
@@ -379,6 +385,9 @@ struct Probe {
     }
     void draw(Kind kind, UINT target, UINT input, UINT slot, D3D12_RECT clip, bool breakPass) {
         auto *cmd = begin();
+#ifdef TEST_TEXTURE_LEAD
+        if (target == 2 && slot == 1) transition(cmd, targets[2].Get(), vsRead, rt);
+#endif
         if (breakPass) {
             // Keep the same attachment contents but force an incompatible boundary.
             transition(cmd, targets[target].Get(), rt, src);
@@ -398,11 +407,58 @@ struct Probe {
         OK(cmd->Close());
     }
 
+    void paint(List *cmd, UINT target, UINT frame) {
+        bind(cmd, WRITER, target, full);
+        for (UINT sweep = 0; sweep < 4; ++sweep) {
+            const auto v = seed(frame, sweep);
+            if (sweep == 3) cmd->RSSetScissorRects(1, &corner);
+            cmd->SetGraphicsRoot32BitConstants(0, 4, v.data(), 0);
+            cmd->DrawInstanced(3, 1, 0, 0);
+        }
+        transition(cmd, targets[target].Get(), rt, vsRead);
+    }
+
+#ifdef TEST_TEXTURE_LEAD
+    void rebind(Mode mode, UINT replay) {
+        // The original lists carry the same GPU handle for both runs.
+        // Exercise both a direct descriptor edit and a copy from a heap
+        // released before submission, in both dependency orders.
+        const bool earlier = (replay == 1) != (mode == ALIAS);
+        const auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        auto slot = views->GetCPUDescriptorHandleForHeapStart();
+        slot.ptr += textureOffset * device->GetDescriptorHandleIncrementSize(type);
+        D3D12_SHADER_RESOURCE_VIEW_DESC td{};
+        td.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        td.Format = format;
+        td.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        td.Texture2D.MipLevels = 1;
+        Resource *texture = targets[earlier ? 2 : 0].Get();
+        if (replay == 1) {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = type;
+            hd.NumDescriptors = 1;
+            ComPtr<ID3D12DescriptorHeap> staging;
+            OK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&staging)));
+            auto cpu = staging->GetCPUDescriptorHandleForHeapStart();
+            device->CreateShaderResourceView(texture, &td, cpu);
+            device->CopyDescriptorsSimple(1, slot, cpu, type);
+        } else {
+            device->CreateShaderResourceView(texture, &td, slot);
+        }
+    }
+#endif
+
     static constexpr UINT perFrame = 7;
     void record(Mode mode, UINT frame) {
         const UINT input = mode == ALIAS ? 1 + (frame & 1) : 0;
         auto *buffer = inputs[input].Get();
         auto *copy = begin();
+#ifdef TEST_TEXTURE_LEAD
+        // Write the same image before the copy. Its fence is sufficient
+        // for this texture, while the subsequent writer still requires
+        // a fragment wait. Both images change on every frame.
+        paint(copy, 2, frame);
+#endif
         if (targetHeap && !frame) {
             // Activate each placed texture with a full clear before any draw.
             const FLOAT black[4]{};
@@ -432,14 +488,7 @@ struct Probe {
         OK(copy->Close());
 
         auto *writer = begin();
-        bind(writer, WRITER, 0, full);
-        for (UINT sweep = 0; sweep < 4; ++sweep) {
-            const auto v = seed(frame, sweep);
-            if (sweep == 3) writer->RSSetScissorRects(1, &corner);
-            writer->SetGraphicsRoot32BitConstants(0, 4, v.data(), 0);
-            writer->DrawInstanced(3, 1, 0, 0);
-        }
-        transition(writer, targets[0].Get(), rt, vsRead);
+        paint(writer, 0, frame);
         OK(writer->Close());
 
         // The late texture draw on odd frames must still wait for the writer,
@@ -521,6 +570,9 @@ struct Probe {
         OK(allocator->Reset());
         for (UINT frame = 0; frame < frames; ++frame) record(mode, frame);
         for (UINT replay = 1; replay <= rounds; ++replay) {
+#ifdef TEST_TEXTURE_LEAD
+            rebind(mode, replay);
+#endif
             const BYTE poison = replay == 1 ? 0xa5 : 0x5a;
             std::memset(map(readback.Get(), none), poison, readBytes);
             readback->Unmap(0, &whole);
@@ -541,12 +593,17 @@ struct Probe {
             require(status == WAIT_OBJECT_0 && fence->GetCompletedValue() == ticket, "GPU completion (15s limit)");
             verify(mode, replay, poison);
             if (targetHeap && mode == JOINED && replay == 1) {
-                // No overlap and no new commands. Replaying the same closed
-                // lists must observe that a buffer has existed on this heap,
-                // even though the buffer is released before the next submit.
-                const auto d = desc(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+                // Even a transient buffer can overlap a target. The same
+                // closed lists must observe the new placement on replay.
                 ComPtr<Resource> placed;
-                OK(device->CreatePlacedResource(targetHeap.Get(), images * heapSlot, &d, common, nullptr,
+#ifdef TEST_OVERLAP
+                const auto d = desc(UINT(images * heapSlot));
+                const UINT64 bufferOffset = 0;
+#else
+                const auto d = desc(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+                const UINT64 bufferOffset = images * heapSlot;
+#endif
+                OK(device->CreatePlacedResource(targetHeap.Get(), bufferOffset, &d, common, nullptr,
                                                 IID_PPV_ARGS(&placed)));
                 std::puts("placed buffer after joined replay 1");
             }

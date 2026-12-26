@@ -84,6 +84,23 @@ compares all 8,810,064 pixels to the CPU reference, verifies row padding
 and guards, and checks the replay. The runner also checks the queue
 sequence and the two `LABLEAD` counts for independent and buffer-only waits.
 
+Use the same engine and bridge with a fresh scratch directory to test
+texture dependencies and partial heap aliasing on Apple GPU family 9 or newer.
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-fixed \
+  --scratch lab-tex --bridge-sha256 "$BRIDGE_SHA256" \
+  --case lead-textures --case lead-texture-tiles --case lead-mixed --case lead-overlap
+```
+
+The texture cases change a descriptor after recording and replay the same
+lists. They alternate between a texture written before the fence and one
+that still depends on the previous draw. A second run exercises tile
+sharing. The placed cases add a buffer after the first submission, then
+release it. The runner requires the second submission to keep its early
+starts on separate pages and lose them on overlapping pages. All four
+cases compare the three output images with the CPU reference.
+
 The dispatch probe enables concurrent compute for its own process. It checks
 empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
 compares 4,353,024 results with an

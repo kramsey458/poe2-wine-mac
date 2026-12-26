@@ -22,7 +22,9 @@ BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch", "dispatch", "groups")
-LEAD_CASES = ("lead", "lead-tiles", "lead-heaps")
+TEXTURE_CASES = ("lead-textures", "lead-texture-tiles")
+PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
+LEAD_CASES = ("lead", "lead-tiles", *PLACED_CASES, *TEXTURE_CASES)
 # Target macro, tile policy, pixels per image, number of eligible passes.
 FILTERS = {
     "filters": (1, "1", 188 * 106, 18),
@@ -159,8 +161,12 @@ def compile_probe(case, src, drive, host):
         flags.append("-DDO_PASSES")
     if case in FILTERS:
         flags.append(f"-DFILTER_TARGET={FILTERS[case][0]}")
-    if case == "lead-heaps":
+    if case in PLACED_CASES:
         flags.append("-DTEST_PLACEMENT")
+    if case == "lead-overlap":
+        flags.append("-DTEST_OVERLAP")
+    if case in TEXTURE_CASES:
+        flags.append("-DTEST_TEXTURE_LEAD")
     if case == "dxil":
         flags.append("-DUSE_DXIL")
     if case == "switch":
@@ -251,18 +257,25 @@ def evaluate(case, log, report):
         images = re.findall(r"^mode=(\w+) replay=([12]) pixels=1101258 digest=a5b581be00b1eb3e "
                             r"mismatched=0 differential=0 guard_changed=0$", text, re.M)
         require(images == [(mode, n) for mode in modes for n in ("1", "2")], f"Wrong dependency image in {log}")
-        join = case == "lead-tiles"
-        placed = case == "lead-heaps"
+        join = case in ("lead-tiles", "lead-texture-tiles")
+        placed = case in PLACED_CASES
+        textures = case in TEXTURE_CASES
         require(text.splitlines().count("placed buffer after joined replay 1") == int(placed),
                 f"Unexpected placement sequence in {log}")
         clears = 24 if placed else 0
+        renders = (192 if join else 240) + clears + (48 if textures else 0)
         require(re.findall(r"LABTILES (\d+)", text) == (["48"] if join else []) and
-                sum(r[4] for r in rows) == clears and sum(r[1] for r in rows) == (192 if join else 240) + clears,
+                sum(r[4] for r in rows) == clears and sum(r[1] for r in rows) == renders,
                 f"Unexpected encoder joins or clears in {log}")
-        # Only the first of six eligible batches can reuse the old buffer fence.
-        buffers = {"lead": "90", "lead-tiles": "54", "lead-heaps": "15"}[case]
-        require(re.findall(r"LABLEAD (\d+) (\d+)", text) == [("48", buffers)],
+        buffers = {"lead": "90", "lead-tiles": "54", "lead-heaps": "15", "lead-overlap": "15",
+                   "lead-mixed": "90", "lead-textures": "108", "lead-texture-tiles": "60"}[case]
+        require(re.findall(r"LABLEAD (\d+) (\d+)", text) == [("96" if textures else "48", buffers)],
                 f"Unexpected independent or buffer-only vertex count in {log}")
+        # The split mode submits each list separately. Of the remaining 36
+        # frames, half use the earlier texture and half read the new writer.
+        enabled = textures or case in ("lead-mixed", "lead-overlap")
+        require(re.findall(r"LABTEXTURES (\d+)", text) == (["18" if textures else "0"] if enabled else []),
+                f"Unexpected texture-dependent vertex count in {log}")
         return expected
     if case == "dispatch":
         expected = "PASS groups runs=16 dispatches=1584 checked=4353024"
@@ -419,10 +432,12 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
             if case in LEAD_CASES:
                 probe_env = dict(env, DXMT_LAB_LEAD="1")
-                if case == "lead-tiles":
+                if case in ("lead-tiles", "lead-texture-tiles"):
                     probe_env["DXMT_LAB_TILES"] = "1"
-                if case == "lead-heaps":
+                if case in PLACED_CASES:
                     probe_env["DXMT_LAB_HEAP_LEAD"] = "1"
+                if case in (*TEXTURE_CASES, "lead-mixed", "lead-overlap"):
+                    probe_env["DXMT_LAB_TEXTURE_LEAD"] = "1"
             if case in ("tiles", *FILTERS):
                 probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
                 if case in FILTERS:
