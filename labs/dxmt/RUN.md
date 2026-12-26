@@ -8,16 +8,21 @@ under an existing parent outside both builds for every run.
 ```sh
 export PATH="$PWD/wine-build/llvm/bin:$PATH"
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
-  --scratch lab-01 --case draw --case passes
+  --scratch lab-01 --case draw --case passes --case clears
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
   --scratch lab-02
 python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
   --scratch lab-03 --dxc dxc_2026_11_26.zip
 ```
 
-Omit `--case` for draw, passes, device4, cast4, list4, list4-entry, allocator
+Omit `--case` for draw, passes, clears, device4, cast4, list4, list4-entry, allocator
 and compute. A local, hash-checked DXC 1.10.2611 ZIP adds dxil. To run just
 that case, use `--case dxil --dxc dxc_2026_11_26.zip`.
+
+The passes probe expects 1, 8, 1 and 1 render encoders for the four workloads.
+The clears probe checks 81,528 pixels plus guard regions across 14 executions.
+It covers scissor changes, descriptor replacement, array slices, a copy between
+passes, multiple color targets, reversed depth and a depth-only prepass.
 
 **DXMT v0.81 can crash on the switch shader.** The runner blocks switch on
 that bridge. For a trusted source build containing the fix, set `BRIDGE_SHA256`

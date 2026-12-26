@@ -24,6 +24,7 @@ PATCH_DIR = Path(__file__).resolve().parent / "patches"
 WINDOWS_PATCHES = (
     "01-lab-counters", "02-allocation", "03-device-interfaces",
     "04-recovery", "05-command-memory", "06-queue-order", "07-frame-cost",
+    "08-merge-clears", "09-bind-targets",
 )
 SOURCE_PATCHES = (
     "20-air-source", "21-dxil-join", "22-dxil-texture-and-discard",

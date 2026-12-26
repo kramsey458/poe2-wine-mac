@@ -24,6 +24,7 @@ DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch")
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
+    "clears": "clear_cases.c",
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
     **{name: "filter-dxil.cpp" for name in ("compute", *DXC_CASES)},
 }
@@ -132,7 +133,7 @@ def profile(work, user):
 
 
 def compile_probe(case, src, drive, host):
-    draw = case in ("draw", "passes")
+    draw = case in ("draw", "passes", "clears")
     compiler = "x86_64-w64-mingw32-clang" + ("" if draw else "++")
     found = shutil.which(compiler)
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
@@ -201,12 +202,16 @@ def evaluate(case, log, report):
         with contextlib.redirect_stdout(output):
             if case == "passes":
                 report.passes(log)
+                rows, _ = report.parse(log)
+                require([rows[3 * i][1] for i in range(4)] == [1, 8, 1, 1],
+                        f"Unexpected render pass count in {log}")
             else:
                 report.compute(log)
         return output.getvalue().strip()
 
     expected = {
         "draw": r"RESULT: PASS: all 5133232 pixels match exactly on DXMT",
+        "clears": r"RESULT: PASS: clear_cases cases=7 executions=14 pixels=81528",
         "device4": r"PASS 0 unexpected results",
         "cast4": r"cast4 PASS checks=2094 objects=32 transfers=4 verified_bytes=16384",
         "list4": r"PASS list4 checks=188",
@@ -215,6 +220,16 @@ def evaluate(case, log, report):
     }
     verdict = re.findall("^" + expected[case] + "$", text, re.M)
     require(len(verdict) == 1, f"Missing or ambiguous {case} verdict in {log}")
+    if case == "clears":
+        rows, _ = report.parse(log)
+        require([r[0] for r in rows] == ["execute", "execute", "signal"] * 14,
+                f"Missing reset, replay or completion in {log}")
+        cases = {"scissor": 1, "slot": 2, "array": 2, "barrier": 2,
+                 "mrt": 2, "depth": 2, "prepass": 1}
+        images = re.findall(r"^(\w+) run=([12]) image=\S+ pixels=3397 mismatched=0 guard_changed=0$",
+                            text, re.M)
+        require(images == [(name, run) for name, count in cases.items()
+                           for run in "12" for _ in range(count)], f"Incomplete clear results in {log}")
     if case in ("draw", "list4-entry"):
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "signal"] * (1 if case == "draw" else 2),
@@ -269,9 +284,11 @@ def run_cases(work, host, env, cases, hashes, dxc):
     src = work / "src"
     src.mkdir()
     inputs = {SOURCES[case] for case in cases}
+    if "clears" in cases:
+        inputs.add("dxmt_draw_test.c")
     if "dxmt_draw_test.c" in inputs:
         inputs.update(("pattern.h", "shaders.h"))
-    if "passes" in cases:
+    if "passes" in cases or "clears" in cases:
         inputs.add("passes.h")
     if "switch" in cases:
         inputs.add("switchA.hlsl")
