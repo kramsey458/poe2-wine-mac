@@ -25,12 +25,12 @@ WINDOWS_PATCHES = (
     "01-lab-counters", "02-allocation", "03-device-interfaces",
     "04-recovery", "05-command-memory", "06-queue-order", "07-frame-cost",
     "08-merge-clears", "09-bind-targets", "10-dispatch-groups",
-    "11-output-reflection", "12-resident-attachments", "13-small-filters",
+    "11-output-reflection", "12-resident-attachments", "13-small-filters", "14-vertex-lead",
 )
 SOURCE_PATCHES = (
     "20-air-source", "21-dxil-join", "22-dxil-texture-and-discard",
     "23-drawable-timing", "24-dxil-order", "25-varyings",
-    "26-output-reflection",
+    "26-output-reflection", "27-vertex-inputs",
 )
 
 

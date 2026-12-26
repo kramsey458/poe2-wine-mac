@@ -40,6 +40,20 @@ eligible encoders and exactly four joins. Depth, array and multi-target
 workloads retain the default tile size. On older hardware leave this optional
 probe out. The driver keeps the default tile size there.
 
+On Apple GPU family 9 and newer, use `--case lead --case lead-tiles` with
+the source-built bridge digest. Both cases enable `DXMT_LAB_LEAD=1`. The
+second also enables render-pass sharing. A writer draws a changing pattern
+and a distinct corner. Two overlapping draws read either the texture or a
+freshly copied index buffer, constant buffer and structured view. Their
+order alternates so a late texture read still forces a wait for the entire
+group. A third target exercises two indexed draws.
+
+Each case runs adjacent lists, separate submissions, copy transitions and
+two overlapping placed input buffers, then replays the lists. The probe
+compares all 8,810,064 pixels to the CPU reference, verifies row padding
+and guards, and checks the replay. The runner also checks the queue
+sequence and the two `LABLEAD` counts for independent and buffer-only waits.
+
 The dispatch probe enables concurrent compute for its own process. It checks
 empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
 compares 4,353,024 results with an

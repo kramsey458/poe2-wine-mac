@@ -22,12 +22,15 @@ BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch", "dispatch")
+LEAD_CASES = ("lead", "lead-tiles")
+SOURCE_CASES = ("tiles", "filters", *LEAD_CASES)
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     "clears": "clear_cases.c", "tiles": "clear_cases.c", "filters": "clear_cases.c",
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
+    **{name: "dependency.cpp" for name in LEAD_CASES},
 }
 
 
@@ -141,7 +144,8 @@ def compile_probe(case, src, drive, host):
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     source = SOURCES[case]
     exe = drive / (case + ".exe")
-    flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", "-ld3dcompiler", "-ldxguid"]
+    d3dcompiler = "-ld3dcompiler_47" if case in LEAD_CASES else "-ld3dcompiler"
+    flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case == "passes":
         flags.append("-DDO_PASSES")
     if case == "filters":
@@ -201,6 +205,24 @@ def make_dxil(case, src, drive, env):
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case in LEAD_CASES:
+        expected = "PASS dependency modes=4 batches=8 submissions=120 frames=48 images=144 checked=8810064 failed_batches=0"
+        require(text.splitlines().count(expected) == 1, f"Missing dependency verdict in {log}")
+        rows, _ = report.parse(log)
+        modes = ("joined", "split", "barrier", "alias")
+        sequence = []
+        for mode in modes:
+            sequence.extend((["execute"] * (42 if mode == "split" else 6) + ["signal"]) * 2)
+        require([r[0] for r in rows] == sequence, f"Incomplete submission or replay in {log}")
+        images = re.findall(r"^mode=(\w+) replay=([12]) pixels=1101258 digest=a5b581be00b1eb3e "
+                            r"mismatched=0 differential=0 guard_changed=0$", text, re.M)
+        require(images == [(mode, n) for mode in modes for n in ("1", "2")], f"Wrong dependency image in {log}")
+        join = case == "lead-tiles"
+        require(re.findall(r"LABTILES (\d+)", text) == (["48"] if join else []) and
+                sum(r[1] for r in rows) == (192 if join else 240), f"Unexpected encoder joins in {log}")
+        require(re.findall(r"LABLEAD (\d+) (\d+)", text) == [("48", "54" if join else "90")],
+                f"Unexpected independent or buffer-only vertex count in {log}")
+        return expected
     if case == "dispatch":
         expected = "PASS groups runs=16 dispatches=1584 checked=4353024"
         require(text.splitlines().count(expected) == 1, f"Missing group readback in {log}")
@@ -340,12 +362,16 @@ def run_cases(work, host, env, cases, hashes, dxc):
             if case in DXC_CASES:
                 make_dxil(case, src, drive, env)
                 programs[case] = compile_probe(case, src, drive, host)
-            if case in ("switch", "tiles", "filters"):
+            if case in ("switch", *SOURCE_CASES):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            if case in LEAD_CASES:
+                probe_env = dict(env, DXMT_LAB_LEAD="1")
+                if case == "lead-tiles":
+                    probe_env["DXMT_LAB_TILES"] = "1"
             if case in ("tiles", "filters"):
                 probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
                 if case == "filters":
@@ -368,11 +394,11 @@ def main():
     parser.add_argument("--bridge-sha256", default=BRIDGE, type=str.lower,
                         help="Explicit SHA-256 for a trusted source-built winemetal.so")
     args = parser.parse_args()
-    cases = args.case or [case for case in SOURCES if case not in DXC_CASES and case not in ("tiles", "filters")]
+    cases = args.case or [case for case in SOURCES if case not in DXC_CASES and case not in SOURCE_CASES]
     if not args.case and args.bridge_sha256 != BRIDGE:
         cases.append("tiles")
-    require(not {"tiles", "filters"}.intersection(cases) or args.bridge_sha256 != BRIDGE,
-            "Tile sharing needs the source-built shader output metadata")
+    require(not set(SOURCE_CASES).intersection(cases) or args.bridge_sha256 != BRIDGE,
+            "These render probes need source-built shader metadata")
     if args.dxc and not args.case:
         cases.extend(("dxil", "dispatch"))
         if args.bridge_sha256 != BRIDGE:
