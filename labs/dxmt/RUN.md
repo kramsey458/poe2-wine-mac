@@ -20,10 +20,18 @@ and compute. A local, hash-checked DXC 1.10.2611 ZIP adds dxil and dispatch. To 
 that case, use `--case dxil --dxc dxc_2026_11_26.zip`.
 
 The passes probe expects 1, 8, 1 and 1 render encoders for the four workloads.
-The clears probe checks 95,116 pixels plus guard regions across 18 executions.
+The clears probe checks 101,910 pixels plus guard regions across 20 executions.
 It covers scissor changes, descriptor replacement, adjacent lists with and
 without a resource transition, array slices, a copy between
 passes, multiple color targets, reversed depth and a depth-only prepass.
+
+For a source-built bridge with `--bridge-sha256`, the suite also runs `tiles`.
+It repeats the same readbacks with `DXMT_LAB_TILES=1` and `DXMT_LAB_COLOR=1`.
+Both replays of adjacent compatible lists and both replays of a matched
+release and acquire must each use a single render encoder. A pair of copy
+transitions at the start of the second list must keep two encoders. The
+runner checks for exactly four joins and compares all pixels and padding
+in both modes.
 
 The dispatch probe enables concurrent compute for its own process. It checks
 1,584 dispatches across 16 submissions, compares 4,353,024 results with an

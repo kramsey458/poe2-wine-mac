@@ -24,7 +24,7 @@ DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch", "dispatch")
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
-    "clears": "clear_cases.c",
+    "clears": "clear_cases.c", "tiles": "clear_cases.c",
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
@@ -134,7 +134,7 @@ def profile(work, user):
 
 
 def compile_probe(case, src, drive, host):
-    draw = case in ("draw", "passes", "clears")
+    draw = case in ("draw", "passes", "clears", "tiles")
     compiler = "x86_64-w64-mingw32-clang" + ("" if draw else "++")
     found = shutil.which(compiler)
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
@@ -223,21 +223,28 @@ def evaluate(case, log, report):
 
     expected = {
         "draw": r"RESULT: PASS: all 5133232 pixels match exactly on DXMT",
-        "clears": r"RESULT: PASS: clear_cases cases=9 executions=18 pixels=95116",
+        "clears": r"RESULT: PASS: clear_cases cases=10 executions=20 pixels=101910",
         "device4": r"PASS 0 unexpected results",
         "cast4": r"cast4 PASS checks=2094 objects=32 transfers=4 verified_bytes=16384",
         "list4": r"PASS list4 checks=188",
         "list4-entry": r"PASS list4-entry",
         "allocator": r"PASS allocator cycles=7168 batches=28 mean_cycle_median_us=\d+\.\d+ p95_us=\d+\.\d+",
     }
-    verdict = re.findall("^" + expected[case] + "$", text, re.M)
+    verdict = re.findall("^" + expected["clears" if case == "tiles" else case] + "$", text, re.M)
     require(len(verdict) == 1, f"Missing or ambiguous {case} verdict in {log}")
-    if case == "clears":
+    if case in ("clears", "tiles"):
         rows, _ = report.parse(log)
-        require([r[0] for r in rows] == ["execute", "execute", "signal"] * 18,
+        require([r[0] for r in rows] == ["execute", "execute", "signal"] * 20,
                 f"Missing reset, replay or completion in {log}")
-        cases = {"scissor": 1, "slot": 2, "siblings": 1, "split": 1, "array": 2, "barrier": 2,
+        cases = {"scissor": 1, "slot": 2, "siblings": 1, "split": 1, "acquire": 1, "array": 2, "barrier": 2,
                  "mrt": 2, "depth": 2, "prepass": 1}
+        require(re.findall(r"LABTILES (\d+)", text) == (["4"] if case == "tiles" else []),
+                f"Unexpected number of render encoder joins in {log}")
+        for i, name in enumerate(cases):
+            if name in ("siblings", "split", "acquire"):
+                count = 1 if case == "tiles" and name != "split" else 2
+                require([rows[3 * (2 * i + n) + 1][1] for n in range(2)] == [count, count],
+                        f"Wrong encoder count for {name} in {log}")
         images = re.findall(r"^(\w+) run=([12]) image=\S+ pixels=3397 mismatched=0 guard_changed=0$",
                             text, re.M)
         require(images == [(name, run) for name, count in cases.items()
@@ -296,11 +303,11 @@ def run_cases(work, host, env, cases, hashes, dxc):
     src = work / "src"
     src.mkdir()
     inputs = {SOURCES[case] for case in cases}
-    if "clears" in cases:
+    if "clear_cases.c" in inputs:
         inputs.add("dxmt_draw_test.c")
     if "dxmt_draw_test.c" in inputs:
         inputs.update(("pattern.h", "shaders.h"))
-    if "passes" in cases or "clears" in cases:
+    if "passes" in cases or "clear_cases.c" in inputs:
         inputs.add("passes.h")
     if "switch" in cases:
         inputs.add("switchA.hlsl")
@@ -326,12 +333,14 @@ def run_cases(work, host, env, cases, hashes, dxc):
             if case in DXC_CASES:
                 make_dxil(case, src, drive, env)
                 programs[case] = compile_probe(case, src, drive, host)
-            if case == "switch":
+            if case in ("switch", "tiles"):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
-                require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, "Unsafe switch bridge")
+                require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            if case == "tiles":
+                probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
             command([env["WINELOADER"], "C:\\" + programs[case].name], drive, probe_env, log, 90)
             results[case] = evaluate(case, log, report)
             print(results[case], flush=True)
@@ -350,7 +359,11 @@ def main():
     parser.add_argument("--bridge-sha256", default=BRIDGE, type=str.lower,
                         help="Explicit SHA-256 for a trusted source-built winemetal.so")
     args = parser.parse_args()
-    cases = args.case or [case for case in SOURCES if case not in DXC_CASES]
+    cases = args.case or [case for case in SOURCES if case not in DXC_CASES and case != "tiles"]
+    if not args.case and args.bridge_sha256 != BRIDGE:
+        cases.append("tiles")
+    require("tiles" not in cases or args.bridge_sha256 != BRIDGE,
+            "Tile sharing needs the source-built shader output metadata")
     if args.dxc and not args.case:
         cases.extend(("dxil", "dispatch"))
         if args.bridge_sha256 != BRIDGE:

@@ -23,6 +23,14 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
 
+## Keep adjacent draws on the GPU tiles in 0.4.0
+
+Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive draws share a Metal render encoder. Across command lists in the same submission, the queue checks that the views, sizes, load and store actions, and attachment transitions agree. It replays both streams without rewriting either list. This can avoid writing the image out to memory and immediately fetching it again.
+
+The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
+
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. Both experiments default to off.
+
 ## Concurrent dispatch in 0.3.0
 
 Set `DXMT_LAB_COMPUTE=1` in an isolated test process to let the GPU schedule independent dispatches together on a direct queue. A resource barrier ends the group. Each such boundary orders both buffers and textures. The queue keeps its original inter-encoder fences. Generated and indirect commands keep the entire encoder serial. The default remains serial.

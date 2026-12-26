@@ -5,8 +5,8 @@
 #include "dxmt_draw_test.c"
 #undef main
 
-enum test { SCISSOR, REPLACE_SLOT, SIBLINGS, SPLIT, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
-static const char *const test_name[] = {"scissor", "slot", "siblings", "split", "array", "barrier", "mrt", "depth", "prepass"};
+enum test { SCISSOR, REPLACE_SLOT, SIBLINGS, SPLIT, ACQUIRE, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
+static const char *const test_name[] = {"scissor", "slot", "siblings", "split", "acquire", "array", "barrier", "mrt", "depth", "prepass"};
 enum { W = 79, H = 43, PITCH = 512, STRIDE = H * PITCH + GUARD_BYTES, CAPACITY = 2 };
 enum { A, B, ALIAS_A, ALIAS_B, MUTABLE, SLICE0, SLICE1, VIEW_COUNT };
 enum shade { BLACK, BLUE, YELLOW, CYAN, RED, GREEN, COORDINATES };
@@ -159,12 +159,17 @@ static void record(enum test which)
         break;
     case SIBLINGS:
     case SPLIT:
+    case ACQUIRE:
         clear(A, BLUE);
         bind_one(A, FALSE);
         draw(left);
+        if (which == ACQUIRE)
+            transition(cmd, a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ);
         check(ID3D12GraphicsCommandList_Close(cmd), "Close first sibling");
         prefix = cmd;
         begin(basic);
+        if (which == ACQUIRE)
+            transition(cmd, a, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (which == SPLIT) {
             transition(cmd, a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(cmd, a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -278,7 +283,7 @@ int main(int argc, char **argv)
     if (argc > 1) {
         while (first < end && strcmp(argv[1], test_name[first])) ++first;
         if (argc != 2 || first == end)
-            finish(EXIT_API_FAILURE, "FAIL", "usage: clear_cases.exe [scissor|slot|siblings|split|array|barrier|mrt|depth|prepass]");
+            finish(EXIT_API_FAILURE, "FAIL", "usage: clear_cases.exe [scissor|slot|siblings|split|acquire|array|barrier|mrt|depth|prepass]");
         end = first + 1;
     }
     load_api(FALSE);
