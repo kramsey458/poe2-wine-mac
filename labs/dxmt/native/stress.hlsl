@@ -75,8 +75,15 @@ Output ps(float4 p : SV_Position) {
     float4 z = texC.Sample(linearRepeat, uv - 0.2f);
     if (x.y < cutoff) discard;
 
-    // Bounded dynamic loop count (4..11) for any Control input.
-    uint count = (iters & 7u) + 4u;
+    // The default covers 4..11. Vary the upper bound to catch full unrolls.
+#ifndef MIN_TRIPS
+#define MIN_TRIPS 4u
+#endif
+#ifdef VARYING_TRIPS
+    uint count = ((iters + k.x) & 7u) + MIN_TRIPS;
+#else
+    uint count = (iters & 7u) + MIN_TRIPS;
+#endif
 
     [loop]
     for (uint i = 0u; i < count; ++i) {

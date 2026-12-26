@@ -32,6 +32,9 @@ FIXTURES = {
     "stress": ("native/stress.hlsl", "STRESS_RS", []),
     "loop": ("native/stress.hlsl", "STRESS_RS", []),
     "loop-strict": ("native/stress.hlsl", "STRESS_RS", ["-Gis"]),
+    "loop-eight": ("native/stress.hlsl", "STRESS_RS", ["-DMIN_TRIPS=1u"]),
+    "loop-nine": ("native/stress.hlsl", "STRESS_RS", ["-DMIN_TRIPS=2u"]),
+    "loop-varying": ("native/stress.hlsl", "STRESS_RS", ["-DVARYING_TRIPS=1"]),
 }
 
 
@@ -108,7 +111,8 @@ def main():
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env)
     for name in FIXTURES:
-        flags = ["--time"] if args.time and name not in ("bounds", "sparse") else []
+        verify_only = name in ("bounds", "sparse", "loop-eight", "loop-nine", "loop-varying")
+        flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
                              cwd=output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (output / f"{name}.log").write_text(run.stdout)
@@ -118,10 +122,16 @@ def main():
         loops = name.startswith("loop")
         require(len(counts) == (2 if loops else 1) and all(int(x) > 0 for x in counts[0][1:]),
                 f"{name} must exercise the grouped reader with triples and quads")
-        expanded = re.findall(r"^LABLOOP (\d+) (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        expanded = [s.split() for s in run.stdout.splitlines() if s.startswith("LABLOOP")]
         if loops:
-            require(counts[0] == counts[1] and len(expanded) == 1 and expanded[0][1] == "11",
-                    f"{name} must change only loop expansion")
+            require(counts[0] == counts[1], f"Grouped reads changed in {name}")
+            maximum = {"loop-eight": 8, "loop-nine": 9}.get(name, 11)
+            if maximum == 8:
+                require(not expanded, "Eight trips must leave the loop untouched")
+            else:
+                require(len(expanded) == 1 and len(expanded[0]) == 5
+                        and expanded[0][2:4] == [str(maximum), str(min(10, maximum - 1))],
+                        f"{name} must exercise partial expansion")
         else:
             require(not expanded, f"Unexpected loop expansion in {name}")
         if name in ("bounds", "sparse"):

@@ -59,7 +59,8 @@ static NSData *readShader(NSString *base, NSString *ext) {
   check(b.length >= 44 && b.length <= 1 << 20 && memcmp(b.bytes, "DXBC", 4) == 0, "shader file");
   return b;
 }
-static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false) {
+static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
+                                           NSData **capture = nullptr) {
   const char *name = "ps_material";
   auto bin = readShader(base, @"bin"), rs = readShader(base, @"sig");
   sm50_shader_t s = nullptr;
@@ -88,6 +89,8 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   SM50_COMPILED_BITCODE bits{};
   SM50GetCompiledBitcode(obj, &bits);
   check(bits.Size > 64 && bits.Data, "AIR bytes");
+  if (capture)
+    *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   printf("strategy %s, %llu bytes\n", loops ? "expanded" : grouped ? "groups" : "base",
          (unsigned long long)bits.Size);
@@ -264,14 +267,22 @@ int main(int argc, char **argv) {
     printf("device=%s fixture=%s\n", gpu.name.UTF8String, argv[1]);
     if ([name isEqualToString:@"bounds"] || [name isEqualToString:@"sparse"])
       return verifyViews(name);
-    check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict" ]
+    check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
+              @"loop-eight", @"loop-nine", @"loop-varying" ]
               containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
-    id<MTLRenderPipelineState> p[] = {pipeline(name, loops), pipeline(name, true, false, loops)};
+    bool skipped = [name isEqualToString:@"loop-eight"];
+    unsigned start = skipped ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
+    NSData *baseline = nil, *candidate = nil;
+    id<MTLRenderPipelineState> p[] = {pipeline(name, loops, false, false, &baseline),
+                                      pipeline(name, true, false, loops, &candidate)};
+    if (skipped)
+      check([baseline isEqualToData:candidate], "skipped loop changed AIR");
     unsigned errors = 0;
     for (unsigned i = 0; i < (loops ? 8u : 1u); i++) {
       if (loops)
-        printf("iterations=%u\n", i + 4);
+        printf("%s=%u\n", [name isEqualToString:@"loop-varying"] ? "phase" : "iterations",
+               [name isEqualToString:@"loop-varying"] ? i : i + start);
       for (int m = 0; m < 3; m++)
         for (int r : {0, 1}) {
           measure(p[r], m, 1, loops ? i : 3);
