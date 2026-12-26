@@ -1,5 +1,16 @@
 # Offline D3D12 probes
 
+To check the [input pacing](README.md#input-pacing-in-0150) logic without running Wine, use the following commands at the repository root. This replaces the clock and wakeups, so it checks timing decisions without measuring real latency.
+
+```sh
+out="$(mktemp -d)" &&
+  xcrun clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined \
+  labs/dxmt/tests/present_lead.cpp -o "$out/present-lead" &&
+  "$out/present-lead"
+```
+
+## Wine and Metal probes
+
 Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+
 and the x86_64 LLVM-MinGW Clang wrappers on `PATH`. Use trusted local builds
 from `engine/build.py` and `labs/dxmt/build.py`. Choose a **new directory**

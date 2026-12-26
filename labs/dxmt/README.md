@@ -4,6 +4,25 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Input pacing in 0.15.0
+
+When a game runs ahead of the GPU, the controls it reads can be several frames old by the time the picture appears. This experiment gives the game a chance to read them later. It delays the return from `Present` **after** submitting the current frame. It does not change the picture or read any input. The ordinary launcher never enables it.
+
+Use the [grid build](Grid.md#build-and-check) with the source bridge. Request two drawables with `POE_WINE_TWO=1` and set `DXMT_LAB_INPUT_PACING=1` for the DX12 client alongside `DXMT_LAB_EDGE=1`. Unset the pacing variable and relaunch to go back. It only runs on a reconstructed swapchain with immediate presentation, no waitable frame-latency object and no special flags except optional tearing.
+
+The existing completion worker signals a per-swapchain timer. After five consistent GPU intervals the presenter can wait once for the previous completion and add at most one requested millisecond. The total planned wait stays under 6.7 ms. The OS can oversleep. The predictor backs off after a late wake or a long CPU frame. A missing timestamp or skipped frame resets its history. Ordinary non-waitable swapchains also skip an unused semaphore operation.
+
+### What we measured
+
+On one M5 Pro in a stationary Clearfell scene, an earlier prototype alternated modes every 300 frames. Each result below uses 960 frames after discarding the first 60 of each block. We measured **previous Present return to next display**. The game may read controls at another time, so this is only a proxy for input delay.
+
+| Map | Average interval in ms | Displayed FPS | 99th percentile display gap in ms |
+| --- | --- | --- | --- |
+| Closed | 36.32 → 31.88 | 84.47 → 84.13 | 23.06 → 25.00 |
+| Open | 37.70 → 32.30 | 77.84 → 77.24 | 25.00 → 25.00 |
+
+The longer gaps with the map closed are why this stays optional. The prototype allowed up to two milliseconds of extra padding. The source here limits that to one. These measurements do not establish a hardware input-to-display gain or performance in combat.
+
 ## Reproduce the source build
 
 Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.

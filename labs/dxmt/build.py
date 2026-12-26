@@ -33,6 +33,7 @@ SOURCE_PATCHES = (
     "23-drawable-timing", "24-dxil-order", "25-varyings",
     "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops", "30-record-fields",
     "31-partial-only", "32-dynamic-exits", "33-quad-exit", "34-texture-lead",
+    "36-frame-signal", "37-input-pacing",
 )
 
 
@@ -120,6 +121,18 @@ def apply_patch(source, path):
         regular(source / name.decode())
     git(source, "apply", "-p1", "-", data=patch)
     print("Applied", path.name, hashlib.sha256(patch).hexdigest(), flush=True)
+
+
+def apply_series(source, *, from_source):
+    for name in WINDOWS_PATCHES + (SOURCE_PATCHES if from_source else ()):
+        apply_patch(source, PATCH_DIR / (name + ".patch"))
+    if from_source:
+        # Only our own header is new. Keep the patch parser restricted to
+        # edits of existing files and never replace an upstream file here.
+        header = PATCH_DIR.parent / "present_lead.hpp"
+        regular(header)
+        with (source / "src/d3d12/present_lead.hpp").open("xb") as dst:
+            dst.write(header.read_bytes())
 
 
 def runtime_msl(source, bundled_bridge):
@@ -219,8 +232,7 @@ def main():
     out.mkdir(mode=0o700, parents=True)
     source = out / "experiment"
     copy_pinned(upstream, source, DXMT)
-    for name in WINDOWS_PATCHES + (SOURCE_PATCHES if llvm else ()):
-        apply_patch(source, PATCH_DIR / (name + ".patch"))
+    apply_series(source, from_source=llvm is not None)
     for patch in args.patch:
         apply_patch(source, patch)
     runtime_msl(source, bundled_bridge=bridge is not None)

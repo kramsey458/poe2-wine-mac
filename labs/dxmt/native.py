@@ -113,8 +113,7 @@ def main():
     output.mkdir(mode=0o700, parents=True)
     source = output / "experiment"
     DXMT["copy_pinned"](upstream, source, DXMT["DXMT"])
-    for name in DXMT["WINDOWS_PATCHES"] + DXMT["SOURCE_PATCHES"]:
-        DXMT["apply_patch"](source, DXMT["PATCH_DIR"] / (name + ".patch"))
+    DXMT["apply_series"](source, from_source=True)
     for name, (file, root, flags) in FIXTURES.items():
         for target, entry, ext in (("ps_6_0", "ps", "bin"), ("rootsig_1_1", root, "sig")):
             subprocess.run([dxc, "-T", target, "-E", entry, "-O3", *flags, HERE / file,
