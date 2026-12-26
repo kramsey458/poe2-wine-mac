@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a private x86_64 LLVM 15.0.7 prefix for DXMT on macOS 14 or newer."""
+"""Build a private LLVM 15.0.7 prefix for DXMT on macOS 14 or newer."""
 
 import argparse
 import hashlib
@@ -61,7 +61,7 @@ def tool(name):
     return Path(path).absolute()
 
 
-def verify(out, env):
+def verify(out, env, target):
     prefix, checks = out / "prefix", out / "checks"
     checks.mkdir()
     config = prefix / "include/llvm/Config/llvm-config.h"
@@ -70,7 +70,7 @@ def verify(out, env):
 
     def check_arch(path):
         arch = subprocess.check_output(["/usr/bin/lipo", "-archs", path], env=env, text=True)
-        require(arch.strip() == "x86_64", f"Expected x86_64 at {path}, got {arch.strip()}")
+        require(arch.strip() == target, f"Expected {target} at {path}, got {arch.strip()}")
 
     archives = [prefix / "lib" / f"lib{name}.a" for name in COMPONENTS]
     with (checks / "archives.sha256").open("w") as manifest:
@@ -80,7 +80,7 @@ def verify(out, env):
                 print(sha256(stream), archive.relative_to(out), sep="  ", file=manifest)
 
     probe = checks / "probe"
-    subprocess.run(["/usr/bin/clang++", "-arch", "x86_64", "-std=c++20", "-O2",
+    subprocess.run(["/usr/bin/clang++", "-arch", target, "-std=c++20", "-O2",
                     "-fno-exceptions", "-funwind-tables", "-fno-rtti", "-I", prefix / "include",
                     "-x", "c++", "-", "-x", "none", "-o", probe, *archives,
                     "-lm", "-lz", "-lcurses", "-lxml2"], input=PROBE, text=True, check=True,
@@ -91,13 +91,15 @@ def verify(out, env):
     for entry in deps.splitlines()[1:]:
         require(entry.strip().startswith(("/usr/lib/", "/System/Library/")),
                 f"Unexpected runtime dependency {entry.strip()}")
-    subprocess.run(["/usr/bin/arch", "-x86_64", probe], check=True, cwd=out, env=env)
+    subprocess.run(["/usr/bin/arch", "-" + target, probe], check=True, cwd=out, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Requires the macOS command line tools, cmake and ninja on PATH, and Rosetta on "
-        "Apple silicon. Uses local inputs only. Pass OUTPUT/prefix to build.py --llvm."))
+        "Requires the macOS command line tools, cmake and ninja on PATH. The x86_64 link "
+        "probe on Apple silicon requires Rosetta. Uses local inputs only."))
+    parser.add_argument("--arch", choices=("x86_64", "arm64"), default="x86_64",
+                        help="Use x86_64 for Wine or arm64 for the native Metal lab")
     parser.add_argument("--archive", type=Path, required=True, help=f"Local {SOURCE}.tar.xz")
     parser.add_argument("--output", type=Path, required=True, help="New directory for sources, build and prefix")
     parser.add_argument("--jobs", type=int, default=5, help="Parallel Ninja jobs (default 5)")
@@ -129,8 +131,8 @@ def main():
                     f"-DCMAKE_MAKE_PROGRAM={ninja}", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
                     f"-DCMAKE_INSTALL_PREFIX={prefix}", "-DCMAKE_BUILD_TYPE=Release",
                     "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DCMAKE_CXX_COMPILER=/usr/bin/clang++",
-                    "-DCMAKE_OSX_ARCHITECTURES=x86_64", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={TARGET}",
-                    f"-DCMAKE_OSX_SYSROOT={env['SDKROOT']}", "-DLLVM_HOST_TRIPLE=x86_64-apple-darwin",
+                    f"-DCMAKE_OSX_ARCHITECTURES={args.arch}", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={TARGET}",
+                    f"-DCMAKE_OSX_SYSROOT={env['SDKROOT']}", f"-DLLVM_HOST_TRIPLE={args.arch}-apple-darwin",
                     "-DLLVM_ENABLE_ASSERTIONS=ON", "-DLLVM_TARGETS_TO_BUILD=", "-DLLVM_ENABLE_ZLIB=ON",
                     "-DBUG_REPORT_URL=https://github.com/3Shain/dxmt", "-DPACKAGE_VENDOR=DXMT",
                     *(f"-D{key}=OFF" for key in DISABLED)], check=True, cwd=out, env=env)
@@ -139,9 +141,10 @@ def main():
     licenses = prefix / "share/licenses/llvm"
     licenses.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src / "llvm/LICENSE.TXT", licenses / "LICENSE.TXT")
-    verify(out, env)
-    print(f"Verified {len(COMPONENTS)} x86_64 static libraries and link probe in {out}")
-    print("LLVM prefix for build.py --llvm", prefix)
+    verify(out, env, args.arch)
+    print(f"Verified {len(COMPONENTS)} {args.arch} static libraries and link probe in {out}")
+    script = "native.py" if args.arch == "arm64" else "build.py"
+    print(f"LLVM prefix for {script} --llvm", prefix)
 
 
 if __name__ == "__main__":

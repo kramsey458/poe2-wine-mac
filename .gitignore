@@ -30,6 +30,11 @@
 !/labs/dxmt/*.md
 !/labs/dxmt/patches/
 !/labs/dxmt/patches/*.patch
+!/labs/dxmt/native/
+!/labs/dxmt/native/layer.hlsl
+!/labs/dxmt/native/stress.hlsl
+!/labs/dxmt/native/material.mm
+!/labs/dxmt/native/views.hpp
 !/labs/dxmt/tests/
 !/labs/dxmt/tests/*.hlsl
 !/labs/dxmt/tests/*.c

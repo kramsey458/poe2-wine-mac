@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Build the lab shader translator for Apple silicon and draw original fixtures on Metal."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+DXMT = runpy.run_path(str(HERE / "build.py"))
+LLVM = runpy.run_path(str(HERE / "llvm.py"))
+require = DXMT["require"]
+PARSER = "DXBCUtils BlobContainer ShaderBinary".split()
+AIR = """
+airconv_context air_type air_signature dxbc_binding_sm50 dxbc_binding_rootsig
+dxbc_converter dxbc_converter_gs dxbc_converter_ts dxbc_converter_basicblock
+dxbc_converter_cfg dxbc_instructions dxbc_signature dxil_converter dxil_metadata
+dxil_metadata_reader metallib_writer nt/air_builder nt/air_vertex_puller
+nt/dxbc_converter_base nt/dxbc_io_helper nt/dxil_converter_base
+transforms/lower_16bit_texread transforms/simdgroup_implicit_membarrier
+""".split()
+FIXTURES = {
+    "bounds": ("tests/bounds.hlsl", "TEST_RS", []),
+    "layer": ("native/layer.hlsl", "LAYER_RS", []),
+    "strict": ("native/layer.hlsl", "LAYER_RS", ["-Gis"]),
+    "stress": ("native/stress.hlsl", "STRESS_RS", []),
+}
+
+
+def arm(path, env):
+    result = subprocess.check_output(["/usr/bin/lipo", "-archs", path], env=env, text=True)
+    require("arm64" in result.split(), f"Expected arm64 at {path}")
+
+
+def compile_metal(root, prefix, output, jobs, env):
+    archives = [prefix / "lib" / f"lib{name}.a" for name in LLVM["COMPONENTS"]]
+    config = prefix / "include/llvm/Config/llvm-config.h"
+    require('#define LLVM_VERSION_STRING "15.0.7"' in config.read_text().splitlines(),
+            "Expected LLVM 15.0.7")
+    for lib in archives:
+        arm(lib, env)
+    common = ["/usr/bin/clang++", "-arch", "arm64", "-std=c++20", "-O3", "-fblocks", "-DNDEBUG",
+              "-Wno-extern-c-compat", "-Wno-ignored-attributes", "-Wno-unknown-attributes",
+              "-I", root / "include", "-I", root / "libs", "-I", prefix / "include",
+              "-I", root / "include/native/windows", "-I", root / "include/native/directx"]
+
+    def build(file):
+        path = output / (file.stem + ".o")
+        flags = [] if file.stem in PARSER else [
+            "-fno-exceptions", "-funwind-tables", "-fno-rtti", "-D_FILE_OFFSET_BITS=64",
+            "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS"]
+        # Keep diagnostics from the pinned upstream headers in one file per TU.
+        log = path.with_suffix(".log")
+        with log.open("w") as stream:
+            result = subprocess.run([*common, *flags, "-c", file, "-o", path],
+                                    stderr=stream, cwd=output, env=env)
+        require(result.returncode == 0, f"Compiler error in {file.name}, see {log}")
+        return path
+
+    sources = [root / "libs/DXBCParser" / f"{name}.cpp" for name in PARSER]
+    sources += [root / "src/airconv" / f"{name}.cpp" for name in AIR]
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        objects = list(pool.map(build, sources))
+    exe = output / "material"
+    subprocess.run(["/usr/bin/clang++", "-arch", "arm64", "-fobjc-arc", "-std=c++20", "-O2",
+                    "-Wall", "-Wextra", "-Wno-ignored-attributes", "-Wno-unknown-attributes",
+                    "-I", root / "src/airconv", "-I", prefix / "include", HERE / "native/material.mm",
+                    *objects, *archives, "-framework", "Foundation", "-framework", "Metal",
+                    "-lz", "-o", exe], check=True, cwd=output, env=env)
+    arm(exe, env)
+    return exe
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--upstream", type=Path, required=True, help="Pinned local DXMT checkout")
+    p.add_argument("--llvm", type=Path, required=True, help="LLVM prefix built with --arch arm64")
+    p.add_argument("--dxc", type=Path, required=True, help="Trusted local native DXC executable")
+    p.add_argument("--output", type=Path, required=True, help="New directory for isolated local builds")
+    p.add_argument("--jobs", type=int, default=5)
+    p.add_argument("--time", action="store_true", help="Measure GPU time after checking the pixels")
+    args = p.parse_args()
+    require(os.uname().machine == "arm64", "Run from a native Apple silicon shell")
+    require(1 <= args.jobs <= 32, "Choose 1 to 32 compiler jobs")
+    dxc, prefix, upstream = (path.resolve(strict=True) for path in (args.dxc, args.llvm, args.upstream))
+    output = args.output.resolve()
+    require(not args.output.is_symlink() and not output.exists(), "Choose a new output directory")
+    require(upstream not in output.parents and prefix not in output.parents, "Keep build inputs separate")
+    env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=os.environ["HOME"], LC_ALL="C",
+               MACOSX_DEPLOYMENT_TARGET="26.0", CLANG_MODULE_CACHE_PATH=str(output / "modules"))
+    arm(dxc, env)
+    output.mkdir(mode=0o700, parents=True)
+    source = output / "experiment"
+    DXMT["copy_pinned"](upstream, source, DXMT["DXMT"])
+    for name in DXMT["WINDOWS_PATCHES"] + DXMT["SOURCE_PATCHES"]:
+        DXMT["apply_patch"](source, DXMT["PATCH_DIR"] / (name + ".patch"))
+    for name, (file, root, flags) in FIXTURES.items():
+        for target, entry, ext in (("ps_6_0", "ps", "bin"), ("rootsig_1_1", root, "sig")):
+            subprocess.run([dxc, "-T", target, "-E", entry, "-O3", *flags, HERE / file,
+                            "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
+    exe = compile_metal(source, prefix, output, args.jobs, env)
+    for name in FIXTURES:
+        flags = ["--time"] if args.time and name != "bounds" else []
+        run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
+                             cwd=output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        (output / f"{name}.log").write_text(run.stdout)
+        print(run.stdout, end="", flush=True)
+        run.check_returncode()
+        counts = re.findall(r"^LABREAD (\d+) (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        require(len(counts) == 1 and all(int(x) > 0 for x in counts[0][1:]),
+                f"{name} must exercise the grouped reader with triples and quads")
+        if name == "bounds":
+            require(int(counts[0][0]) > 0, "Missing two-word reads")
+    print("Native shader checks passed")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from None

@@ -23,6 +23,22 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
 
+## Test the shader translator directly on Apple silicon
+
+For a quick edit cycle, the native lab compiles the same pinned translator for arm64, translates original HLSL fixtures and draws offscreen with Metal. It uses local source and a native build of Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler). The reference run used DXC v1.10.2611 at `b6a4228f970e6900a4caaf54e8ba95bf0d22f939`. Use the DXMT checkout and LLVM archive above. Keep the two LLVM prefixes separate.
+
+```sh
+python3 -I labs/dxmt/llvm.py --arch arm64 --archive llvm-project-15.0.7.src.tar.xz --output llvm-arm
+python3 -I labs/dxmt/native.py --upstream dxmt-upstream --llvm llvm-arm/prefix \
+  --dxc /path/to/native/bin/dxc --output metal-out --time
+```
+
+Omit `--time` for a pixel check. After a build, run `cd metal-out` and `./material layer --time` to reuse the executable and DXIL. Rebuild in a new output directory for source edits. The native path requires no Wine prefix, game files, debugger, screen recording or network. It leaves the installed renderer alone.
+
+* `bounds` checks 48 integer draws against an independent CPU reference. The old path can wrap an invalid index to element zero. The check permits only that specific mismatch in the reference and none in the candidate.
+* `layer` and `strict` compare both packed color targets under three discard masks. The latter uses DXC's strict math option. `stress` uses a dynamic loop and mixed data types. Every candidate pixel must match before timing that material.
+* Times use GPU command-buffer intervals for three draws per submission. Each mask gets two warmup blocks and twelve measured blocks alternating ABBA and BAAB. The logs show each median and the median paired saving in microseconds, followed by the fourth and tenth ordered savings. Negative values mean a slower candidate. This measures shader and render-target work only. A real frame includes CPU work, other passes and presentation.
+
 ## Share structured-buffer bounds checks in 0.7.0
 
 Set `DXMT_LAB_BUFFER_GROUPS=1` in a lab process with a matching source-built bridge. A pixel shader can now check a whole field once before reading two, three or four consecutive words. It checks the element index before multiplying by stride so a large index cannot wrap back into the first row. Keeping the original scalar reads preserved the output of a shader that showed small rounding differences with explicit vector loads.
