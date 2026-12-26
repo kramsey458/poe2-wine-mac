@@ -21,9 +21,9 @@ SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
-DXC_CASES = ("dxil", "switch", "dispatch")
+DXC_CASES = ("dxil", "switch", "dispatch", "groups")
 LEAD_CASES = ("lead", "lead-tiles")
-SOURCE_CASES = ("tiles", "filters", "color-copy", *LEAD_CASES)
+SOURCE_CASES = ("tiles", "filters", "color-copy", "groups", *LEAD_CASES)
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     "clears": "clear_cases.c", "tiles": "clear_cases.c", "filters": "clear_cases.c",
@@ -32,6 +32,7 @@ SOURCES = {
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
+    "groups": "groups.cpp",
 }
 
 
@@ -145,7 +146,7 @@ def compile_probe(case, src, drive, host):
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     source = SOURCES[case]
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in LEAD_CASES else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, "groups") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case == "passes":
         flags.append("-DDO_PASSES")
@@ -179,9 +180,9 @@ def repeated_predecessor(data):
 
 def make_dxil(case, src, drive, env):
     folder = drive / "Compiler"
-    shader = {"switch": "switchA", "dispatch": "dispatch"}.get(case, "filter")
+    shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds"}.get(case, "filter")
     hlsl = folder / (shader + ".hlsl")
-    if case in ("switch", "dispatch"):
+    if case in ("switch", "dispatch", "groups"):
         shutil.copyfile(src / hlsl.name, hlsl)
     else:
         parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "filter-dxil.cpp").read_text(), re.S)
@@ -189,6 +190,16 @@ def make_dxil(case, src, drive, env):
         hlsl.write_text(parts[0])
     dxc_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
     with (src / (shader + ".dxil.h")).open("x") as header:
+        if case == "groups":
+            name = "bounds.h"
+            args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "ps_6_0", "-E", "ps", "-O3",
+                    "-Qstrip_rootsignature", "-Fh", name, "-Vn", "codeBounds", hlsl.name]
+            command(args, folder, dxc_env, src.parent / "dxc.log", 45)
+            data = regular(folder / name).read_text()
+            require(len(data) < 300000 and "DXIL" in data.upper() and "codeBounds[]" in data,
+                    "Incomplete structured-buffer header")
+            header.write(data + "\n")
+            return
         variants = ((8, 8),) if case == "dispatch" else ((8, 8), (16, 8), (32, 4))
         for x, y in variants:
             name = f"{shader}-{x}x{y}.h"
@@ -206,6 +217,13 @@ def make_dxil(case, src, drive, env):
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case == "groups":
+        expected = "PASS groups draws=48 pixels=1925616 lanes=7702464 guards=475392"
+        require(text.splitlines().count(expected) == 1, f"Missing buffer view verdict in {log}")
+        require(re.search(r"(?m)^LABREAD 7 1 5\r?$", text), f"Missing grouped read coverage in {log}")
+        rows, _ = report.parse(log)
+        require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete view probe in {log}")
+        return expected
     if case == "color-copy":
         expected = "PASS color-copy formats=9 pixels=589824"
         require(text.splitlines().count(expected) == 1, f"Missing color-copy verdict in {log}")
@@ -349,6 +367,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
         inputs.add("switchA.hlsl")
     if "dispatch" in cases:
         inputs.add("dispatch.hlsl")
+    if "groups" in cases:
+        inputs.add("bounds.hlsl")
     for name in sorted(inputs):
         shutil.copyfile(regular(HERE / "tests" / name), src / name)
     programs = {case: compile_probe(case, src, drive, host) for case in cases if case not in DXC_CASES}
@@ -375,6 +395,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            if case == "groups":
+                probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
             if case == "color-copy":
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
             if case in LEAD_CASES:
@@ -413,7 +435,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch or switch")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch or groups")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

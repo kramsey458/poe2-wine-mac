@@ -33,6 +33,25 @@ transitions at the start of the second list must keep two encoders. The
 runner checks for exactly four joins and compares all pixels and padding
 in both modes.
 
+Use a source build and the pinned DXC archive for the grouped-read probe.
+Pass the printed bridge hash from that build.
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
+  --bridge-sha256 "$BRIDGE_SHA256" --scratch lab-groups \
+  --case groups --dxc dxc_2026_11_26.zip
+```
+
+The probe uses four structured strides, four lengths, three starting offsets
+and four combinations of live, short and null descriptors. It draws from a
+heap populated directly, with a contiguous copy, and with a split copy.
+It releases the staging heap before submission. The CPU reference checks
+1,925,616 integer pixels and 475,392 padding bytes. It includes an index
+whose byte offset wraps to zero if multiplied in 32 bits before validation.
+`LABREAD 7 1 5` confirms that the shader compiler actually grouped seven
+pairs, one triple and five four-word reads. Leave `DXMT_LAB_GROUP_LOG`
+unset for normal use.
+
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18

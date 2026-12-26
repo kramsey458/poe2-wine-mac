@@ -23,6 +23,16 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
 
+## Share structured-buffer bounds checks in 0.7.0
+
+Set `DXMT_LAB_BUFFER_GROUPS=1` in a lab process with a matching source-built bridge. A pixel shader can now check a whole field once before reading two, three or four consecutive words. It checks the element index before multiplying by stride so a large index cannot wrap back into the first row. Keeping the original scalar reads preserved the output of a shader that showed small rounding differences with explicit vector loads.
+
+The driver reserves 32 bytes of zeros at the end of each shader-visible resource heap. Its address travels in a spare descriptor word. Copying a descriptor points it at the destination heap's row. An empty view or an index beyond the last complete structure selects that row. The translator requires a flag from the new driver. Both halves default to the original path.
+
+This applies to DXIL pixel shaders reading structured SRVs in descriptor tables. Sparse swizzles, status queries, dynamic field offsets, root descriptors, raw buffers and UAVs keep their existing translation. The underlying driver still uses 32-bit view sizes and offsets.
+
+On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
+
 ## Overlap vertex and fragment work in 0.6.0
 
 With the source-built bridge, set `DXMT_LAB_LEAD=1` in a lab process on Apple GPU family 9 or newer. The direct queue can start geometry while an earlier pass finishes shading. It still waits for the previous fragment signal before shading the new pixels. The option defaults to off. The value `abba` alternates it in 240-present blocks.
