@@ -32,8 +32,9 @@ FILTERS = {
     "filters-wide": (2, "wide", 377 * 212, 18),
     "filters-limit": (3, "wide", 385 * 226, 0),
 }
-SOURCE_CASES = ("tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES)
+SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES)
 SOURCES = {
+    "companion": "companion.c",
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     **{name: "clear_cases.c" for name in ("clears", "tiles", *FILTERS)},
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
@@ -88,25 +89,25 @@ def command(args, cwd, env, log, timeout):
             raise ValueError(f"{Path(args[0]).name} exited {error.returncode}. See {log}") from error
 
 
-def verify(engine, work, env):
+def verify(engine, work, env, lab_grid=False):
     # The receipt verifier invokes codesign. Bound the entire check in a clean interpreter.
     for name in ("assemble.py", "receipt.py"):
         regular(ENGINE_CODE / name)
     code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-            "from receipt import verify_build; verify_build(Path(sys.argv[2]))")
+            f"from receipt import verify_build; verify_build(Path(sys.argv[2]), lab_grid={bool(lab_grid)})")
     command([sys.executable, "-ISB", "-c", code, ENGINE_CODE, engine], work, env, work / "verify.log", 30)
     return regular(engine / "poe-wine.json").read_bytes()
 
 
-def clone(engine, work, env, files, hashes):
+def clone(engine, work, env, files, hashes, lab_grid=False):
     require(engine.is_dir(), "Expected the engine directory from engine/build.py")
     for item in ("lib/external", "lib/wine/x86_64-unix/winemetal.so",
                  "lib/wine/x86_64-windows/winemetal.dll", "drive_c", "system.reg", "Prefix"):
         require(not os.path.lexists(engine / item), f"Expected a clean Wine build, found {item}")
-    receipt = verify(engine, work, env)
+    receipt = verify(engine, work, env, lab_grid)
     wine = work / "Wine"
     command(["/bin/cp", "-cR", engine, wine], work, env, work / "clone.log", 240)
-    require(verify(wine, work, env) == receipt, "Cloned engine receipt changed")
+    require(verify(wine, work, env, lab_grid) == receipt, "Cloned engine receipt changed")
     (wine / "poe-wine.json").unlink()
     for name, source in files.items():
         arch = "unix" if name.endswith(".so") else "windows"
@@ -157,6 +158,8 @@ def compile_probe(case, src, drive, host):
     exe = drive / (case + ".exe")
     d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, "groups") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
+    if case == "companion":
+        flags.append("-ld3d11")
     if case == "passes":
         flags.append("-DDO_PASSES")
     if case in FILTERS:
@@ -232,6 +235,10 @@ def make_dxil(case, src, drive, env):
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case == "companion":
+        expected = "PASS companion device=10.0"
+        require(text.splitlines().count(expected) == 1, f"Missing companion verdict in {log}")
+        return expected
     if case == "groups":
         expected = "PASS groups draws=48 pixels=1925616 lanes=7702464 guards=475392"
         require(text.splitlines().count(expected) == 1, f"Missing buffer view verdict in {log}")
@@ -411,8 +418,9 @@ def run_cases(work, host, env, cases, hashes, dxc):
         command([env["WINELOADER"], "reg.exe", "add", r"HKCU\Software\Wine\WineDbg",
                  "/v", "ShowCrashDialog", "/t", "REG_DWORD", "/d", "0", "/f"],
                 drive, env, work / "setup.log", 100)
-        for dll in DLLS:
-            name = dll + ".dll"
+        for name in hashes:
+            if not name.endswith(".dll"):
+                continue
             require(digest(drive / "windows/system32" / name) == hashes[name], f"Wrong prefix DLL: {name}")
         for case in cases:
             print(f"Running {case}", flush=True)
@@ -426,6 +434,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            if case == "companion":
+                probe_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";d3d11=b")
             if case == "groups":
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
             if case == "color-copy":
@@ -452,6 +462,7 @@ def run_cases(work, host, env, cases, hashes, dxc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--lab-grid", action="store_true", help="Require the separate --lab-grid Wine build")
     parser.add_argument("--engine", type=Path, required=True, help="Clean build from engine/build.py")
     parser.add_argument("--build", type=Path, required=True, help="DXMT output with obj/ and winemetal.so")
     parser.add_argument("--scratch", type=Path, required=True, help="New directory to create for this run")
@@ -461,6 +472,8 @@ def main():
                         help="Explicit SHA-256 for a trusted source-built winemetal.so")
     args = parser.parse_args()
     cases = args.case or [case for case in SOURCES if case not in DXC_CASES and case not in SOURCE_CASES]
+    if not args.case and args.lab_grid:
+        cases.append("companion")
     if not args.case and args.bridge_sha256 != BRIDGE:
         cases.append("tiles")
     require(not set(SOURCE_CASES).intersection(cases) or args.bridge_sha256 != BRIDGE,
@@ -481,6 +494,8 @@ def main():
     require(not os.path.lexists(work) and all(not p.samefile(engine) and not p.samefile(build) for p in work.parents),
             "Use a new scratch directory outside the input trees")
     files = {x + ".dll": build / "obj/src" / x / (x + ".dll") for x in DLLS}
+    if "companion" in cases:
+        files["d3d11.dll"] = build / "obj/src/d3d11/d3d11.dll"
     files["winemetal.so"] = build / "winemetal.so"
     hashes = {name: digest(source) for name, source in files.items()}
     require(hashes["winemetal.so"] == args.bridge_sha256, "Unexpected winemetal.so SHA-256")
@@ -491,7 +506,7 @@ def main():
     work.mkdir(mode=0o700)
     print("Scratch", work, flush=True)
     host, env = profile(work, user)
-    tree = clone(engine, work, host, files, hashes)
+    tree = clone(engine, work, host, files, hashes, args.lab_grid)
     results = run_cases(work, host, env, cases, hashes, dxc)
     data = dict(tree=tree, sha256=hashes, dxc=DXC if dxc else None, results=results)
     with (work / "results.json").open("x") as output:

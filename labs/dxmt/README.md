@@ -2,6 +2,8 @@
 
 This is an independent source experiment on Apple silicon. The driver takes Direct3D 12 command lists, translates shaders to Apple IR with LLVM, and submits Metal command buffers. The lab uses a separate Wine directory. It neither changes the launcher nor requires a game, account, evaluation kit or CrossOver bottle for the offline probes.
 
+For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
+
 ## Reproduce the source build
 
 Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.

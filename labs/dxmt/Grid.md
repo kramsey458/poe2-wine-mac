@@ -1,0 +1,46 @@
+# Reconstructing a lower-resolution DX12 frame in 0.14.0
+
+This opt-in experiment separates the resolution used for shading from the size of the final Metal drawable. The ordinary launcher's build and install paths stay on their pinned source tree. The lab uses a different Wine tree and a separate prefix. Keep the lab engine out of an existing installation.
+
+## How it works
+
+On the tested built-in display, a 1504 × 846 point client covers 3008 × 1692 backing pixels. Wine and **every process in the prefix** use `POE_WINE_PIXEL_GRID=76/47` and Retina mode for the entire session. The client then sees 2432 × 1368 pixels. Pointer warps, relative input, clipping, screen bounds and companion windows must use the same conversion. For example, the 1512 × 982 point desktop rounds to 2445 × 1588. Recheck the display before starting a new session. Do not opt into this layout on an external display, with mirroring, or after a resolution change.
+
+Set `DXMT_LAB_EDGE=1` on the DX12 client to reconstruct the larger drawable. The eligible backbuffer has size 32n × 18n for an integer numerator n from 68 through 90 over 47, one sample, RGBA8 or BGRA8 UNORM and full-range SDR G22 P709. The presenter records `LABGRID` and `LABSIZE` in the diagnostic log. Other swapchains keep their own dimensions. Exit all clients and unset both variables to return to ordinary coordinates.
+
+The existing presentation draw samples the four nearest texels and four bilinear neighbors. It normalizes the cubic weights independently along each axis and clips the result to the local color range. A failed reconstruction pipeline falls back to linear filtering. There is no previous-frame history, extra full-frame render target or generated frame.
+
+At 76/47 there are 34.6% fewer source pixels than backing pixels. Thin lines, distant objects and game text can soften or shimmer in motion. A reconstruction filter cannot recover detail the game did not draw. The experiment also used lower screen-space shadow resolution. It retained high textures, 16× filtering, high sun shadows and disabled dynamic resolution.
+
+## Build and check
+
+Use the tools, pinned DXMT checkout and x86_64 LLVM prefix in [the source build](README.md#reproduce-the-source-build). Run these commands from the repository root using fresh directories. Use `--win64-only` for a 64-bit client and 64-bit companions. Omit it for a dual-architecture Wine build. The companion option builds a matching D3D11 module for separate utilities. The game still uses DX12.
+
+```sh
+python3 -I engine/build.py grid-wine --lab-grid --win64-only
+export PATH="$PWD/grid-wine/llvm/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET=26.0
+python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix \
+  --wine-build grid-wine/target --output grid-dxmt --companion
+python3 -I labs/dxmt/tests/GridCheck.py grid-wine/wine
+xcrun clang++ -O3 -Wall -Wextra -Werror -fobjc-arc -std=c++20 \
+  -framework Metal -framework Foundation -Igrid-dxmt/experiment/src/dxmt \
+  labs/dxmt/native/reconstruct.mm -o grid-dxmt/test-reconstruction
+MTL_DEBUG_LAYER=1 grid-dxmt/test-reconstruction
+```
+
+Copy the 64 hexadecimal digits from the trusted local builder's `--bridge-sha256` line into `BRIDGE`. The probe runs in a disposable copy of the engine. It checks that the 64-bit companion can create a device, in addition to the [DX12 probes](RUN.md).
+
+```sh
+python3 -I labs/dxmt/run.py --lab-grid --engine grid-wine/engine --build grid-dxmt \
+  --bridge-sha256 "${BRIDGE:?use the local source build digest}" \
+  --dxc dxc_2026_11_26.zip --scratch grid-probes
+```
+
+The grid test compiles the driver's actual coordinate helpers at all 23 numerators. The native Metal test covers eight images including constant colors, hard edges, fine lines and a repeated pattern. Both checks run without a game or sign-in. The Wine probes exclude the screen grid so their pixel references remain comparable.
+
+## Local observations
+
+One development build on an M5 Pro recorded 2400 drawable callbacks in 23.68 seconds in a stationary Clearfell scene and 2310 in 23.42 seconds with the map open. That is about 101 and 99 presentations per second. About 0.7% of the measured display intervals in the sampled windows exceeded 25 ms. This is a throughput sample for the whole profile. It cannot establish the isolated gain of the filter, quality in motion or performance in a crowded encounter.
+
+That build enabled `DXMT_LAB_COMPUTE`, `DXMT_LAB_TILES`, `DXMT_LAB_COLOR`, `DXMT_LAB_LEAD`, `DXMT_LAB_HEAP_LEAD`, `DXMT_LAB_TEXTURE_LEAD`, `DXMT_LAB_BUFFER_GROUPS`, `DXMT_LAB_PIXEL_LOOPS` and `DXMT_LAB_QUAD_EXIT` with value `1`, plus `DXMT_LAB_DISTRIBUTE=wide`. It ran with a two-drawable queue. The data predates a correction to the initial desktop bounds and fractional mouse motion. The experiment remains optional.

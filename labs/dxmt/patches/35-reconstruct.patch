@@ -1,0 +1,264 @@
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -304,7 +304,48 @@
+ constant bool present_backbuffer_is_not_ms = !present_backbuffer_is_ms;
+ constant bool present_gamma_enabled [[function_constant(kPresentFCIndex_GammaEnabled)]];
+
++constant bool present_reconstruct [[function_constant(kPresentFCIndex_Reconstruct)]];
++constant bool present_linear [[function_constant(kPresentFCIndex_Linear)]];
++
++// Display reconstruction. Keep the output inside the local 2x2 envelope.
++// The four remote corners are omitted. Normalize the remaining weights
++// so that an opaque constant color is invariant, including at the edges.
++inline float4 dxmt_reconstruct(texture2d<float, access::sample> image, float2 uv) {
++    constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);
++    constexpr sampler nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
++    const float2 size = float2(image.get_width(), image.get_height());
++    const float2 inv = 1.0f / size;
++    const float2 p = uv * size - 0.5f;
++    const float2 cell = floor(p);
++    const float2 t = p - cell;
++    const float2 base = cell + 0.5f;
++    const float slope = 0.66f;
++    const float2 bulge = slope * t * (1.0f - t);
++    const float2 neg = bulge * (t - 1.0f);
++    const float2 pos = -bulge * t;
++    const float2 hi = t * (slope + t * ((3.0f - 2.0f*slope) + (slope - 2.0f)*t));
++    const float2 span = 1.0f + bulge;
++    const float2 hiUnit = hi / span;
++    const float2 between = base + hiUnit;
++    const float2 q = base * inv;
++    const float4 a = image.sample(nearest, q, level(0));
++    const float4 b = image.sample(nearest, q, level(0), int2(1,0));
++    const float4 c = image.sample(nearest, q, level(0), int2(0,1));
++    const float4 d = image.sample(nearest, q, level(0), int2(1,1));
++    const float4 l = image.sample(linear, float2(base.x-1.0f,between.y)*inv, level(0));
++    const float4 r = image.sample(linear, float2(base.x+2.0f,between.y)*inv, level(0));
++    const float4 u = image.sample(linear, float2(between.x,base.y-1.0f)*inv, level(0));
++    const float4 v = image.sample(linear, float2(between.x,base.y+2.0f)*inv, level(0));
++    const float4 core = mix(mix(a,b,hiUnit.x),mix(c,d,hiUnit.x),hiUnit.y);
++    // Normalize each axis independently so that the orthogonal phase
++    // cannot modulate the brightness of a horizontal or vertical line.
++    const float4 result = core * (1.0f + bulge.x + bulge.y)
++                        + l*neg.x + r*pos.x + u*neg.y + v*pos.y;
++    return clamp(result, min(min(a,b),min(c,d)), max(max(a,b),max(c,d)));
++}
++
+ constexpr sampler s(coord::normalized);
++constexpr sampler present_fallback_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+ constexpr sampler gamma_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
+
+ struct DXMTPresentMetadata {
+@@ -334,7 +375,8 @@
+   } else {
+     output = present_backbuffer_size_matched
+       ? source.read(uint2(input.position.xy))
+-      : source.sample(s, input.uv);
++      : present_reconstruct ? dxmt_reconstruct(source, input.uv)
++      : present_linear ? source.sample(present_fallback_sampler, input.uv) : source.sample(s, input.uv);
+   }
+   float3 output_rgb = output.xyz;
+   if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {
+--- a/src/dxmt/dxmt_command_constants.hpp
++++ b/src/dxmt/dxmt_command_constants.hpp
+@@ -17,5 +17,7 @@
+ constexpr CONSTANT auto kPresentFCIndex_WithHDRMetadata = 0x102;
+ constexpr CONSTANT auto kPresentFCIndex_BackbufferIsMS = 0x104;
+ constexpr CONSTANT auto kPresentFCIndex_GammaEnabled = 0x105;
++constexpr CONSTANT auto kPresentFCIndex_Reconstruct = 0x106;
++constexpr CONSTANT auto kPresentFCIndex_Linear = 0x107;
+
+ } // namespace dxmt
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -18,7 +18,8 @@
+   layer_props_.opaque = true;
+   layer_props_.display_sync_enabled = false;
+   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+-  layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
++  base_contents_scale_ = layer_props_.contents_scale * scale_factor;
++  layer_props_.contents_scale = base_contents_scale_;
+
+   WMTTextureInfo texture_info;
+   texture_info.type = WMTTextureType2D;
+@@ -36,9 +37,13 @@
+
+ bool
+ Presenter::changeLayerProperties(
+-    WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
++    WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count,
++    bool reconstruct
+ ) {
+   bool should_invalidated = colorspace_ != colorspace;
++  should_invalidated |= reconstruct_ != reconstruct;
++  reconstruct_ = reconstruct;
++  layer_props_.contents_scale = reconstruct ? 2.0 : base_contents_scale_;
+   should_invalidated |= source_format_ != format;
+   source_format_ = format;
+   should_invalidated |= sample_count_ != sample_count;
+@@ -162,14 +167,15 @@
+   WMT::InitializeRenderPassInfo(info);
+   info.colors[0].load_action = WMTLoadActionDontCare;
+   info.colors[0].store_action = WMTStoreActionStore;
+-  info.colors[0].texture = drawable.texture();
++  auto output = drawable.texture();
++  info.colors[0].texture = output;
+   auto encoder = cmdbuf.renderCommandEncoder(info);
+   wait_fences(encoder);
+   encoder.setFragmentTexture(backbuffer, 0);
+   encoder.setFragmentTexture(gamma_lut_texture_, 1);
+
+-  double width = layer_props_.drawable_width;
+-  double height = layer_props_.drawable_height;
++  double width = reconstruct_ ? output.width() : layer_props_.drawable_width;
++  double height = reconstruct_ ? output.height() : layer_props_.drawable_height;
+
+   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+   if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
+@@ -192,7 +198,7 @@
+   auto library = lib_.getLibrary();
+
+   uint32_t true_data = true, false_data = false;
+-  WMTFunctionConstant constants[6];
++  WMTFunctionConstant constants[8];
+   constants[0].data.set(&true_data);
+   constants[0].type = WMTDataTypeBool;
+   constants[0].index = kPresentFCIndex_BackbufferSizeMatched;
+@@ -211,6 +217,13 @@
+   constants[5].data.set(gamma_enable ? &true_data : &false_data);
+   constants[5].type  = WMTDataTypeBool;
+   constants[5].index = kPresentFCIndex_GammaEnabled;
++  constants[6].data.set(reconstruct_ && !is_ms && !is_pq && !with_hdr_metadata &&
++                       !(display_setting_version_ && WMT_COLORSPACE_IS_HDR(display_colorspace_)) ? &true_data : &false_data);
++  constants[6].type = WMTDataTypeBool;
++  constants[6].index = kPresentFCIndex_Reconstruct;
++  constants[7].data.set(reconstruct_ ? &true_data : &false_data);
++  constants[7].type = WMTDataTypeBool;
++  constants[7].index = kPresentFCIndex_Linear;
+
+   WMT::Reference<WMT::Error> error;
+   auto vs_present_quad = library.newFunction("vs_present_quad");
+@@ -227,7 +240,18 @@
+     present_pipeline.fragment_function = fs_present_quad;
+     present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
+     present_pipeline.fragment_function = fs_present_quad_scaled;
+-    present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
++    present_scale_ = fs_present_quad_scaled ? device_.newRenderPipelineState(present_pipeline, error)
++                                            : WMT::Reference<WMT::RenderPipelineState>{};
++    if (reconstruct_ && !present_scale_) {
++      // A driver may support the original present shader but reject the
++      // optional specialization. Retain the correctly sized linear blit.
++      constants[6].data.set(&false_data);
++      auto linear = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
++      if (linear) {
++        present_pipeline.fragment_function = linear;
++        present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
++      }
++    }
+   }
+ }
+
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -30,7 +30,8 @@
+   );
+
+   bool changeLayerProperties(
+-      WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
++      WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count,
++      bool reconstruct = false
+   );
+
+   bool changeLayerColorSpace(WMTColorSpace colorspace);
+@@ -77,6 +78,8 @@
+   WMT::Device device_;
+   WMT::MetalLayer layer_;
+   InternalCommandLibrary &lib_;
++  double base_contents_scale_ = 1.0;
++  bool reconstruct_ = false;
+   WMTLayerProps layer_props_;
+   uint32_t sample_count_;
+   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -26,6 +26,7 @@
+ #include "log/log.hpp"
+ #include "wsi_window.hpp"
+ #include "util_hotpatch.h"
++#include "util_env.hpp"
+ #include "config/config.hpp"
+ #include <cfloat>
+
+@@ -141,7 +142,7 @@
+   Rc<Presenter> presenter;
+   uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+-  float scale_factor = 1.0;
++  unsigned grid_ = 0;
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+@@ -180,7 +181,19 @@
+       abort();
+     }
+
+-    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
++    // Wine uses n/47 guest pixels per point on the private 2x display.
++    if (env::getEnvVar("DXMT_LAB_EDGE") == "1") {
++      const auto grid = env::getEnvVar("POE_WINE_PIXEL_GRID");
++      if (grid.size() == 5 && grid.compare(2, 3, "/47") == 0 &&
++          grid[0] >= '6' && grid[0] <= '9' && grid[1] >= '0' && grid[1] <= '9') {
++        const unsigned n = (grid[0] - '0') * 10 + grid[1] - '0';
++        if (n >= 68 && n <= 90) {
++          grid_ = n;
++          Logger::info(str::format("LABGRID ", grid_, " 47"));
++        }
++      }
++    }
++    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, 1.0f, desc_.SampleDesc.Count));
+
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+@@ -590,9 +603,19 @@
+         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
+         LayerSupportEDR()
+     );
++    const bool scaled = grid_ && desc_.Width == grid_ * 32 && desc_.Height == grid_ * 18 &&
++        desc_.SampleDesc.Count == 1 &&
++        (desc_.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM) &&
++        colorspace_ == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
++    const auto dimension = [&](uint32_t n) -> double {
++      return scaled ? double(n * 94 / grid_) : double(n);
++    };
++    if (scaled)
++      Logger::info(str::format("LABSIZE ", desc_.Width, " ", desc_.Height, " ",
++                               unsigned(dimension(desc_.Width)), " ", unsigned(dimension(desc_.Height))));
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space, dimension(desc_.Width),
++            dimension(desc_.Height), desc_.SampleDesc.Count, scaled
+         )) {
+       // TODO(d3d12): flush command queue
+     }
+@@ -717,7 +740,7 @@
+     HRESULT hr = S_OK;
+     if (desc_.Width == 0 || desc_.Height == 0)
+       hr = DXGI_STATUS_OCCLUDED;
+-    if (PresentFlags & DXGI_PRESENT_TEST)
++    if ((grid_ && hr == DXGI_STATUS_OCCLUDED) || (PresentFlags & DXGI_PRESENT_TEST))
+       return hr;
+
+     double vsync_duration = std::max(
+@@ -854,6 +877,11 @@
+
+   HRESULT STDMETHODCALLTYPE
+   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
++    if (grid_) {
++      colorspace_ = ColorSpace;
++      ApplyLayerProps();
++      return S_OK;
++    }
+     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+     if (presenter->changeLayerColorSpace(target_color_space)) {
+       // TODO(d3d12): flush command queue

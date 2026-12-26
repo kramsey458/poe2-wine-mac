@@ -26,7 +26,7 @@ WINDOWS_PATCHES = (
     "04-recovery", "05-command-memory", "06-queue-order", "07-frame-cost",
     "08-merge-clears", "09-bind-targets", "10-dispatch-groups",
     "11-output-reflection", "12-resident-attachments", "13-small-filters", "14-vertex-lead", "15-heap-lead",
-    "16-filter-grid",
+    "16-filter-grid", "35-reconstruct",
 )
 SOURCE_PATCHES = (
     "20-air-source", "21-dxil-join", "22-dxil-texture-and-discard",
@@ -156,19 +156,22 @@ def runtime_msl(source, bundled_bridge):
     replace("src/dxmt/meson.build", script[start:stop], "dxmt_shaders_header = files('dxmt_command.h')\n\n")
 
 
-def build(out, wine, jobs, llvm):
+def build(out, wine, jobs, llvm, companion=False):
     source, obj = out / "experiment", out / "obj"
     subprocess.run(["meson", "setup", obj, source, "--cross-file", source / "build-win64.txt",
                     "--prefix", out / "install", "--buildtype=release", "--wrap-mode=nodownload",
                     f"-Dwine_build_path={wine}", "-Dwine_builtin_dll=true", "-Denable_d3d12=true",
                     "-Db_ndebug=true", *([f"-Dnative_llvm_path={llvm}"] if llvm else [])], check=True, cwd=out)
-    targets = [f"src/{dll}/{dll}.dll" for dll in DLLS]
+    modules = DLLS + ("d3d11",) if companion else DLLS
+    targets = [f"src/{dll}/{dll}.dll" for dll in modules]
     bridge = "src/winemetal/unix/winemetal.so"
     subprocess.run(["ninja", "-C", obj, "-j", str(jobs), *(t + ".postproc" for t in targets),
                     *([bridge] if llvm else [])],
                    check=True, cwd=out)
     for target in targets:
         regular(obj / target)
+        with (obj / target).open("rb") as dll:
+            require(b"Wine builtin DLL\0" in dll.read(128), f"Wine postprocessing missing for {target}")
         print(obj / target)
     if llvm:
         regular(obj / bridge)
@@ -189,6 +192,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New directory to create")
     parser.add_argument("--patch", type=Path, action="append", default=[], help="Reviewed text diff, repeat in order")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--companion", action="store_true", help="Also build the matching Wine D3D11 DLL for companion apps")
     parser.add_argument("--prepare-only", action="store_true", help="Skip Meson and Ninja")
     args = parser.parse_args()
     require(args.jobs > 0, "Use a positive job count")
@@ -224,7 +228,7 @@ def main():
         (out / "winemetal.so").write_bytes(bridge)
     print("Prepared", out, flush=True)
     if not args.prepare_only:
-        build(out, wine, args.jobs, llvm)
+        build(out, wine, args.jobs, llvm, args.companion)
 
 
 if __name__ == "__main__":

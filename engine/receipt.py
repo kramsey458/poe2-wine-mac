@@ -7,7 +7,8 @@ import os
 import plistlib
 import subprocess
 
-from assemble import CACHE_TREE, DISPLAY_TREE, POE_TREE, QUEUE_TREE, READERS_TREE, REPLY_TREE, SPACE_TREE, VERSION, require
+from assemble import (CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE, QUEUE_TREE, READERS_TREE,
+                      REPLY_TREE, SPACE_TREE, VERSION, require)
 
 RELEASE = "0.6.2"
 HOST_TREES = (POE_TREE, REPLY_TREE, QUEUE_TREE, READERS_TREE, SPACE_TREE)
@@ -37,7 +38,7 @@ def manifest(engine, tree=POE_TREE):
     if wow:
         files += ["lib/wine/i386-windows/ntdll.dll", "lib/wine/x86_64-windows/wow64cpu.dll"]
     # Installed 0.1 and 0.2 launchers still pin the original file list for rollback.
-    if tree in HOST_TREES:
+    if tree in HOST_TREES or tree == LAB_GRID_TREE:
         files += [GAME_APP + "/Contents/Info.plist", GAME_APP + "/Contents/MacOS/wine",
                   "lib/wine/x86_64-unix/dnsapi.so", "lib/wine/x86_64-windows/dnsapi.dll"]
         if wow:
@@ -47,30 +48,34 @@ def manifest(engine, tree=POE_TREE):
         path = engine / relative
         require(path.is_file() and path.resolve() == path, "Missing Wine file " + relative)
         results[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-    if tree in HOST_TREES:
+    if tree in HOST_TREES or tree == LAB_GRID_TREE:
         verify_host(engine / GAME_APP)
     return dict(wine=VERSION, tree=tree, wow64=wow, files=results)
 
 
-def record(engine, source):
+def record(engine, source, *, lab_grid=False):
     # This records a local build. It is not a signature for untrusted downloads.
     env = dict(PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
     git = ["/usr/bin/git", "-C", source]
     actual = subprocess.check_output([*git, "write-tree"], text=True, env=env).strip()
-    require(actual == POE_TREE, "Incorrect Wine source snapshot")
+    require(actual == (LAB_GRID_TREE if lab_grid else POE_TREE), "Incorrect Wine source snapshot")
     subprocess.run([*git, "diff", "--quiet"], env=env, check=True)
-    data = manifest(engine)
+    data = manifest(engine, actual)
     with (engine / NAME).open("x") as fp:
         json.dump(data, fp, indent=2, sort_keys=True)
         fp.write("\n")
 
 
-def verify_build(engine, *, installed=False):
+def verify_build(engine, *, installed=False, lab_grid=False):
     path = engine / NAME
     require(path.is_file() and path.resolve() == path and path.stat().st_size < 8192,
             "Missing source build receipt. Build the engine using engine/build.py.")
     data = json.loads(path.read_bytes())
-    allowed = HOST_TREES + (CACHE_TREE, DISPLAY_TREE) if installed else (POE_TREE,)
+    # A lab build must never be promoted by a normal setup or rollback.
+    require(not (lab_grid and installed), "A lab engine cannot be installed by the release launcher.")
+    allowed = (LAB_GRID_TREE,) if lab_grid else (POE_TREE,)
+    if installed:
+        allowed = HOST_TREES + (CACHE_TREE, DISPLAY_TREE)
     require(isinstance(data, dict) and data.get("tree") in allowed
             and data == manifest(engine, data["tree"]), "This Wine build does not match a supported engine.")
     return data
