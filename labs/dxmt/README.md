@@ -45,7 +45,7 @@ Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive 
 
 The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
 
-An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. Both experiments default to off.
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
 
 ## Concurrent dispatch in 0.3.0
 

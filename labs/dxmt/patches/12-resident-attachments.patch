@@ -333,7 +333,7 @@
 +        desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.SampleDesc.Count == 1 &&
 +        desc_.DepthOrArraySize == 1 && desc_.Flags == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
 +      switch (desc_.Format) {
-+      case DXGI_FORMAT_R11G11B10_FLOAT:
++      // R11G11B10_FLOAT needs the original layout to preserve NaN bits on copies.
 +      case DXGI_FORMAT_R16G16B16A16_FLOAT:
 +      case DXGI_FORMAT_R8G8B8A8_UNORM:
 +      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:

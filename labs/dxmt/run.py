@@ -23,7 +23,7 @@ DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch", "dispatch")
 LEAD_CASES = ("lead", "lead-tiles")
-SOURCE_CASES = ("tiles", "filters", *LEAD_CASES)
+SOURCE_CASES = ("tiles", "filters", "color-copy", *LEAD_CASES)
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     "clears": "clear_cases.c", "tiles": "clear_cases.c", "filters": "clear_cases.c",
@@ -31,6 +31,7 @@ SOURCES = {
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
+    "color-copy": "color-copy.cpp",
 }
 
 
@@ -205,6 +206,12 @@ def make_dxil(case, src, drive, env):
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case == "color-copy":
+        expected = "PASS color-copy formats=9 pixels=589824"
+        require(text.splitlines().count(expected) == 1, f"Missing color-copy verdict in {log}")
+        rows, _ = report.parse(log)
+        require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete color copy in {log}")
+        return expected
     if case in LEAD_CASES:
         expected = "PASS dependency modes=4 batches=8 submissions=120 frames=48 images=144 checked=8810064 failed_batches=0"
         require(text.splitlines().count(expected) == 1, f"Missing dependency verdict in {log}")
@@ -368,6 +375,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            if case == "color-copy":
+                probe_env = dict(env, DXMT_LAB_COLOR="1")
             if case in LEAD_CASES:
                 probe_env = dict(env, DXMT_LAB_LEAD="1")
                 if case == "lead-tiles":

@@ -40,6 +40,11 @@ eligible encoders and exactly four joins. Depth, array and multi-target
 workloads retain the default tile size. On older hardware leave this optional
 probe out. The driver keeps the default tile size there.
 
+With the source-built bridge, `--case color-copy` enables `DXMT_LAB_COLOR`
+and round-trips arbitrary bits through nine render-target formats. It checks
+589,824 pixels without a draw, including packed HDR NaNs and every 16-bit
+value at each half-float lane.
+
 On Apple GPU family 9 and newer, use `--case lead --case lead-tiles` with
 the source-built bridge digest. Both cases enable `DXMT_LAB_LEAD=1`. The
 second also enables render-pass sharing. A writer draws a changing pattern
