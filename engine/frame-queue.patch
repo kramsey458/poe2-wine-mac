@@ -1,0 +1,738 @@
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -19,6 +19,7 @@
+  */
+
+ #import <AppKit/AppKit.h>
++#import <os/lock.h>
+
+ #include "macdrv_cocoa.h"
+
+@@ -42,8 +43,12 @@
+ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+ {
+     CFRunLoopSourceRef requestSource;
+-    NSMutableArray* requests;
+-    dispatch_queue_t requestsManipQueue;
++    os_unfair_lock requestLock;
++    dispatch_block_t requestRing[64];
++    unsigned int requestHead, requestCount;
++    NSMutableArray* requestOverflow;
++    uint64_t requestEpoch;
++    BOOL requestSignaled;
+
+     NSMutableArray* eventQueues;
+     NSLock*         eventQueuesLock;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -183,8 +183,8 @@
+             CFRunLoopAddSource(CFRunLoopGetMain(), requestSource, kCFRunLoopCommonModes);
+             CFRunLoopAddSource(CFRunLoopGetMain(), requestSource, (CFStringRef)WineAppWaitQueryResponseMode);
+
+-            requests =  [[NSMutableArray alloc] init];
+-            requestsManipQueue = dispatch_queue_create("org.winehq.WineAppRequestManipQueue", NULL);
++            requestLock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
++            requestOverflow = [[NSMutableArray alloc] init];
+
+             eventQueues = [[NSMutableArray alloc] init];
+             eventQueuesLock = [[NSLock alloc] init];
+@@ -196,7 +196,7 @@
+
+             windowsBeingDragged = [[NSMutableSet alloc] init];
+
+-            if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
++            if (!requestOverflow || !eventQueues || !eventQueuesLock ||
+                 !keyWindows || !originalDisplayModes || !latentDisplayModes)
+             {
+                 [self release];
+@@ -227,8 +227,13 @@
+         [keyWindows release];
+         [eventQueues release];
+         [eventQueuesLock release];
+-        if (requestsManipQueue) dispatch_release(requestsManipQueue);
+-        [requests release];
++        while (requestCount)
++        {
++            [requestRing[requestHead] release];
++            requestHead = (requestHead + 1) % ARRAY_SIZE(requestRing);
++            requestCount--;
++        }
++        [requestOverflow release];
+         if (requestSource)
+         {
+             CFRunLoopSourceInvalidate(requestSource);
+@@ -425,6 +430,7 @@
+     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents
+     {
+         PerformRequest(NULL);
++        if (*done) return TRUE;
+
+         do
+         {
+@@ -824,6 +830,7 @@
+
+     - (void) activeSpaceDidChange
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("\n");
+         [self updateFullscreenWindows];
+         [self adjustWindowLevels];
+@@ -2617,8 +2624,8 @@
+ /***********************************************************************
+  *              PerformRequest
+  *
+- * Run-loop-source perform callback.  Pull request blocks from the
+- * array of queued requests and invoke them.
++ * Run-loop-source perform callback. Transfer one retained block at a
++ * time, so a nested Wine query can continue draining the same FIFO.
+  */
+ static void PerformRequest(void *info)
+ {
+@@ -2626,27 +2633,44 @@
+ {
+     WineApplicationController* controller = [WineApplicationController sharedController];
+
++    BOOL entering = YES;
+     for (;;)
+     {
+         @autoreleasepool
+         {
+-            __block dispatch_block_t block;
+-
+-            dispatch_sync(controller->requestsManipQueue, ^{
+-                if ([controller->requests count])
++            dispatch_block_t block = nil;
++            os_unfair_lock_lock(&controller->requestLock);
++            /* An arrival during a callback may have to wake a nested loop. */
++            if (entering)
++            {
++                controller->requestEpoch++;
++                controller->requestSignaled = NO;
++                entering = NO;
++            }
++            if (controller->requestCount)
++            {
++                unsigned int head = controller->requestHead;
++                block = controller->requestRing[head];
++                controller->requestHead = (head + 1) % ARRAY_SIZE(controller->requestRing);
++                if (controller->requestCount == ARRAY_SIZE(controller->requestRing) &&
++                    [controller->requestOverflow count])
+                 {
+-                    block = (dispatch_block_t)[controller->requests[0] retain];
+-                    [controller->requests removeObjectAtIndex:0];
++                    controller->requestRing[head] = [controller->requestOverflow[0] retain];
++                    [controller->requestOverflow removeObjectAtIndex:0];
+                 }
+                 else
+-                    block = nil;
+-            });
++                {
++                    controller->requestRing[head] = nil;
++                    controller->requestCount--;
++                }
++            }
++            os_unfair_lock_unlock(&controller->requestLock);
+
+             if (!block)
+                 break;
+
+-            block();
+-            [block release];
++            @try { block(); }
++            @finally { [block release]; }
+         }
+     }
+ }
+@@ -2662,12 +2686,37 @@
+     WineApplicationController* controller = [WineApplicationController sharedController];
+
+     block = [block copy];
+-    dispatch_sync(controller->requestsManipQueue, ^{
+-        [controller->requests addObject:block];
+-    });
+-    [block release];
+-    CFRunLoopSourceSignal(controller->requestSource);
+-    CFRunLoopWakeUp(CFRunLoopGetMain());
++    if (!block) return;
++    os_unfair_lock_lock(&controller->requestLock);
++    uint64_t epoch = controller->requestEpoch;
++    BOOL wake = !controller->requestSignaled;
++    if (controller->requestCount < ARRAY_SIZE(controller->requestRing))
++    {
++        unsigned int index = (controller->requestHead + controller->requestCount++) %
++                             ARRAY_SIZE(controller->requestRing);
++        controller->requestRing[index] = block;
++        os_unfair_lock_unlock(&controller->requestLock);
++    }
++    else
++    {
++        @try { [controller->requestOverflow addObject:block]; }
++        @finally
++        {
++            os_unfair_lock_unlock(&controller->requestLock);
++            [block release];
++        }
++    }
++    if (wake)
++    {
++        CFRunLoopSourceSignal(controller->requestSource);
++        CFRunLoopWakeUp(CFRunLoopGetMain());
++        /* Only a completed wake may cover later requests. If this producer
++         * stalls, another producer can still signal. A callback invalidates
++         * this wake even if it ran before we reacquired the lock. */
++        os_unfair_lock_lock(&controller->requestLock);
++        if (controller->requestEpoch == epoch) controller->requestSignaled = YES;
++        os_unfair_lock_unlock(&controller->requestLock);
++    }
+ }
+
+ @end
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -99,6 +99,14 @@
+
+
+ @implementation WineEventQueue
++{
++    /* The queue owns both nonblocking pipe ends. Only the owner reads it.
++     * The server watches a duplicate descriptor but never consumes a byte. */
++    int pipeReady;
++    BOOL privateReplies;
++    BOOL mayExpire;
++    macdrv_event_mask pendingTypes;
++}
+
+     - (id) init
+     {
+@@ -156,6 +164,15 @@
+                 [self release];
+                 return nil;
+             }
++
++            /* A synchronous AppKit reply is local to the requesting thread.
++             * Do not wake wineserver or manufacture QS_DRIVER work for it. */
++            EV_SET(&kev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
++            do
++            {
++                rc = kevent(kq, &kev, 1, NULL, 0, NULL);
++            } while (rc == -1 && errno == EINTR);
++            privateReplies = rc == 0;
+         }
+         return self;
+     }
+@@ -182,32 +199,65 @@
+         [super dealloc];
+     }
+
+-    - (void) signalEventAvailable
++    /* Called with eventsLock held. Keep one level-triggered token, even
++     * when many WindowServer events arrive during a single Wine dispatch. */
++    - (void) signalEventLocked
+     {
+         char junk = 1;
+         int rc;
+
++        if (__atomic_load_n(&pipeReady, __ATOMIC_RELAXED)) return;
++        /* A reader woken by write() must already see the notification.
++         * It takes eventsLock before consuming the token. */
++        __atomic_store_n(&pipeReady, 1, __ATOMIC_RELEASE);
+         do
+         {
+             rc = write(fds[1], &junk, 1);
+         } while (rc < 0 && errno == EINTR);
+
+         if (rc < 0 && errno != EAGAIN)
++        {
++            __atomic_store_n(&pipeReady, 0, __ATOMIC_RELEASE);
+             ERR("%s: got error writing to event queue signaling pipe: %s\n", debugstr_cf(self), strerror(errno));
++        }
++    }
++
++    - (void) wakeReply
++    {
++        if (privateReplies)
++        {
++            struct kevent kev;
++            int rc;
++            EV_SET(&kev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++            do
++            {
++                rc = kevent(kq, &kev, 1, NULL, 0, NULL);
++            } while (rc < 0 && errno == EINTR);
++            if (!rc) return;
++        }
++        [eventsLock lock];
++        [self signalEventLocked];
++        [eventsLock unlock];
+     }
+
+     - (void) postEventObject:(MacDrvEvent*)event
+     {
+         __block BOOL duplicate = NO;
++        macdrv_event *incoming = event->event;
++        BOOL geometry = incoming->type == CLIENT_SURFACE_PRESENTED && incoming->client_surface_presented.geometry_ticket;
+
+         [eventsLock lock];
+-        if ([events count])
+-        {
+-            macdrv_event *incoming = event->event;
+-            BOOL geometry = incoming->type == CLIENT_SURFACE_PRESENTED && incoming->client_surface_presented.geometry_ticket;
++        /* Normal input is neither replaceable nor shared for single delivery.
++         * Re-scanning the entire backlog on every such post is quadratic.
++         * A removal outside this method can only leave mayExpire too high. */
++        if (geometry || mayExpire)
++        {
++            __block BOOL limited = NO;
+             NSIndexSet *indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
+                 macdrv_event *current = ((MacDrvEvent*)obj)->event;
+-                if (current->deliver <= 0) return YES;
++                int remaining = __atomic_load_n(&current->deliver, __ATOMIC_RELAXED);
++                if (remaining <= 0) return YES;
++                if (remaining != INT_MAX) limited = YES;
+                 if (!geometry || current->type != CLIENT_SURFACE_PRESENTED || current->window != incoming->window ||
+                     !current->client_surface_presented.geometry_ticket ||
+                     current->client_surface_presented.metal_layer != incoming->client_surface_presented.metal_layer)
+@@ -221,11 +271,18 @@
+                 return NO;
+             }];
+             if ([indexes count]) [events removeObjectsAtIndexes:indexes];
+-        }
+-        if (!duplicate) [events addObject:event];
++            mayExpire = limited;
++        }
++        if (!duplicate)
++        {
++            [events addObject:event];
++            if (__atomic_load_n(&incoming->deliver, __ATOMIC_RELAXED) != INT_MAX) mayExpire = YES;
++            macdrv_event_mask types = __atomic_load_n(&pendingTypes, __ATOMIC_RELAXED);
++            macdrv_event_mask bit = event_mask_for_type(incoming->type);
++            if (!(types & bit)) __atomic_store_n(&pendingTypes, types | bit, __ATOMIC_RELEASE);
++        }
++        [self signalEventLocked];
+         [eventsLock unlock];
+-
+-        [self signalEventAvailable];
+     }
+
+     - (void) postEvent:(macdrv_event*)inEvent
+@@ -242,21 +299,30 @@
+         NSUInteger index;
+         MacDrvEvent* ret = nil;
+
+-        /* Clear the pipe which signals there are pending events. */
+-        do
+-        {
+-            rc = read(fds[0], buf, sizeof(buf));
+-        } while (rc > 0 || (rc < 0 && errno == EINTR));
+-        if (rc == 0 || (rc < 0 && errno != EAGAIN))
+-        {
+-            if (rc == 0)
+-                ERR("%s: event queue signaling pipe unexpectedly closed\n", debugstr_cf(self));
+-            else
++        macdrv_event_mask skipped = 0;
++        if (!__atomic_load_n(&pipeReady, __ATOMIC_ACQUIRE) &&
++            !(__atomic_load_n(&pendingTypes, __ATOMIC_ACQUIRE) & mask)) return nil;
++
++        [eventsLock lock];
++        if (__atomic_load_n(&pipeReady, __ATOMIC_RELAXED))
++        {
++            do
++            {
++                rc = read(fds[0], buf, sizeof(buf));
++            } while (rc == sizeof(buf) || (rc < 0 && errno == EINTR));
++            if (!rc || (rc < 0 && errno != EAGAIN))
++            {
++                [eventsLock unlock];
+                 ERR("%s: got error reading from event queue signaling pipe: %s\n", debugstr_cf(self), strerror(errno));
++                return nil;
++            }
++            __atomic_store_n(&pipeReady, 0, __ATOMIC_RELEASE);
++        }
++        if (!(__atomic_load_n(&pendingTypes, __ATOMIC_RELAXED) & mask))
++        {
++            [eventsLock unlock];
+             return nil;
+         }
+-
+-        [eventsLock lock];
+
+         index = 0;
+         while (index < [events count])
+@@ -267,7 +333,7 @@
+                 [[event retain] autorelease];
+                 [events removeObjectAtIndex:index];
+
+-                if (event->event->deliver == INT_MAX ||
++                if (__atomic_load_n(&event->event->deliver, __ATOMIC_RELAXED) == INT_MAX ||
+                     InterlockedDecrementNoFence(&event->event->deliver) >= 0)
+                 {
+                     ret = event;
+@@ -275,9 +341,16 @@
+                 }
+             }
+             else
++            {
++                skipped |= event_mask_for_type(event->event->type);
+                 index++;
+-        }
+-
++            }
++        }
++
++        /* Only clear bits after a complete traversal. A removed event can
++         * leave an extra bit until then, but a live event cannot be missed. */
++        if (!ret || ![events count])
++            __atomic_store_n(&pendingTypes, skipped, __ATOMIC_RELEASE);
+         [eventsLock unlock];
+         return ret;
+     }
+@@ -287,15 +360,22 @@
+     @autoreleasepool
+     {
+         NSIndexSet* indexes;
++        __block macdrv_event_mask kept = 0;
++        __block BOOL limited = NO;
+
+         [eventsLock lock];
+
+         indexes = [events indexesOfObjectsPassingTest:^BOOL(id obj, NSUInteger idx, BOOL *stop){
+             MacDrvEvent* event = obj;
+-            return block(event->event);
++            if (block(event->event)) return YES;
++            kept |= event_mask_for_type(event->event->type);
++            if (__atomic_load_n(&event->event->deliver, __ATOMIC_RELAXED) != INT_MAX) limited = YES;
++            return NO;
+         }];
+
+         [events removeObjectsAtIndexes:indexes];
++        mayExpire = limited;
++        __atomic_store_n(&pendingTypes, kept, __ATOMIC_RELEASE);
+
+         [eventsLock unlock];
+     }
+@@ -459,7 +539,8 @@
+     NSMutableDictionary* threadDict = [[NSThread currentThread] threadDictionary];
+     WineEventQueue* queue = threadDict[WineEventQueueThreadDictionaryKey];
+     dispatch_semaphore_t semaphore = NULL;
+-    __block BOOL finished;
++    enum { PENDING, WAITING, FINISHED };
++    __block int state = PENDING;
+
+     if (!queue)
+     {
+@@ -467,12 +548,13 @@
+         dispatch_retain(semaphore);
+     }
+
+-    finished = FALSE;
+     OnMainThreadAsync(^{
+         block();
+-        finished = TRUE;
+         if (queue)
+-            [queue signalEventAvailable];
++        {
++            if (__atomic_exchange_n(&state, FINISHED, __ATOMIC_ACQ_REL) == WAITING)
++                [queue wakeReply];
++        }
+         else
+         {
+             dispatch_semaphore_signal(semaphore);
+@@ -482,22 +564,34 @@
+
+     if (queue)
+     {
+-        while (!finished)
++        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != FINISHED)
+         {
+             @autoreleasepool
+             {
+                 MacDrvEvent* macDrvEvent;
+                 struct kevent kev;
+
+-                while (!finished &&
++                while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != FINISHED &&
+                        (macDrvEvent = [queue getEventMatchingMask:event_mask_for_type(QUERY_EVENT)]))
+                 {
+                     queue->event_handler(macDrvEvent->event);
+                 }
+
+-                if (!finished)
++                /* If the block ran before this point no signal is needed.
++                 * Otherwise a private kevent will wake this thread, including
++                 * when the reply races the actual wait. */
++                int expected = PENDING;
++                if (__atomic_compare_exchange_n(&state, &expected, WAITING, false,
++                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || expected == WAITING)
+                     kevent(queue->kq, NULL, 0, &kev, 1, NULL);
+             }
++        }
++        /* Query-only drains also consume notifications for ordinary events. */
++        if (__atomic_load_n(&queue->pendingTypes, __ATOMIC_ACQUIRE))
++        {
++            [queue->eventsLock lock];
++            if ([queue->events count]) [queue signalEventLocked];
++            [queue->eventsLock unlock];
+         }
+     }
+     else
+@@ -579,6 +673,8 @@
+ int macdrv_copy_event_from_queue(WineEventQueue *queue,
+         macdrv_event_mask mask, macdrv_event **event)
+ {
++    if (!queue || (!__atomic_load_n(&queue->pipeReady, __ATOMIC_ACQUIRE) &&
++        !(__atomic_load_n(&queue->pendingTypes, __ATOMIC_ACQUIRE) & mask))) return 0;
+ @autoreleasepool
+ {
+     MacDrvEvent* macDrvEvent = [queue getEventMatchingMask:mask];
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -100,6 +100,7 @@
+
+     - (NSInteger) minimumLevelForActive:(BOOL)active;
+     - (void) updateFullscreen;
++    - (void) windowDidDrawContent;
+
+     - (void) postKeyEvent:(NSEvent *)theEvent;
+     - (void) postBroughtForwardEvent;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -331,8 +331,6 @@
+     - (BOOL) becameEligibleParentOrChild;
+     - (void) becameIneligibleChild;
+
+-    - (void) windowDidDrawContent;
+-
+ @end
+
+
+@@ -391,6 +389,8 @@
+ WineMetalLayer *macdrv_game_layer(uint64_t token)
+ {
+     WineMetalView *view = [game_views objectForKey:@(token)];
++    if (![view.superview isKindOfClass:[WineContentView class]] ||
++        ![(WineContentView *)view.superview ownsMetalView:view]) return nil;
+     WineMetalLayer *layer = (WineMetalLayer *)view.layer;
+     return [layer isKindOfClass:[WineMetalLayer class]] && layer.poeID == token ?
+            [[layer retain] autorelease] : nil;
+@@ -653,16 +653,17 @@
+         _metalView = view;
+ #if defined(__x86_64__)
+         BOOL request = !game_space_requested && game_space_enabled();
+-        if ((cache_d3dmetal_geometry || request) && [view.layer isKindOfClass:[WineMetalLayer class]])
++        BOOL client = __atomic_load_n(&cache_d3dmetal_geometry, __ATOMIC_ACQUIRE);
++        if ((client || request) && [view.layer isKindOfClass:[WineMetalLayer class]])
+         {
+             if (!game_views) game_views = [[NSMapTable strongToWeakObjectsMapTable] retain];
+             view->registration = ++next_game_view;
+             [game_views setObject:view forKey:@(view->registration)];
+-            [(WineMetalLayer*)view.layer registerGameLayer:view->registration client:cache_d3dmetal_geometry];
++            [(WineMetalLayer*)view.layer registerGameLayer:view->registration client:client];
+             /* Retire the last client's queued presentation before the first
+              * drawable of its visible replacement, even if it starts slowly. */
+             WineWindow *window = (WineWindow *)view.window;
+-            if (cache_d3dmetal_geometry && [window isKindOfClass:[WineWindow class]] &&
++            if (client && [window isKindOfClass:[WineWindow class]] &&
+                 !window.closing && ![view isHiddenOrHasHiddenAncestor] &&
+                 (self == window.contentView || self.superview == window.contentView))
+                 window.presentingLayer = view->registration;
+@@ -1230,6 +1231,7 @@
+
+     - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
+     {
++        macdrv_metal_invalidate_geometry();
+         static const NSUInteger usedStyles = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                                              NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskBorderless |
+                                              NSWindowStyleMaskNonactivatingPanel;
+@@ -1895,6 +1897,7 @@
+
+     - (void) doOrderOut
+     {
++        macdrv_metal_invalidate_geometry();
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         BOOL wasVisible = [self isVisible];
+         BOOL wasOnActiveSpace = [self isOnActiveSpace];
+@@ -2713,7 +2716,7 @@
+         {
+             drawnSinceShown = YES;
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                [self checkTransparency];
++                if (self.drawnSinceShown && !self.closing) [self checkTransparency];
+             });
+         }
+     }
+@@ -2896,6 +2899,7 @@
+
+     - (void) applicationWillHide
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         savedVisibleState = [self isVisible];
+@@ -2903,6 +2907,7 @@
+
+     - (void) applicationDidUnhide
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         if ([self isVisible])
+@@ -3085,6 +3090,7 @@
+
+     - (void)windowDidMiniaturize:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         WineApplicationController* controller = [WineApplicationController sharedController];
+
+         TRACE("win %p/%p\n", self.hwnd, self);
+@@ -3107,6 +3113,7 @@
+
+     - (void)windowDidResignKey:(NSNotification *)notification
+     {
++        macdrv_metal_invalidate_geometry();
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         if (causing_becomeKeyWindow) return;
+@@ -4304,7 +4311,7 @@
+     WineContentView* view = (WineContentView*)v;
+
+     if ([view isKindOfClass:[WineContentView class]])
+-        return view->d3dmetal_client_surface;
++        return __atomic_load_n(&view->d3dmetal_client_surface, __ATOMIC_ACQUIRE);
+     return NULL;
+ }
+ void macdrv_set_view_d3dmetal_client_surface(macdrv_view v, void *client_surface, bool cache_geometry)
+@@ -4313,8 +4320,10 @@
+
+     if ([view isKindOfClass:[WineContentView class]])
+     {
+-        view->d3dmetal_client_surface = client_surface;
+-        view->cache_d3dmetal_geometry = cache_geometry;
++        /* Publish once before newMetalViewWithDevice:. The calling thread
++         * owns the Wine window lock here and cannot wait on AppKit. */
++        __atomic_store_n(&view->d3dmetal_client_surface, client_surface, __ATOMIC_RELEASE);
++        __atomic_store_n(&view->cache_d3dmetal_geometry, cache_geometry, __ATOMIC_RELEASE);
+         macdrv_metal_invalidate_geometry();
+     }
+ }
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -25,6 +25,7 @@
+ @interface WineMetalLayer : CAMetalLayer
+ {
+     BOOL _poeClient, _poeGeometry, _traceGeometry, _geometryPending, _tracedFormat;
++    unsigned int _stableRenewals;  /* Only the AppKit thread changes this. */
+     uint64_t _spaceSample;
+     uint64_t _poeID, _retryAfter;
+     uint64_t _ticket, _deadline, _requests, _reused, _traceID;
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -46,6 +46,21 @@
+ static uint64_t geometry_serial, accepted_serial;
+ static bool watch_geometry;
+
++/* Renew an unchanged, acknowledged full-screen layout at 125, 250, 500,
++ * 1000 and finally 2000 ms. Every drawable still checks the serial. A new
++ * surface, interrupted session or delayed reply runs the short path again. */
++static uint64_t geometry_period(unsigned int *renewals, uint64_t previous, uint64_t ticket,
++                                bool accepted, bool fullscreen, uint64_t now, uint64_t deadline)
++{
++    const uint64_t base = 125000000;
++    if (!fullscreen || !accepted || !previous || ticket != previous + 1 ||
++        now < deadline || now - deadline > base)
++        *renewals = 0;
++    else if (*renewals < 4)
++        ++*renewals;
++    return base << *renewals;
++}
++
+ void macdrv_metal_invalidate_geometry(void)
+ {
+     if (__atomic_load_n(&watch_geometry, __ATOMIC_ACQUIRE))
+@@ -200,24 +215,38 @@
+             void *client = macdrv_get_view_d3dmetal_client_surface((macdrv_view)view.superview);
+             if (!client) return;
+             WineWindow *window = (WineWindow *)view.window;
+-            if (_poeClient && (window.closing || (window.presentingLayer > _poeID &&
+-                [view isHiddenOrHasHiddenAncestor]))) return;
++            /* A late callback from a retiring layer must not displace the
++             * window's current swap chain. Creation already shows the client
++             * view independently of this optional geometry renewal. */
++            if (_poeClient && (window.closing || window.presentingLayer > _poeID ||
++                [view isHiddenOrHasHiddenAncestor] ||
++                (view.superview != window.contentView && view.superview.superview != window.contentView))) return;
+             macdrv_event *event = macdrv_create_event(CLIENT_SURFACE_PRESENTED, window);
+             event->client_surface_presented.client_surface = client;
+             event->client_surface_presented.geometry_ticket = 0;
+             if (_poeClient)
+             {
+-                uint64_t ticket = __atomic_load_n(&_ticket, __ATOMIC_ACQUIRE);
++                uint64_t previous = __atomic_load_n(&_ticket, __ATOMIC_ACQUIRE);
++                uint64_t ticket = previous;
++                bool accepted = ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE);
+                 /* Retry an unanswered event with the same serial. Issuing a
+                  * new one on every drawable can starve a slower Wine queue. */
+-                if (!ticket || ticket != __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE) ||
+-                    ticket == __atomic_load_n(&accepted_serial, __ATOMIC_ACQUIRE))
++                if (!ticket || accepted || ticket != __atomic_load_n(&geometry_serial, __ATOMIC_ACQUIRE))
+                     ticket = __atomic_add_fetch(&geometry_serial, 1, __ATOMIC_ACQ_REL);
++                bool visible = [window isVisible] && ![window isMiniaturized];
++                bool stable = _poeGeometry && visible && window.presentingLayer == _poeID &&
++                              (window.styleMask & NSWindowStyleMaskFullScreen) && [window isKeyWindow] &&
++                              ![window inLiveResize];
++                uint64_t period = geometry_period(&_stableRenewals, previous, ticket, accepted, stable, now,
++                                                 __atomic_load_n(&_deadline, __ATOMIC_RELAXED));
++                /* Ordering out makes the host transparent again. An existing
++                 * Metal view resumes without another newMetalViewWithDevice. */
+                 window.presentingLayer = _poeID;
++                if (visible && self.opaque) [window windowDidDrawContent];
+                 event->client_surface_presented.metal_layer = _poeID;
+                 event->client_surface_presented.geometry_ticket = ticket;
+                 __atomic_store_n(&_retryAfter, now + 32000000, __ATOMIC_RELAXED);
+-                __atomic_store_n(&_deadline, now + 125000000, __ATOMIC_RELAXED);
++                __atomic_store_n(&_deadline, now + period, __ATOMIC_RELAXED);
+                 __atomic_store_n(&_ticket, ticket, __ATOMIC_RELEASE);
+             }
+             else macdrv_metal_invalidate_geometry();
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -26,8 +26,6 @@
+
+ #include "config.h"
+ #include "macdrv.h"
+-
+-#include <poll.h>
+
+ WINE_DEFAULT_DEBUG_CHANNEL(event);
+
+@@ -370,13 +368,6 @@
+ }
+
+
+-static int check_fd_events( int fd, int events )
+-{
+-    struct pollfd pfd = {.fd = fd, .events = events};
+-    if (poll( &pfd, 1, 0 ) <= 0) return 0;
+-    return pfd.revents;
+-}
+-
+ /***********************************************************************
+  *              ProcessEvents   (MACDRV.@)
+  */
+@@ -405,5 +396,7 @@
+     }
+
+     if (count) TRACE("processed %d events\n", count);
+-    return mask == QS_ALLINPUT && !check_fd_events(macdrv_get_event_queue_fd(data->queue), POLLIN);
+-}
++    /* A complete drain rearms wineserver's level-triggered POLLIN. A post
++     * racing the return stays readable, including during the rearm itself. */
++    return mask == QS_ALLINPUT;
++}

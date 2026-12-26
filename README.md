@@ -1,6 +1,6 @@
 # PoE 2 Wine for Mac
 
-**0.5.0 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
+**0.6.0 · Source preview for Apple silicon.** Build an independent Wine 12 launcher for evaluating the standalone Windows version of Path of Exile 2 with DirectX 12. The launcher creates a separate Windows drive and a local Finder app. No CrossOver installation is required.
 
 This project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The source does not include a Windows client, an Apple graphics runtime or a prebuilt app.
 
@@ -21,6 +21,8 @@ Already running an earlier preview? Quit the game and open **Update.command** fr
 ## Scope of this preview
 
 The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official installer separately reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
+
+Version 0.6.0 reduces Wine's work during input bursts, synchronous window requests and steady full-screen rendering. The [driver measurements](docs/FrameQueue.md) cover queue operations under load. Game FPS still depends on the scene and the cost of rendering it.
 
 Version 0.5.0 lets a game enter its full-screen Space as soon as Metal displays a frame. A timer handles slow starts. This build also fixes a race when several threads read a growing cache file at once. The [concurrent file test](docs/FileViews.md#independent-check) reproduces the original failure without a game account.
 
@@ -71,7 +73,7 @@ Wine can avoid repeating work for a stable window. A layout becomes reusable onl
 
 | Per-process setting | Effect when set to 1 |
 | --- | --- |
-| `POE_WINE_SURFACE` | Reuse confirmed layout for the game window for at most 125 ms |
+| `POE_WINE_SURFACE` | Reuse a confirmed layout for 125 ms, rising to two seconds in stable foreground full screen |
 | `POE_WINE_WAITS` | Use the direct wait path |
 | `POE_WINE_FILE_RESERVE` | Support reserved file views that commit pages as the game cache grows |
 | `POE_WINE_TRACE` | Count Metal display intervals and report drawable timings |
