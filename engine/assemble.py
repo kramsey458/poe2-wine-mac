@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 BASE = "wine-11.23"
 VERSION = "wine-12.0-rc3"
@@ -59,6 +60,58 @@ def require(ok, message):
         raise SystemExit(message)
 
 
+# A slow but healthy transfer can use the full budget. A dropped connection
+# only loses bytes if the publisher cannot serve the remainder of that file.
+DOWNLOAD_SECONDS = 3600
+STALL_SECONDS = 120
+MAX_BYTES = 2 << 30
+
+
+def download(url, tmp, expected):
+    deadline = time.monotonic() + DOWNLOAD_SECONDS
+    reset, idle = False, 0
+    for attempt in range(12):
+        left = deadline - time.monotonic()
+        require(left > 0, "Source download timed out.")
+        saved = tmp.stat().st_size
+        require(saved < MAX_BYTES, "Source archive is too large.")
+        # Keep retries in one place. curl's automatic retries can discard
+        # partial output and restart the per-attempt time limit.
+        cmd = ["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--connect-timeout", "30",
+               "--max-time", str(max(1, int(left))), "--speed-limit", "1", "--speed-time", str(STALL_SECONDS),
+               "--max-filesize", str(MAX_BYTES - saved), "-w", "%{http_code}", "-o", tmp]
+        if saved:
+            cmd += ["-C", "-"]
+        try:
+            result = subprocess.run([*cmd, url], stdout=subprocess.PIPE, timeout=left)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("Source download timed out.") from None
+        status = result.stdout.strip()
+        code = result.returncode
+        size = tmp.stat().st_size
+        require(size <= MAX_BYTES, "Source archive is too large.")
+        if not code or status == b"416":
+            if digest(tmp) == expected:
+                return
+        if saved and (code in (0, 33) or status == b"416" or (status == b"200" and code == 63)):
+            # Ignored range, changed file, or corrupt splice. Try one clean
+            # start. A later interruption can still resume the clean copy.
+            require(not reset, "Source did not resume cleanly.")
+            reset, idle = True, 0
+            os.truncate(tmp, 0)
+        else:
+            require(code, "Source SHA-256 mismatch.")
+            if code == 22:
+                if status not in (b"408", b"429", b"500", b"502", b"503", b"504"):
+                    result.check_returncode()
+            elif code not in (5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92):
+                result.check_returncode()
+            idle = 0 if size > saved else idle + 1
+        pause = min(1 << max(0, idle - 1), 8)
+        require(idle < 4 and attempt < 11 and time.monotonic() + pause < deadline, "Source download interrupted.")
+        time.sleep(pause)
+
+
 def fetch(cache, name, url, expected, offline=False):
     # Several publishers reuse archive names across versions. A new digest must
     # never overwrite a valid earlier version in the same cache.
@@ -74,9 +127,7 @@ def fetch(cache, name, url, expected, offline=False):
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as file:
             tmp = Path(file.name)
         try:
-            subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
-                            "--max-time", "1200", "-o", tmp, url], check=True)
-            verify(tmp, expected)
+            download(url, tmp, expected)
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)
