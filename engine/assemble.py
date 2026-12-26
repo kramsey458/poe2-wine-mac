@@ -45,7 +45,8 @@ CACHE_TREE = "ecfb0dbb176e3e33565890d03a3eac7e906d65b1"
 DNS_TREE = "2298345258aa92b7a923d0229c3eefe4384924d2"
 SPACE_TREE = "552093d89434e35ecc0435b0b95804cf16b7de9b"
 READERS_TREE = "11f91bea0c6ba7b03cd64a13770048a73c431922"
-POE_TREE = "a6b5ec499d4311122d2470c4a8a0d1bc28cb089e"
+QUEUE_TREE = "a6b5ec499d4311122d2470c4a8a0d1bc28cb089e"
+POE_TREE = "6dbdcb236fef0b13c90a9bf9b1bd54f20d89ebe3"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:

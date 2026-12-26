@@ -10,6 +10,14 @@ A synchronous reply from AppKit wakes the requesting thread through its own kque
 
 Full-screen Metal layout checks back off from 125 ms to two seconds only after timely acknowledgements from an active window. Each drawable still checks the layout revision. Hiding a view, changing Space, moving the window or changing its scale interrupts reuse. The old engine remains eligible for rollback.
 
+## Recovery in 0.6.1
+
+A window callback can ask for input while Wine is still handling an earlier request. If it consumes the queue notification for a different event, the next key may wait until another event arrives. Wine now restores one outstanding wake when returning from a filtered dispatch and before answering a query that may itself pump messages. The query waiter can still block on its own reply.
+
+When the game creates a replacement Metal layer, an older frame may already be in the queue. Wine checks the window handle, layer identity and registered surface again under the window lock before it changes the view. A child window can change parents without taking ownership of the parent's full-screen Space. If the replacement disappears, a surviving layer can resume presenting.
+
+The driver fixtures reproduced three missed wakeups on 0.6.0 and retained one notification in each case on 0.6.1. The surface fixtures passed 24 of 24 cases, up from 11 of 24. They exercise the driver callbacks with stand-ins for the window system. A separate Windows application sent 256 requests through the built Wine driver and received 256 callbacks.
+
 ## Measurements
 
 One Apple M5 Pro run used the x86-64 driver methods under Rosetta and an intentionally stalled consumer. Time covers creating and posting events. It excludes draining the queue, the game's work and hardware input latency.
@@ -30,6 +38,8 @@ Run these from the repository root on the build Mac. Set `WINE_SRC` to the assem
 /usr/bin/python3 -IB tests/QueueCheck.py "$WINE_SRC"
 /usr/bin/python3 -IB tests/DriverReplyCheck.py "$WINE_SRC"
 /usr/bin/python3 -IB tests/FrameQueueCheck.py "$WINE_SRC"
+/usr/bin/python3 -IB tests/SurfaceOwnerCheck.py "$WINE_SRC"
+/usr/bin/python3 -IB tests/SurfacePostCheck.py "$WINE_SRC"
 ```
 
-For the baseline, use the latter two commands from this checkout with the 0.5.0 source tree. The checks cover competing senders, a suspended sender, FIFO overflow, query reentry, masked input, single-delivery events and missed confirmations.
+Use DriverReplyCheck and FrameQueueCheck with the 0.5.0 tree for the original throughput baseline. Use the 0.6.0 source tree to reproduce the missed notifications and surface races. The checks cover competing senders, a suspended sender, FIFO overflow, query reentry, masked input, single-delivery events and missed confirmations.

@@ -17,7 +17,8 @@ PROGRAM = r"""
 
 #define ERR(...) abort()
 #define InterlockedDecrementNoFence(v) __atomic_sub_fetch(v,1,__ATOMIC_RELAXED)
-enum { MOTION, CLIENT_SURFACE_PRESENTED, QUERY_EVENT };
+EVENT_TYPES
+enum { MOTION = STATUS_ITEM_MOUSE_MOVE };
 typedef uint64_t macdrv_event_mask;
 static inline uint64_t event_mask_for_type(int type) { return 1ull << type; }
 typedef struct {
@@ -68,6 +69,15 @@ INIT
 POST
 GET
 WAIT
+#if MODERN
+static macdrv_event *macdrv_retain_event(macdrv_event *event)
+{
+    macdrv_event *copy = malloc(sizeof(*copy));
+    *copy = *event;
+    return copy;
+}
+COPY_EVENT
+#endif
 - (int)bytes
 {
     int bytes = -1;
@@ -77,12 +87,60 @@ WAIT
 EXTRA
 @end
 
+#if MODERN
+/* Model wineserver's level-triggered rearm using the real driver's pipe.
+ * win32u polls after a full dispatch returns TRUE. Returning FALSE with
+ * QS_DRIVER set, or immediately reporting more blocked work, can spin. */
+typedef unsigned int DWORD;
+#define TRACE(...) ((void)0)
+enum { QS_KEY = 1, QS_POSTMESSAGE = 8, QS_PAINT = 32, QS_SENDMESSAGE = 64,
+       QS_HOTKEY = 128, QS_ALLINPUT = 0x1cff };
+static struct macdrv_thread_data {
+    WineEventQueue *queue;
+    const macdrv_event *current_event;
+} data;
+static struct macdrv_thread_data *macdrv_thread_data(void) { return &data; }
+static void macdrv_release_event(macdrv_event *event) { free(event); }
+static void macdrv_handle_event(const macdrv_event *event);
+DRIVER_PUMP
+static int nested, keys;
+static void macdrv_handle_event(const macdrv_event *event)
+{
+    assert(!data.current_event);
+    if (event->type == KEY_PRESS) { keys++; return; }
+    data.current_event = event;
+    assert(macdrv_ProcessEvents(QS_ALLINPUT));
+    assert([data.queue bytes] == 0);
+    nested++;
+    data.current_event = NULL;
+}
+
+static BOOL checkFilteredWake(WineEventQueue *q, int type, DWORD mask)
+{
+    data.queue = q;
+    nested = keys = 0;
+    [q postEventObject:item(type, 1)];
+    [q postEventObject:item(KEY_PRESS, 2)];
+    assert([q bytes] == 1);
+    assert(!macdrv_ProcessEvents(mask) && nested == 1 && keys == 0);
+    int wake = [q bytes];
+    assert(!macdrv_ProcessEvents(QS_PAINT));
+    int retained = [q bytes];
+    assert(macdrv_ProcessEvents(QS_ALLINPUT) && keys == 1 && [q bytes] == 0);
+    printf("nested mask=%u wake=%d retained=%d keys=%d\n", mask, wake, retained, keys);
+    return wake == 1 && retained == 1;
+}
+#endif
+
 static dispatch_semaphore_t reply;
 static unsigned int queries;
+static int duringQuery;
 static void answer(const macdrv_event *event)
 {
     assert(event->type == QUERY_EVENT);
     queries++;
+    WineEventQueue *q = [NSThread currentThread].threadDictionary[WineEventQueueThreadDictionaryKey];
+    duringQuery = [q bytes];
     dispatch_semaphore_signal(reply);
 }
 
@@ -163,6 +221,12 @@ int main(void)
         assert(queries == 1 && [q bytes] == 1);
         assert([q getEventMatchingMask:~0ull]->event->window == 77);
         assert(![q getEventMatchingMask:~0ull]);
+        #if MODERN
+        BOOL resize = checkFilteredWake(q, WINDOW_FRAME_CHANGED, QS_POSTMESSAGE);
+        BOOL focus = checkFilteredWake(q, WINDOW_BROUGHT_FORWARD, QS_SENDMESSAGE);
+        printf("wake during query=%d\n", duringQuery);
+        if (!resize || !focus || duringQuery != 1) return 2;
+        #endif
         FALLBACK
         [dict removeObjectForKey:WineEventQueueThreadDictionaryKey];
         [q release];
@@ -183,7 +247,13 @@ FALLBACK = r"""
 
 
 def check(root):
-    source = (root / "dlls/winemac.drv/cocoa_event.m").read_text()
+    driver = root / "dlls/winemac.drv"
+    source = (driver / "cocoa_event.m").read_text()
+    event = (driver / "event.c").read_text()
+    header = (driver / "macdrv_cocoa.h").read_text()
+    types = header.index("enum {", header.index("/* event */"))
+    mask = event.index("static macdrv_event_mask get_event_mask(")
+    pump = event.index("BOOL macdrv_ProcessEvents(")
 
     def between(start, stop):
         index = source.index(start)
@@ -191,6 +261,9 @@ def check(root):
 
     new = "EVFILT_USER" in source
     parts = dict(
+        EVENT_TYPES=header[types:header.index("};", types)+2],
+        DRIVER_PUMP=event[mask:event.index("\n}", mask)+2] + "\n" + event[pump:event.index("\n}", pump)+2],
+        COPY_EVENT=between("int macdrv_copy_event_from_queue(", "/*******"),
         INIT=between("@implementation WineEventQueue", "    - (void) dealloc"),
         POST=between("    - (void) signalEvent", "    - (void) postEvent:"),
         GET=between("    - (MacDrvEvent*) getEventMatchingMask:", "    - (void) discardEventsMatchingMask:"),
