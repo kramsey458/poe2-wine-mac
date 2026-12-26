@@ -1,12 +1,20 @@
 # PoE 2 Wine for Mac
 
-Build a Mac app that launches the standalone Windows version of Path of Exile 2 through Wine and DirectX 12. The app keeps its Windows drive and game settings separate. You can use it without CrossOver.
+**Run the standalone Windows version of Path of Exile 2 on Apple silicon without a CrossOver subscription.** Build Wine once, then launch the game from Finder. The app keeps its Windows drive and settings separate from your existing installation.
 
-**Source preview · 0.6.2 · Apple silicon**
+[Set up the launcher](#set-up-the-launcher) · [Give setup to a coding agent](#set-up-with-a-coding-agent) · [Explore the DX12 renderer](labs/dxmt/README.md)
 
-The [launcher](#set-up-the-launcher) uses Apple's evaluation environment. The [DXMT lab](labs/dxmt/README.md) is a separate experiment for developers working on the DirectX 12 to Metal renderer. You can run its offline graphics tests without downloading the game or the Apple kit.
+## Why use it?
+
+The launcher handles the parts you’d otherwise have to tune by hand. It sets up DirectX 12, fixes Wine issues that could prevent PoE 2 from saving shader caches, and can start your optional tools when you enter a zone. A [shorter frame queue](docs/Setup.md#display-and-timing) lets you trade some throughput for quicker feedback.
+
+**Launcher 0.6.2** uses Apple’s evaluation environment. Moving a network lookup out of startup cut the wait for the [first game log](https://github.com/kramsey458/poe2-wine-mac/releases/tag/v0.3.0) from **37–39 seconds to 4 seconds** on two warm starts on one Mac.
+
+**Experimental renderer** · In a stationary Clearfell scene on an M5 Pro, [starting geometry work earlier](labs/dxmt/README.md#texture-aware-vertex-scheduling-in-0130) raised displayed FPS from **70.1 to 72.5** at 3016 × 1702. A [separate build](labs/dxmt/Grid.md#local-observations) reached **101 FPS, or 99 with the map open**, with a 2432 × 1368 image scaled to 3008 × 1692 and reduced shadow detail. These figures cover the DXMT lab only. We haven’t measured busy fights or established a lead over CrossOver.
 
 ## Set up the launcher
+
+This source preview builds the app locally. You supply the game and Apple’s graphics runtime.
 
 ### 1. Get the prerequisites
 
@@ -133,7 +141,7 @@ The trace measures the interval from requesting and acquiring a drawable to pres
 
 ## Experimental DX12 renderer
 
-The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack. See the [offline probes](labs/dxmt/RUN.md) and [display reconstruction experiment](labs/dxmt/Grid.md). The setup and update commands above leave the launcher on Apple's graphics runtime.
+The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack. See the [offline probes](labs/dxmt/RUN.md) and [display reconstruction experiment](labs/dxmt/Grid.md). You can run the offline tests without downloading the game or Apple’s evaluation environment.
 
 ## Inputs and license
 
