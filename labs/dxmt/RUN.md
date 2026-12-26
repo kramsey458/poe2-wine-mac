@@ -59,6 +59,12 @@ eligible encoders and exactly four joins. Depth, array and multi-target
 workloads retain the default tile size. On older hardware leave this optional
 probe out. The driver keeps the default tile size there.
 
+Add `--case filters-mid --case filters-wide --case filters-limit` to check
+the larger grid. The first two cases render the same 377 × 212 image with
+the old and new policies. Each checks 2,397,720 pixels. The encoder count
+must go from zero to 18. The last case uses 385 × 226, which requires
+104 default tiles. It checks 2,610,300 pixels and requires zero selections.
+
 With the source-built bridge, `--case color-copy` enables `DXMT_LAB_COLOR`
 and round-trips arbitrary bits through nine render-target formats. It checks
 589,824 pixels without a draw, including packed HDR NaNs and every 16-bit

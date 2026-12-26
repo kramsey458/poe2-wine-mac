@@ -23,10 +23,17 @@ DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 DXC_CASES = ("dxil", "switch", "dispatch", "groups")
 LEAD_CASES = ("lead", "lead-tiles", "lead-heaps")
-SOURCE_CASES = ("tiles", "filters", "color-copy", "groups", *LEAD_CASES)
+# Target macro, tile policy, pixels per image, number of eligible passes.
+FILTERS = {
+    "filters": (1, "1", 188 * 106, 18),
+    "filters-mid": (2, "1", 377 * 212, 0),
+    "filters-wide": (2, "wide", 377 * 212, 18),
+    "filters-limit": (3, "wide", 385 * 226, 0),
+}
+SOURCE_CASES = ("tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES)
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
-    "clears": "clear_cases.c", "tiles": "clear_cases.c", "filters": "clear_cases.c",
+    **{name: "clear_cases.c" for name in ("clears", "tiles", *FILTERS)},
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
@@ -150,8 +157,8 @@ def compile_probe(case, src, drive, host):
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case == "passes":
         flags.append("-DDO_PASSES")
-    if case == "filters":
-        flags.append("-DFILTER_TARGET")
+    if case in FILTERS:
+        flags.append(f"-DFILTER_TARGET={FILTERS[case][0]}")
     if case == "lead-heaps":
         flags.append("-DTEST_PLACEMENT")
     if case == "dxil":
@@ -282,7 +289,8 @@ def evaluate(case, log, report):
     expected = {
         "draw": r"RESULT: PASS: all 5133232 pixels match exactly on DXMT",
         "clears": r"RESULT: PASS: clear_cases cases=10 executions=20 pixels=101910",
-        "filters": r"RESULT: PASS: clear_cases cases=10 executions=20 pixels=597840",
+        **{name: f"RESULT: PASS: clear_cases cases=10 executions=20 pixels={30 * size}"
+           for name, (_, _, size, _) in FILTERS.items()},
         "device4": r"PASS 0 unexpected results",
         "cast4": r"cast4 PASS checks=2094 objects=32 transfers=4 verified_bytes=16384",
         "list4": r"PASS list4 checks=188",
@@ -291,7 +299,7 @@ def evaluate(case, log, report):
     }
     verdict = re.findall("^" + expected["clears" if case == "tiles" else case] + "$", text, re.M)
     require(len(verdict) == 1, f"Missing or ambiguous {case} verdict in {log}")
-    if case in ("clears", "tiles", "filters"):
+    if case in ("clears", "tiles", *FILTERS):
         joined = case != "clears"
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "execute", "signal"] * 20,
@@ -300,14 +308,15 @@ def evaluate(case, log, report):
                  "mrt": 2, "depth": 2, "prepass": 1}
         require(re.findall(r"LABTILES (\d+)", text) == (["4"] if joined else []),
                 f"Unexpected number of render encoder joins in {log}")
-        require(re.findall(r"LABGRID (\d+)", text) == (["18"] if case == "filters" else []),
+        grid = [str(FILTERS[case][3])] if case in FILTERS else []
+        require(re.findall(r"LABGRID (\d+)", text) == grid,
                 f"Unexpected number of small-tile passes in {log}")
         for i, name in enumerate(cases):
             if name in ("siblings", "split", "acquire"):
                 count = 1 if joined and name != "split" else 2
                 require([rows[3 * (2 * i + n) + 1][1] for n in range(2)] == [count, count],
                         f"Wrong encoder count for {name} in {log}")
-        pixels = 19928 if case == "filters" else 3397
+        pixels = FILTERS[case][2] if case in FILTERS else 3397
         images = re.findall(rf"^(\w+) run=([12]) image=\S+ pixels={pixels} mismatched=0 guard_changed=0$",
                             text, re.M)
         require(images == [(name, run) for name, count in cases.items()
@@ -414,10 +423,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                     probe_env["DXMT_LAB_TILES"] = "1"
                 if case == "lead-heaps":
                     probe_env["DXMT_LAB_HEAP_LEAD"] = "1"
-            if case in ("tiles", "filters"):
+            if case in ("tiles", *FILTERS):
                 probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
-                if case == "filters":
-                    probe_env["DXMT_LAB_DISTRIBUTE"] = "1"
+                if case in FILTERS:
+                    probe_env["DXMT_LAB_DISTRIBUTE"] = FILTERS[case][1]
             command([env["WINELOADER"], "C:\\" + programs[case].name], drive, probe_env, log, 90)
             results[case] = evaluate(case, log, report)
             print(results[case], flush=True)

@@ -91,6 +91,14 @@ The translator classifies every draw in a render encoder before selecting the wa
 
 A prototype in Clearfell on an M5 Pro at 3016 × 1702 moved 37 of 124 render encoders per frame onto the earlier path. Metal displayed 63.07 FPS with the original waits and 65.46 FPS with the new waits, a difference of 0.58 ms per frame. The same launch kept render-pass sharing, concurrent compute and small tiles on. A separate shader experiment ran equally often on each side. We measured 16 blocks from presents 3,840 through 7,680, excluding the first 60 of each 240 and requiring 180 consecutive displayed intervals. An earlier 16-block window showed a 0.44 ms difference. These are display timings from one scene. The queue reported invalid GPU timestamps in these bins, so we excluded GPU durations. A later interruption was outside both windows.
 
+## Medium filters in 0.12.0
+
+`DXMT_LAB_DISTRIBUTE=wide` extends the small-filter policy to grids with up to 96 default tiles on Apple GPU family 9 or newer. For a 377 × 212 pass this gives the GPU 336 work units instead of 84. The image still contains 79,924 pixels. Depth, multisampling, array targets and other ineligible passes retain the driver default.
+
+To measure only the extension, use `wide-abba`. Every 240 presents the queue selects the original limit or the wider limit in an A, B, B, A sequence. The small filters stay enabled on both arms. The original `1` and `abba` choices keep the 32-tile limit. An unset variable keeps automatic Metal tiles for every pass.
+
+In one stationary Clearfell run at 3016 × 1702 on an M5 Pro, the median fragment time of one 377 × 212 filter fell from 0.359 to 0.232 ms. Whole-frame performance moved less. The original grid displayed 70.68 FPS and the extended grid displayed 70.90 FPS. The comparison used eight 180-frame intervals per policy, skipping the first 60 frames of each 240-frame block after 3,840 warmup frames. These are prototype observations from one view. The wider grid remains optional.
+
 ## Small filters in 0.5.0
 
 In a lab process with the source-built bridge, set `DXMT_LAB_DISTRIBUTE=1` to split some small render targets into 16 × 16 Metal tiles on Apple GPU family 9 and newer. This changes how the GPU divides the existing pixels among cores. It leaves the image size, shader math, samples and effects intact.

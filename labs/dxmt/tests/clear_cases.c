@@ -7,7 +7,11 @@
 
 enum test { SCISSOR, REPLACE_SLOT, SIBLINGS, SPLIT, ACQUIRE, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
 static const char *const test_name[] = {"scissor", "slot", "siblings", "split", "acquire", "array", "barrier", "mrt", "depth", "prepass"};
-#ifdef FILTER_TARGET
+#if FILTER_TARGET == 3
+enum { W = 385, H = 226, PITCH = 1792 };
+#elif FILTER_TARGET == 2
+enum { W = 377, H = 212, PITCH = 1536 };
+#elif FILTER_TARGET == 1
 enum { W = 188, H = 106, PITCH = 768 };
 #else
 enum { W = 79, H = 43, PITCH = 512 };
