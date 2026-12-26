@@ -5,8 +5,8 @@
 #include "dxmt_draw_test.c"
 #undef main
 
-enum test { SCISSOR, REPLACE_SLOT, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
-static const char *const test_name[] = {"scissor", "slot", "array", "barrier", "mrt", "depth", "prepass"};
+enum test { SCISSOR, REPLACE_SLOT, SIBLINGS, SPLIT, ARRAY_SLICE, BARRIER_COPY, MRT, DEPTH, PREPASS, TEST_COUNT };
+static const char *const test_name[] = {"scissor", "slot", "siblings", "split", "array", "barrier", "mrt", "depth", "prepass"};
 enum { W = 79, H = 43, PITCH = 512, STRIDE = H * PITCH + GUARD_BYTES, CAPACITY = 2 };
 enum { A, B, ALIAS_A, ALIAS_B, MUTABLE, SLICE0, SLICE1, VIEW_COUNT };
 enum shade { BLACK, BLUE, YELLOW, CYAN, RED, GREEN, COORDINATES };
@@ -18,7 +18,7 @@ static const D3D12_RANGE empty = {0,0}, whole = {0,CAPACITY * STRIDE};
 
 static ID3D12Device *dev;
 static ID3D12CommandAllocator *allocator;
-static ID3D12GraphicsCommandList *cmd;
+static ID3D12GraphicsCommandList *cmd, *prefix;
 static ID3D12Resource *a, *b, *array, *depth, *readback;
 static D3D12_CPU_DESCRIPTOR_HANDLE rtv[VIEW_COUNT], dsv;
 static ID3D12RootSignature *root;
@@ -157,6 +157,22 @@ static void record(enum test which)
         capture(a, 0, (struct image){"old-view", YELLOW, COORDINATES, YELLOW});
         capture(b, 0, (struct image){"new-view", BLUE, BLUE, COORDINATES});
         break;
+    case SIBLINGS:
+    case SPLIT:
+        clear(A, BLUE);
+        bind_one(A, FALSE);
+        draw(left);
+        check(ID3D12GraphicsCommandList_Close(cmd), "Close first sibling");
+        prefix = cmd;
+        begin(basic);
+        if (which == SPLIT) {
+            transition(cmd, a, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cmd, a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        bind_one(A, FALSE);
+        draw(right);
+        capture(a, 0, (struct image){"sibling-scissors", BLUE, COORDINATES, COORDINATES});
+        break;
     case ARRAY_SLICE:
         bind_one(SLICE1, FALSE);
         clear(SLICE0, RED);
@@ -262,7 +278,7 @@ int main(int argc, char **argv)
     if (argc > 1) {
         while (first < end && strcmp(argv[1], test_name[first])) ++first;
         if (argc != 2 || first == end)
-            finish(EXIT_API_FAILURE, "FAIL", "usage: clear_cases.exe [scissor|slot|array|barrier|mrt|depth|prepass]");
+            finish(EXIT_API_FAILURE, "FAIL", "usage: clear_cases.exe [scissor|slot|siblings|split|array|barrier|mrt|depth|prepass]");
         end = first + 1;
     }
     load_api(FALSE);
@@ -329,12 +345,19 @@ int main(int argc, char **argv)
             memset(map_buffer(&empty), SENTINEL_BYTE, whole.End);
             ID3D12Resource_Unmap(readback, 0, &whole);
             execute(queue, reset);
-            execute(queue, cmd);
+            if (prefix) {
+                ID3D12CommandList *lists[] = {(ID3D12CommandList *)prefix, (ID3D12CommandList *)cmd};
+                ID3D12CommandQueue_ExecuteCommandLists(queue, 2, lists);
+            } else execute(queue, cmd);
             await_gpu(dev, queue, fence, event, ++ticket);
             failed += verify(test_name[i], run);
             checked += image_count * W * H;
         }
         ID3D12GraphicsCommandList_Release(cmd);
+        if (prefix) {
+            ID3D12GraphicsCommandList_Release(prefix);
+            prefix = NULL;
+        }
     }
     CloseHandle(event);
     if (failed) finish(EXIT_WRONG_PIXELS, "FAIL", "%u wrong pixels or guard bytes", failed);

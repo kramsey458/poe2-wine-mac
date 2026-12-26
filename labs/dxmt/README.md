@@ -23,6 +23,14 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
 
+## Concurrent dispatch in 0.3.0
+
+Set `DXMT_LAB_COMPUTE=1` in an isolated test process to let the GPU schedule independent dispatches together on a direct queue. A resource barrier ends the group. Each such boundary orders both buffers and textures. The queue keeps its original inter-encoder fences. Generated and indirect commands keep the entire encoder serial. The default remains serial.
+
+`DXMT_LAB_COMPUTE=abba` alternates serial and parallel policies in 240-present blocks on the same queue, in A B B A order. Both arms include the same explicit barriers. With `DXMT_LAB_FRAMES=1`, each `LABWINDOW` record gives the number of previous presents and the selected policy (0 serial, 1 parallel). This is a queue policy. It does not imply that every encoder can run concurrently.
+
+In one stationary 3016 × 1702 Clearfell session, the instrumented development build displayed 59.17 FPS serial and 62.59 FPS parallel. The sample covered four complete cycles starting after 2,880 presents. We measured the last 180 display intervals per block using Metal presentation timestamps. All 16 blocks had complete display counts. The first 60 intervals of each block excluded the policy change and GPU counter sampling. These figures describe this scene only. They do not measure combat performance or a different renderer.
+
 ## Render pass changes in 0.2.0
 
 When a full clear immediately precedes a draw to the same attachment, the driver can ask Metal to clear the tiles at the start of the draw. This avoids a separate encoder, store and reload. It checks views, depth and stencil aspects, size, barriers and prepasses when closing each command list. It preserves the original recorded objects for allocator cleanup and repeated execution.

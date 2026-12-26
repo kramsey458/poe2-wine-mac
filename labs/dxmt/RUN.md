@@ -16,13 +16,20 @@ python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-out \
 ```
 
 Omit `--case` for draw, passes, clears, device4, cast4, list4, list4-entry, allocator
-and compute. A local, hash-checked DXC 1.10.2611 ZIP adds dxil. To run just
+and compute. A local, hash-checked DXC 1.10.2611 ZIP adds dxil and dispatch. To run just
 that case, use `--case dxil --dxc dxc_2026_11_26.zip`.
 
 The passes probe expects 1, 8, 1 and 1 render encoders for the four workloads.
-The clears probe checks 81,528 pixels plus guard regions across 14 executions.
-It covers scissor changes, descriptor replacement, array slices, a copy between
+The clears probe checks 95,116 pixels plus guard regions across 18 executions.
+It covers scissor changes, descriptor replacement, adjacent lists with and
+without a resource transition, array slices, a copy between
 passes, multiple color targets, reversed depth and a depth-only prepass.
+
+The dispatch probe enables concurrent compute for its own process. It checks
+1,584 dispatches across 16 submissions, compares 4,353,024 results with an
+integer CPU reference and checks guard bytes on every run. It requires 16
+concurrent encoders and alternates global UAV barriers, resource UAV barriers
+and pairs of transitions. Run it with `--case dispatch --dxc dxc_2026_11_26.zip`.
 
 **DXMT v0.81 can crash on the switch shader.** The runner blocks switch on
 that bridge. For a trusted source build containing the fix, set `BRIDGE_SHA256`

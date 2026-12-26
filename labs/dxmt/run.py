@@ -21,12 +21,13 @@ SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
-DXC_CASES = ("dxil", "switch")
+DXC_CASES = ("dxil", "switch", "dispatch")
 SOURCES = {
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     "clears": "clear_cases.c",
     **{name: name + ".cpp" for name in ("device4", "cast4", "list4", "list4-entry", "allocator")},
-    **{name: "filter-dxil.cpp" for name in ("compute", *DXC_CASES)},
+    **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
+    "dispatch": "dispatch.cpp",
 }
 
 
@@ -171,9 +172,9 @@ def repeated_predecessor(data):
 
 def make_dxil(case, src, drive, env):
     folder = drive / "Compiler"
-    shader = "switchA" if case == "switch" else "filter"
+    shader = {"switch": "switchA", "dispatch": "dispatch"}.get(case, "filter")
     hlsl = folder / (shader + ".hlsl")
-    if case == "switch":
+    if case in ("switch", "dispatch"):
         shutil.copyfile(src / hlsl.name, hlsl)
     else:
         parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "filter-dxil.cpp").read_text(), re.S)
@@ -181,7 +182,8 @@ def make_dxil(case, src, drive, env):
         hlsl.write_text(parts[0])
     dxc_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
     with (src / (shader + ".dxil.h")).open("x") as header:
-        for x, y in ((8, 8), (16, 8), (32, 4)):
+        variants = ((8, 8),) if case == "dispatch" else ((8, 8), (16, 8), (32, 4))
+        for x, y in variants:
             name = f"{shader}-{x}x{y}.h"
             args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "cs_6_0", "-E", "main", "-O3",
                     "-D", f"TX={x}", "-D", f"TY={y}", "-Fh", name, "-Vn", f"code{x}", hlsl.name]
@@ -197,6 +199,16 @@ def make_dxil(case, src, drive, env):
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case == "dispatch":
+        expected = "PASS groups runs=16 dispatches=1584 checked=4353024"
+        require(text.splitlines().count(expected) == 1, f"Missing group readback in {log}")
+        rows, _ = report.parse(log)
+        require([row[:5] for row in rows] ==
+                [("execute", 0, 1, 1, 0), ("signal", 0, 0, 0, 0)] * 16,
+                f"Unexpected dispatch or readback count in {log}")
+        require(re.findall(r"LABPARALLEL (\d+)", text) == ["16"],
+                f"Expected 16 concurrent encoders in {log}")
+        return expected
     if case in ("passes", "compute", *DXC_CASES):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -211,7 +223,7 @@ def evaluate(case, log, report):
 
     expected = {
         "draw": r"RESULT: PASS: all 5133232 pixels match exactly on DXMT",
-        "clears": r"RESULT: PASS: clear_cases cases=7 executions=14 pixels=81528",
+        "clears": r"RESULT: PASS: clear_cases cases=9 executions=18 pixels=95116",
         "device4": r"PASS 0 unexpected results",
         "cast4": r"cast4 PASS checks=2094 objects=32 transfers=4 verified_bytes=16384",
         "list4": r"PASS list4 checks=188",
@@ -222,9 +234,9 @@ def evaluate(case, log, report):
     require(len(verdict) == 1, f"Missing or ambiguous {case} verdict in {log}")
     if case == "clears":
         rows, _ = report.parse(log)
-        require([r[0] for r in rows] == ["execute", "execute", "signal"] * 14,
+        require([r[0] for r in rows] == ["execute", "execute", "signal"] * 18,
                 f"Missing reset, replay or completion in {log}")
-        cases = {"scissor": 1, "slot": 2, "array": 2, "barrier": 2,
+        cases = {"scissor": 1, "slot": 2, "siblings": 1, "split": 1, "array": 2, "barrier": 2,
                  "mrt": 2, "depth": 2, "prepass": 1}
         images = re.findall(r"^(\w+) run=([12]) image=\S+ pixels=3397 mismatched=0 guard_changed=0$",
                             text, re.M)
@@ -292,6 +304,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
         inputs.add("passes.h")
     if "switch" in cases:
         inputs.add("switchA.hlsl")
+    if "dispatch" in cases:
+        inputs.add("dispatch.hlsl")
     for name in sorted(inputs):
         shutil.copyfile(regular(HERE / "tests" / name), src / name)
     programs = {case: compile_probe(case, src, drive, host) for case in cases if case not in DXC_CASES}
@@ -317,7 +331,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, "Unsafe switch bridge")
             log = work / (case + ".out")
-            command([env["WINELOADER"], "C:\\" + programs[case].name], drive, env, log, 90)
+            probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
+            command([env["WINELOADER"], "C:\\" + programs[case].name], drive, probe_env, log, 90)
             results[case] = evaluate(case, log, report)
             print(results[case], flush=True)
     finally:
@@ -337,11 +352,11 @@ def main():
     args = parser.parse_args()
     cases = args.case or [case for case in SOURCES if case not in DXC_CASES]
     if args.dxc and not args.case:
-        cases.append("dxil")
+        cases.extend(("dxil", "dispatch"))
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil or switch")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch or switch")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")
