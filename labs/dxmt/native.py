@@ -35,6 +35,8 @@ FIXTURES = {
     "loop-eight": ("native/stress.hlsl", "STRESS_RS", ["-DMIN_TRIPS=1u"]),
     "loop-nine": ("native/stress.hlsl", "STRESS_RS", ["-DMIN_TRIPS=2u"]),
     "loop-varying": ("native/stress.hlsl", "STRESS_RS", ["-DVARYING_TRIPS=1"]),
+    "loop-fixed": ("native/stress.hlsl", "STRESS_RS", ["-DFIXED_TRIPS=1"]),
+    "loop-even": ("native/stress.hlsl", "STRESS_RS", ["-DEVEN_TRIPS=1"]),
 }
 
 
@@ -111,7 +113,7 @@ def main():
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env)
     for name in FIXTURES:
-        verify_only = name in ("bounds", "sparse", "loop-eight", "loop-nine", "loop-varying")
+        verify_only = name in ("bounds", "sparse") or (name.startswith("loop") and name not in ("loop", "loop-strict"))
         flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
                              cwd=output, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -126,8 +128,8 @@ def main():
         if loops:
             require(counts[0] == counts[1], f"Grouped reads changed in {name}")
             maximum = {"loop-eight": 8, "loop-nine": 9}.get(name, 11)
-            if maximum == 8:
-                require(not expanded, "Eight trips must leave the loop untouched")
+            if name in ("loop-eight", "loop-fixed", "loop-even"):
+                require(not expanded, f"Unexpected loop expansion in {name}")
             else:
                 require(len(expanded) == 1 and len(expanded[0]) == 5
                         and expanded[0][2:4] == [str(maximum), str(min(10, maximum - 1))],

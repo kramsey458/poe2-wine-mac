@@ -45,13 +45,15 @@ The grouped reader now handles scalar and nonadjacent fields. Adjacent fields ca
 
 Run the native suite to check sparse reads against a CPU reference, including out-of-range indices and explicit null views. The `records` fixtures also exercise 32-byte and 48-byte materials, including a field crossing a group boundary. The original reader returned 60,690 unexpected pixels on the sparse probe. The new path matched all 1,925,616 reference pixels. On an M5 Pro the full-coverage material saved 0.78 ms per draw under normal math. The strict-math version showed no clear gain.
 
-## Expand bounded pixel loops safely in 0.9.1
+## Expand bounded pixel loops in 0.9.2
 
 Set `DXMT_LAB_PIXEL_LOOPS=1` in the lab process with a matching source build. Both this switch and grouped reads default to off. The translator considers one loop in a DXIL pixel shader with no unordered access views. It requires a single block, a known upper bound of 9 to 64 iterations, at least two 2D samples with an explicit level, and no writes, atomics or derivative-dependent sampling in the loop. It skips loops with existing metadata. The size limits are 640 instructions for the loop body and 8,000 for the input function.
 
 The compiler exposes up to ten iterations to Metal at once and always keeps the factor below the proven maximum. LLVM 15 can remove the loop completely when those numbers match. Full expansion changed packed colors on the M5 Pro at bounds of eight, nine and eleven. Leave the switch off in older builds. Partial expansion keeps conditional exits where needed and never generates a separate remainder loop. Larger functions cost more to compile and can increase register pressure, especially when few pixels reach the end.
 
 The native `loop` and `loop-strict` fixtures use grouped reads in both passes and vary only loop expansion. The harness checks every iteration count from 4 to 11 on three discard masks and two packed targets. `loop-eight` requires byte-identical compiler output, `loop-nine` exercises the first legal factor, and `loop-varying` changes the trip count across pixels. Timing uses seven iterations. On one M5 Pro, full coverage saved a median 0.87 ms per draw, or 0.44 ms in strict math. The heavy-discard strict case lost 0.09 ms. These are synthetic GPU timings. Measuring application frame time requires a separate run.
+
+Fixed counts and counts known to be multiples of an integer greater than one can make LLVM remove intermediate exits. The compiler skips both before changing the function. The native `loop-fixed` and `loop-even` cases require byte-identical compiler output with expansion enabled or disabled.
 
 ## Share structured-buffer bounds checks in 0.7.0
 

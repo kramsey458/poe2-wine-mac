@@ -268,24 +268,27 @@ int main(int argc, char **argv) {
     if ([name isEqualToString:@"bounds"] || [name isEqualToString:@"sparse"])
       return verifyViews(name);
     check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
-              @"loop-eight", @"loop-nine", @"loop-varying" ]
+              @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even" ]
               containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
-    bool skipped = [name isEqualToString:@"loop-eight"];
-    unsigned start = skipped ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
+    bool fixed = [name isEqualToString:@"loop-fixed"];
+    bool even = [name isEqualToString:@"loop-even"];
+    bool skipped = [name isEqualToString:@"loop-eight"] || fixed || even;
+    unsigned start = [name isEqualToString:@"loop-eight"] ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
     NSData *baseline = nil, *candidate = nil;
     id<MTLRenderPipelineState> p[] = {pipeline(name, loops, false, false, &baseline),
                                       pipeline(name, true, false, loops, &candidate)};
     if (skipped)
       check([baseline isEqualToData:candidate], "skipped loop changed AIR");
     unsigned errors = 0;
-    for (unsigned i = 0; i < (loops ? 8u : 1u); i++) {
+    for (unsigned i = 0; i < (loops && !fixed ? 8u : 1u); i++) {
+      unsigned seed = loops ? (even ? 2 * i : i) : 3;
       if (loops)
         printf("%s=%u\n", [name isEqualToString:@"loop-varying"] ? "phase" : "iterations",
-               [name isEqualToString:@"loop-varying"] ? i : i + start);
+               [name isEqualToString:@"loop-varying"] ? i : fixed ? 12 : seed + start);
       for (int m = 0; m < 3; m++)
         for (int r : {0, 1}) {
-          measure(p[r], m, 1, loops ? i : 3);
+          measure(p[r], m, 1, seed);
           errors += compare(m, r);
         }
     }

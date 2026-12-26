@@ -79,7 +79,11 @@ Output ps(float4 p : SV_Position) {
 #ifndef MIN_TRIPS
 #define MIN_TRIPS 4u
 #endif
-#ifdef VARYING_TRIPS
+#if FIXED_TRIPS
+    uint count = 12u;
+#elif EVEN_TRIPS
+    uint count = (iters & 14u) + MIN_TRIPS;
+#elif VARYING_TRIPS
     uint count = ((iters + k.x) & 7u) + MIN_TRIPS;
 #else
     uint count = (iters & 7u) + MIN_TRIPS;
