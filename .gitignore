@@ -40,6 +40,8 @@
 !/labs/dxmt/native/material.mm
 !/labs/dxmt/native/reconstruct.mm
 !/labs/dxmt/native/views.hpp
+!/labs/dxmt/native/motion.mm
+!/labs/dxmt/native/motion.inc
 !/labs/dxmt/tests/
 !/labs/dxmt/tests/*.hlsl
 !/labs/dxmt/tests/*.c

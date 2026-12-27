@@ -4,6 +4,10 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Faster renderer development in 0.16.0
+
+[Check an edit offline](Iteration.md) with incremental builds, offscreen Metal motion tests and a small source bundle for a second Mac. A shared lock prevents participating builds from starting during a measurement. Existing play settings stay unchanged.
+
 ## Input pacing in 0.15.0
 
 When a game runs ahead of the GPU, the controls it reads can be several frames old by the time the picture appears. This experiment gives the game a chance to read them later. It delays the return from `Present` **after** submitting the current frame. It does not change the picture or read any input. The ordinary launcher never enables it.
