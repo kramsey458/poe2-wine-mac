@@ -86,7 +86,7 @@ class Desk(unittest.TestCase):
         path = desk.preference_file(self.folder, first, "shaders")
         self.assertEqual(desk.selected_shaders(path), "off")
         self.action("timing", mode="smooth")
-        for key, mode in (("2", "reuse"), ("3", "verify")):
+        for key, mode in (("2", "reuse"), ("4", "parallel"), ("5", "reuse-parallel"), ("3", "verify")):
             with patch("builtins.input", side_effect=["H", key]):
                 desk.perform(self.folder, desk.menu())
             self.assertEqual(desk.selected_shaders(path), mode)

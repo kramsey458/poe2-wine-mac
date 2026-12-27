@@ -47,6 +47,40 @@ class Synthetic(unittest.TestCase):
         with self.assertRaises(ValueError):
             run.evaluate_readers(log, "off")
 
+    def test_cold_pipelines(self):
+        def probe(workers, invalid):
+            key = f"workers={workers} invalid={invalid}"
+            lines = [f"COLD BEGIN {key} cache=off calls=64 hz=1000000"]
+            for i in range(64 + invalid*workers):
+                wave, lane = divmod(i, workers)
+                error = wave < invalid
+                index = 64 + lane if error else i - workers*invalid
+                # Every good call lasts 10 us. Deliberate failures take longer.
+                lines.append(f"COLD CALL wave={wave} lane={lane} i={index} begin=1 "
+                             f"end={111 if error else 11} hr={'80070057' if error else '00000000'}")
+            waves = 56 // workers
+            lines.append(f"COLD SAMPLE workers={workers} n=56 waves={waves} overlap={waves} "
+                         f"first8_us={80//workers}.00 span_us={waves*10}.00 outer_us={waves*11}.00 "
+                         "mean_skew_us=0.00 p50_us=10.00 p95_us=10.00 max_us=10.00")
+            lines.append(f"RESULT: PASS: cold {key} psos=64 pixels=4096")
+            return "\n".join(lines) + "\n"
+
+        for workers, invalid in ((1, 0), (4, 0), (8, 0), (8, 1)):
+            raw = probe(workers, invalid)
+            self.assertIn("p95_us=10.00", run.evaluate_cold(raw, "off", workers, invalid))
+            for bad in (raw.replace("p95_us=10.00", "p95_us=9.99"), raw.replace("4096", "4095"),
+                        raw.replace("hz=1000000", "hz=10000000"),
+                        raw.replace("i=0 ", "i=1 "), raw.replace("00000000", "80070057", 1)):
+                with self.assertRaises(ValueError):
+                    run.evaluate_cold(bad, "off", workers, invalid)
+        serial = probe(1, 0)
+        marks = "".join(f"LABPAIR parallel {n}\n" for n in (1, 32, 64))
+        self.assertIn("n=56", run.evaluate_cold(marks + serial, "off", 1, 0, True))
+        with self.assertRaises(ValueError):
+            run.evaluate_cold(serial, "off", 1, 0, True)
+        with self.assertRaises(ValueError):
+            run.evaluate_cold(probe(8, 1).replace("80070057", "00000000", 1), "off", 8, 1)
+
     def test_shader_counters(self):
         parts = []
         for order in ("create", "evict", "resident"):
@@ -63,6 +97,18 @@ class Synthetic(unittest.TestCase):
         self.assertIn("hits=632", run.evaluate_pipelines(raw, "reuse"))
         verify = raw.replace("reuse", "verify").replace("632 0 904", "0 632 904")
         self.assertIn("hits=632", run.evaluate_pipelines(verify, "verify"))
+        def markers(count):
+            return "".join(f"LABPAIR parallel {i}\n" for i in (1, *range(32, count+1, 32)))
+        parallel = markers(768)
+        self.assertEqual(run.evaluate_pipelines(parallel + text, "off", True), result)
+        self.assertIn("hits=632", run.evaluate_pipelines(parallel + verify, "verify", True))
+        self.assertIn("hits=632", run.evaluate_pipelines(markers(452) + raw, "reuse", True))
+        for prefix in ("", parallel, markers(420), markers(452) * 2,
+                       markers(452).replace("parallel 32\n", "serial 32\n")):
+            with self.assertRaises(ValueError):
+                run.evaluate_pipelines(prefix + raw, "reuse", True)
+        with self.assertRaises(ValueError):
+            run.evaluate_pipelines(parallel + text, "off")
         with self.assertRaises(ValueError):
             run.evaluate_pipelines(raw, "off")
         for bad in (text, verify, raw + result + "\n", raw.replace("group=recent", "group=older"),

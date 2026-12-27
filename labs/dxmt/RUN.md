@@ -31,6 +31,18 @@ Read the three `.out` files under the scratch directory. `PIPELINES GROUP` repor
 
 The two enabled cases must report 316 hits per stage, 776 evictions and zero mismatches. In order, the fields after `LABSTAGES` are mode, lookup attempts, vertex hits, pixel hits, reuses, verified hits, stores, evictions, bypasses, retained bytes and mismatches. The counts are per device and cumulative. Concurrent workers can finish in a different order.
 
+### Cold graphics pipeline creation
+
+For a separate concurrency check, use the source-build command above with a new scratch directory and replace the three cases with `--case cold --case cold-verify --case cold-reuse`. Each case also works alone. The x64 LLVM-MinGW toolchain needs `dxcapi.h`. One short-lived helper compiles 72 distinct vertex shaders and 72 distinct pixel shaders with the pinned DXC in the disposable prefix. All cases share a separately built measurement executable.
+
+To check parallel translation on the same cold workload, select `--case paired-cold` alongside `--case cold`. The optional `paired-cold-verify` and `paired-cold-reuse` modes also work independently. A single creator must report parallel checkpoints 1, 32 and 64. Multiple creators may fall back to serial translation. The ordinary cases require no pairing markers.
+
+Each mode starts fresh processes for 1, 4 and 8 workers and an extra 8-worker error control. Each process shares one device, creates 64 pipelines with unique shader pairs and checks every channel of a 4,096-pixel atlas. The error control first submits eight additional descriptors with blending and logic operations both enabled. The same workers continue with their valid requests. The control checks for `E_INVALIDARG` and null outputs on all eight failures. Keep this control separate from timing comparisons.
+
+Read `COLD SAMPLE` in the `*cold*.out` files or `results.json`. `first8_us` reports the first eight successful requests separately. For the remaining 56, `span_us` sums the intervals from first call to last return in each wave. `outer_us` also includes worker wakeup. The percentiles describe individual calls. `overlap` counts waves with a common interval across all workers. Zero such waves for multiple workers makes the run inconclusive. Raw `COLD CALL` ticks are relative to wave release at the `COLD BEGIN` frequency.
+
+Compare the same mode and worker count over several interleaved runs. These timings exclude DXC, drawing and readback. The stage keys are cold on each device. System and Metal caches may be warm. Overlapping API calls alone cannot show whether the driver compiled stages concurrently. Use the regular `pipelines` cases above for warm hits and eviction coverage.
+
 ### Four workers using the same shaders
 
 Use the same source-build probe with `--case readers-off --case readers-reuse` and the pinned DXC. Both cases use the same executable, device per process and eight shader keys. After 256 warmup requests, four workers build 256 graphics pipelines in 64 waves. The workers share shader content and root signatures, use distinct storage and rotate the color masks. The test requires overlapping calls and checks all four channels of 16,384 pixels. With reuse enabled, all 512 measured shader stages must hit, with no retranslations or evictions.

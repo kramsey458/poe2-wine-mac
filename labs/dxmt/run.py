@@ -22,9 +22,12 @@ BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 PIPELINE_CASES = {"pipelines": "off", "pipelines-verify": "verify", "pipelines-reuse": "reuse"}
+PAIR_CASES = {"paired-" + case: mode for case, mode in PIPELINE_CASES.items()}
+PIPELINE_CASES.update(PAIR_CASES)
+COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES)
+DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -36,7 +39,7 @@ FILTERS = {
     "filters-wide": (2, "wide", 377 * 212, 18),
     "filters-limit": (3, "wide", 385 * 226, 0),
 }
-SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES)
+SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     "companion": "companion.c",
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
@@ -48,6 +51,7 @@ SOURCES = {
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp",
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
+    **{name: "cold.cpp" for name in COLD_CASES},
 }
 
 
@@ -153,7 +157,7 @@ def profile(work, user):
     return host, runtime
 
 
-def compile_probe(case, src, drive, host):
+def compile_probe(case, src, drive, host, *, cold_dxc=False):
     draw = SOURCES[case].endswith(".c")
     compiler = "x86_64-w64-mingw32-clang" + ("" if draw else "++")
     found = shutil.which(compiler)
@@ -163,6 +167,9 @@ def compile_probe(case, src, drive, host):
     exe = drive / (case + ".exe")
     d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, "groups") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
+    if cold_dxc:
+        exe = drive / "Compiler/cold-dxc.exe"
+        flags = ["-std=c++17", "-DCOLD_DXC"]
     if case == "companion":
         flags.append("-ld3d11")
     if case == "passes":
@@ -254,7 +261,127 @@ def make_dxil(case, src, drive, env):
             header.write(data + "\n")
 
 
-def evaluate_pipelines(text, mode):
+def make_cold(src, drive, host, env):
+    # One disposable compiler process. Keep DXC out of the measured processes.
+    folder = drive / "Compiler"
+    compile_probe("cold", src, drive, host, cold_dxc=True)
+    dxc_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    command([env["WINELOADER"], r"C:\Compiler\cold-dxc.exe"], folder, dxc_env, src.parent / "dxc.log", 90)
+    with regular(folder / "cold.bin").open("rb") as stream, (src / "cold.dxil.h").open("x") as out:
+        for stage in ("vertex", "pixel"):
+            entries, seen = [], set()
+            for tag in range(1, 73):  # 64 distinct pairs plus eight for invalid descriptors.
+                name = f"{stage}{tag}"
+                size = int.from_bytes(stream.read(4), "little")
+                require(32 < size <= 65536, f"Invalid DXIL size for {name}")
+                data = stream.read(size)
+                # A reflection chunk can also contain the string DXIL. Check the actual
+                # program chunk and SM6.0 stage word before generating the C++ array.
+                chunks = int.from_bytes(data[28:32], "little")
+                require(len(data) == size and data[:4] == b"DXBC" and data[24:28] == size.to_bytes(4, "little")
+                        and 0 < chunks <= (size-32)//4 and data not in seen, f"Invalid or duplicate DXIL for {name}")
+                offsets = (int.from_bytes(data[i:i+4], "little") for i in range(32, 32+4*chunks, 4))
+                programs = [data[n+8:n+12] for n in offsets if data[n:n+4] == b"DXIL"]
+                require(programs == [bytes((0x60, 0, int(stage == "vertex"), 0))], f"Wrong shader model for {name}")
+                seen.add(data)
+                out.write("alignas(4) static const BYTE " + name + "[]={\n")
+                for i in range(0, size, 32):
+                    out.write(",".join(map(str, data[i:i+32])) + ",\n")
+                out.write("};\n")
+                entries.append("{" + name + ",sizeof(" + name + ")}")
+            out.write("static const D3D12_SHADER_BYTECODE " + stage + "[]={\n" + ",\n".join(entries) + "};\n")
+        require(not stream.read(1), "Trailing DXIL data")
+    return compile_probe("cold", src, drive, host)
+
+
+def evaluate_cold(text, mode, workers, invalid, paired=False):
+    key = f"workers={workers} invalid={invalid}"
+    verdict = f"RESULT: PASS: cold {key} psos=64 pixels=4096"
+    require(text.splitlines().count(verdict) == text.count("RESULT:") == 1 and
+            not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), "Missing or contradictory cold readback")
+    start = rf"^COLD BEGIN {key} cache={mode} calls=64 hz=([1-9][0-9]{{0,18}})$"
+    clocks = re.findall(start, text, re.M)
+    require(len(clocks) == text.count("COLD BEGIN ") == 1, "Wrong cold workload")
+    rows = re.findall(r"^COLD CALL wave=(\d+) lane=(\d+) i=(\d+) begin=(\d+) end=(\d+) hr=(\w+)$", text, re.M)
+    require(len(rows) == text.count("COLD CALL ") == 64 + invalid*workers, "Incomplete cold calls")
+    overlap = first8 = span = outer = skew = 0
+    durations = []
+    for i in range(0, len(rows), workers):
+        wave = i // workers
+        base = 64 if wave < invalid else i - invalid*workers
+        intervals = []
+        for lane, row in enumerate(rows[i:i+workers]):
+            require(tuple(map(int, row[:3])) == (wave, lane, base+lane) and int(row[3]) <= int(row[4]) and
+                    row[5] == ("80070057" if wave < invalid else "00000000"), "Wrong cold call or status")
+            intervals.append((int(row[3]), int(row[4])))
+        if base >= 64:  # Deliberate failures do not enter the timing sample.
+            continue
+        starts, ends = zip(*intervals)
+        if base < 8:
+            first8 += max(ends) - min(starts)
+            continue
+        durations.extend(b - a for a, b in intervals)
+        overlap += max(starts) < min(ends)
+        span += max(ends) - min(starts)
+        outer += max(ends)
+        skew += max(starts) - min(starts)
+    require(workers == 1 or overlap, "No fully overlapping post-initialization calls")
+    prefix = f"COLD SAMPLE workers={workers} n=56 waves={56//workers} overlap={overlap} "
+    fields = "first8_us span_us outer_us mean_skew_us p50_us p95_us max_us".split()
+    pattern = prefix + " ".join(name + r"=\d+\.\d{2}" for name in fields)
+    sample = re.findall("^" + pattern + "$", text, re.M)
+    require(len(sample) == text.count("COLD SAMPLE ") == 1, "Missing or inconsistent cold timing")
+    # Reconstruct the printed summary from the raw, wave-relative QPC ticks.
+    # The middle pair gives the median. p95 is nearest-rank (54 of 56).
+    durations.sort()
+    ticks = (first8, span, outer, skew / (56 // workers),
+             (durations[27] + durations[28]) / 2, durations[53], durations[-1])
+    us = 1e6 / int(clocks[0])
+    printed = dict(s.split("=") for s in sample[0][len(prefix):].split())
+    require(all(abs(float(printed[k]) - value*us) <= 0.005001 for k, value in zip(fields, ticks)),
+            "Cold timing does not match the recorded calls")
+    stats = [s.split("LABSTAGES ", 1)[1].split() for s in text.splitlines() if "LABSTAGES " in s]
+    # Concurrent inserts can bypass. Every input is unique, so any hit is wrong.
+    require(bool(stats) == (mode != "off") and all(
+        len(r) == 11 and r[0] == mode and all(n.isascii() and n.isdigit() for n in r[1:]) and
+        r[2:6] == ["0"]*4 and r[-1] == "0" for r in stats), "Unexpected cache mode, hit or mismatch")
+    marks = [line for line in text.splitlines() if "LABPAIR" in line]
+    if paired and workers == 1:
+        require(marks == [f"LABPAIR parallel {n}" for n in (1, 32, 64)], "Missing single-creator pairing")
+    else:
+        # Each worker issues once per wave. At most the first creator can match
+        # the previous wave, so neither parallel nor fallback can reach 32.
+        allowed = {"LABPAIR parallel 1", "LABPAIR serial 1"} if paired else set()
+        require(len(marks) == len(set(marks)) and set(marks) <= allowed, "Unexpected cold pairing")
+    return sample[0]
+
+
+def run_cold(case, exe, work, identity, env):
+    mode = COLD_CASES[case]
+    probe_env = dict(env, DXMT_LAB_STAGE_CACHE=mode) if mode != "off" else env
+    paired = case.startswith("paired-")
+    if paired:
+        probe_env = dict(probe_env, DXMT_LAB_PARALLEL_STAGES="1", DXMT_LAB_PAIR_LOG="1")
+    samples = {}
+    for workers, invalid in ((1, 0), (4, 0), (8, 0), (8, 1)):
+        key = str(workers) + ("-invalid" if invalid else "")
+        log = work / f"{case}-{key}.out"
+        check_prefix(work, identity, probe_env)
+        args = [env["WINELOADER"], "C:\\" + regular(exe).name, "--workers", str(workers)]
+        command(args + (["--invalid"] if invalid else []), exe.parent, probe_env, log, 90)
+        samples[key] = evaluate_cold(log.read_text(errors="replace"), mode, workers, invalid, paired)
+    return samples
+
+
+def evaluate_pipelines(text, mode, paired=False):
+    # Serial and Verify need 768 translations per stage. Reuse hits each
+    # stage 316 times in the same requests. Diagnostics are sparse.
+    expected_marks = []
+    if paired:
+        count = 452 if mode == "reuse" else 768
+        expected_marks = [f"LABPAIR parallel {n}" for n in (1, *range(32, count + 1, 32))]
+    require([s for s in text.splitlines() if "LABPAIR" in s] == expected_marks,
+            "Unexpected or missing parallel translation checkpoints")
     expected = "RESULT: PASS: pipelines model=dxil order=all psos=768 pixels=49152"
     require(text.splitlines().count(expected) == 1 and text.count("RESULT:") == 1,
             "Missing or contradictory pipeline readback")
@@ -321,7 +448,7 @@ def evaluate(case, log, report):
     if case in READER_CASES:
         return evaluate_readers(text, READER_CASES[case])
     if case in PIPELINE_CASES:
-        return evaluate_pipelines(text, PIPELINE_CASES[case])
+        return evaluate_pipelines(text, PIPELINE_CASES[case], case in PAIR_CASES)
     if case == "companion":
         expected = "PASS companion device=10.0"
         require(text.splitlines().count(expected) == 1, f"Missing companion verdict in {log}")
@@ -524,11 +651,14 @@ def run_cases(work, host, env, cases, hashes, dxc):
             if not name.endswith(".dll"):
                 continue
             require(digest(drive / "windows/system32" / name) == hashes[name], f"Wrong prefix DLL: {name}")
-        pipeline_probe = None
+        pipeline_probe = cold_probe = None
         for case in cases:
             print(f"Running {case}", flush=True)
             check_prefix(work, identity, env)
-            if case in PIPELINE_CASES and pipeline_probe is not None:
+            if case in COLD_CASES:
+                if cold_probe is None:
+                    cold_probe = make_cold(src, drive, host, env)
+            elif case in PIPELINE_CASES and pipeline_probe is not None:
                 programs[case] = pipeline_probe  # Only the environment varies.
             elif case in DXC_CASES:
                 make_dxil(case, src, drive, env)
@@ -539,12 +669,18 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case in COLD_CASES:
+                results[case] = run_cold(case, cold_probe, work, identity, env)
+                print(results[case], flush=True)
+                continue
             log = work / (case + ".out")
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
             if case == "companion":
                 probe_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";d3d11=b")
             if case in PIPELINE_CASES and PIPELINE_CASES[case] != "off":
                 probe_env = dict(env, DXMT_LAB_STAGE_CACHE=PIPELINE_CASES[case])
+            if case in PAIR_CASES:
+                probe_env = dict(probe_env, DXMT_LAB_PARALLEL_STAGES="1", DXMT_LAB_PAIR_LOG="1")
             if case == "groups":
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
             if case == "color-copy":
@@ -601,7 +737,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups or a pipelines case")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

@@ -47,13 +47,15 @@ The command-line equivalent of choosing **2** is `python3 -IB labs/dxmt/desk.py 
 
 ## Shader reuse
 
-**H** controls an experiment that can shorten repeated setup work when the game creates a new graphics pipeline. Select a profile first, close the client and open **DXMT.command**. Pick **H** and then one of the following.
+Select a profile first, close the client and open **DXMT.command**. **H · Shader compilation** offers two ways to reduce work when the game creates a new graphics pipeline. Start with **2** to try reuse on its own.
 
 | Key | Choice | What happens on the next launch |
 | --- | --- | --- |
 | **1** | **Off** | Default. Translate every stage normally. Use this to undo the experiment. |
 | **2** | **Reuse** | Keep recently compiled vertex and pixel functions in memory. Use a match only when the shader and its compilation settings agree. |
 | **3** | **Verify** | Compile everything normally and compare matching entries. This diagnostic can make loading slower. |
+| **4** | **Parallel** | Try translating both new stages together. This can cost time if several threads are already creating pipelines. |
+| **5** | **Reuse + parallel** | Reuse exact matches and try pairing eligible misses. |
 
 The menu checks the local build before saving. **C** shows the selected mode. **Start DXMT.command** remembers it separately for each profile and renderer. A new build starts with reuse off. This works on Retina and grid 76, independently of **T**. It does not copy the cache to another launch or change graphics quality settings.
 
@@ -68,7 +70,7 @@ The menu checks the local build before saving. **C** shows the selected mode. **
 - **X · Recover** completes an interrupted switch. Until recovery finishes, the menu blocks new launches. Keep the files in place, free space if needed and repeat **X**. If the problem was a moved directory, return it to its original path.
 - **P · Previous profile** changes which installation you use. Choose **V** to undo a graphics update in your current installation.
 
-**Updating to 0.21.0 from 0.17 through 0.20.0?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. This adds the [picture filter](#picture-filter-on-grid-76) and includes [shader reuse](#shader-reuse) and the [texture fixes](README.md#texture-detail-in-0195). The menu checks your selection first. If you haven’t picked a profile and there’s no current build, it looks for a saved 0.20.0 profile, then 0.19.5, then 0.19.4, then 0.19.0–0.19.3, then 0.17–0.18. It prints the path before rebuilding.
+**Updating to 0.22.0 from 0.17 through 0.21?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. The menu checks the current selection first. When there is no selection or current build, it searches for a compatible prior profile starting with the most recent recognized recipe. Check the path it prints before rebuilding.
 
 The first refresh of a menu-built trial expects the matching `driver-build` folder next to `session`. The driver must match your saved build digest and the same x64 grid Wine engine. A different Wine build needs its own trial. A renderer update keeps the profile but cannot renew an expired sign-in. Enter account details only in the game.
 

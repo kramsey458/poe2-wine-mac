@@ -8,6 +8,7 @@ struct LaunchOptions {
     static let smoothTimingKey = "DXMTAdaptivePresentation"
     static let stableDetailKey = "DXMTStableDetail"
     static let reuseStagesKey = "DXMTReuseStages"
+    static let parallelStagesKey = "DXMTParallelStages"
     static let metal3Key = "UseMetal3"
     static let recordTimingsKey = "RecordFrameTimings"
 
@@ -22,7 +23,7 @@ struct LaunchOptions {
     }
 
     let trace, conservative, gameSpace, twoSlots, inputPacing, metal3: Bool
-    private let reuseStages, stableDetail, smoothTiming: Bool
+    private let reuseStages, parallelStages, stableDetail, smoothTiming: Bool
 
     init(_ flags: Set<String>, shift: Bool, defaults: UserDefaults = .standard) {
         conservative = shift || flags.contains("--compatibility")
@@ -35,6 +36,7 @@ struct LaunchOptions {
         smoothTiming = inputPacing && defaults.bool(forKey: Self.smoothTimingKey)
         stableDetail = !conservative && defaults.bool(forKey: Self.stableDetailKey)
         reuseStages = !conservative && defaults.bool(forKey: Self.reuseStagesKey)
+        parallelStages = !conservative && defaults.bool(forKey: Self.parallelStagesKey)
         metal3 = conservative || flags.contains("--metal3") ||
             (!flags.contains("--metal4") && defaults.bool(forKey: Self.metal3Key))
     }
@@ -45,6 +47,7 @@ struct LaunchOptions {
         if grid && inputPacing { result["DXMT_LAB_INPUT_PACING"] = "1" }
         guard supportsTuning else { return result }
         if reuseStages { result["DXMT_LAB_STAGE_CACHE"] = "reuse" }
+        if parallelStages { result["DXMT_LAB_PARALLEL_STAGES"] = "1" }
         if grid && stableDetail { result["DXMT_LAB_STABLE"] = "1" }
         if grid && smoothTiming { result["DXMT_LAB_DIRECT_PRESENT"] = "adaptive" }
         return result

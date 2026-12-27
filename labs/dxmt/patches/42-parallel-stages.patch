@@ -1,0 +1,453 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -218,6 +218,7 @@
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
+   SM50_SHADER_VERTEX_READS = 13,
++  SM50_SHADER_TRANSLATE_PAIR_V1 = 0x44585031,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+ 
+@@ -225,6 +226,23 @@
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+ };
++
++// Optional scoped request on the existing x64 SM50Compile chain. A bridge
++// which ignores this argument still receives the ordinary vertex arguments.
++// Do not append to either Unix function table or change the shader cache key.
++#if UINTPTR_MAX == UINT64_MAX
++struct SM50_SHADER_TRANSLATE_PAIR_DATA {
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA header;
++  uint32_t size;
++  uint32_t handled;
++  sm50_shader_t pixel;
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args;
++  const char *name;
++  sm50_bitcode_t *code;
++  sm50_error_t *error;
++  int result;
++};
++#endif
+ 
+ struct SM50_STREAM_OUTPUT_ELEMENT {
+   uint32_t reg_id;
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1799,12 +1799,102 @@
+   return STATUS_SUCCESS;
+ }
+ 
++#if defined(__x86_64__) && !defined(DXMT_NATIVE)
++#include <fenv.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stddef.h>
++#include <string.h>
++
++// A compiler invocation owns its LLVM context. Keep the shader handles,
++// diagnostics, output storage and argument chains distinct. The worker
++// touches neither the Wine API nor the Metal device or graphics cache.
++struct stage_work {
++  struct sm50_compile_params *vertex;
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args;
++  fenv_t environment;
++  bool compiled;
++  atomic_bool finished;
++};
++
++static void *translate_vertex(void *context) {
++  struct stage_work *work = context;
++  struct sm50_compile_params *v = work->vertex;
++  if (fesetenv(&work->environment) == 0) {
++    v->ret = SM50Compile(v->shader, work->args, v->func_name, v->bitcode, v->error);
++    work->compiled = true;
++  }
++  atomic_store_explicit(&work->finished, true, memory_order_release);
++  return NULL;
++}
++
++static bool translate_pair(struct sm50_compile_params *v, struct SM50_SHADER_TRANSLATE_PAIR_DATA *p) {
++  static atomic_flag busy = ATOMIC_FLAG_INIT;
++  if (p->size != sizeof(*p) || p->handled || !p->header.next || !p->pixel || p->pixel == v->shader ||
++      !p->args || !p->name || !p->code || !p->error || !v->shader || !v->bitcode || !v->error ||
++      p->code == v->bitcode || p->error == v->error || atomic_flag_test_and_set_explicit(&busy, memory_order_acquire))
++    return false;
++
++  struct stage_work work = {.vertex = v, .args = p->header.next};
++  atomic_init(&work.finished, false);
++  pthread_attr_t attr;
++  pthread_t thread;
++  // A native worker does not have the calling Wine thread's exception
++  // handlers. Never offload code which may trap on ordinary FP arithmetic.
++  if (fegetenv(&work.environment) == 0 &&
++      (work.environment.__control & 0x3fu) == 0x3fu &&
++      (work.environment.__mxcsr & 0x1f80u) == 0x1f80u && !pthread_attr_init(&attr)) {
++    bool launched = !pthread_attr_setstacksize(&attr, 8u << 20) &&
++                    !pthread_create(&thread, &attr, translate_vertex, &work);
++    pthread_attr_destroy(&attr);
++    if (launched) {
++      p->result = SM50Compile(p->pixel, p->args, p->name, p->code, p->error);
++      p->handled = 1;
++      // The callback borrows PE stack storage. It must finish before return,
++      // even if one of the compilers fails. There is no persistent worker.
++      if (pthread_join(thread, NULL)) {
++        while (!atomic_load_explicit(&work.finished, memory_order_acquire))
++          sched_yield();
++        pthread_detach(thread);
++      }
++    }
++  }
++  atomic_flag_clear_explicit(&busy, memory_order_release);
++  return work.compiled;
++}
++
++static void report_pair(bool paired) {
++  static dispatch_once_t once;
++  static bool log;
++  dispatch_once(&once, ^{
++    const char *value = getenv("DXMT_LAB_PAIR_LOG");
++    log = value && !strcmp(value, "1");
++  });
++  if (!log) return;
++  static atomic_uint parallel, serial;
++  unsigned n = atomic_fetch_add_explicit(paired ? &parallel : &serial, 1, memory_order_relaxed) + 1;
++  if (n == 1 || !(n % 32))
++    fprintf(stderr, "\nLABPAIR %s %u\n", paired ? "parallel" : "serial", n);
++}
++#endif
++
+ static NTSTATUS
+ thunk_SM50Compile(void *args) {
+   struct sm50_compile_params *params = args;
+-
+-  params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
+-
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data = params->args;
++#if defined(__x86_64__) && !defined(DXMT_NATIVE)
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type = SM50_SHADER_ARGUMENT_TYPE_MAX;
++  if (data)
++    memcpy(&type, (const char *)data + offsetof(struct SM50_SHADER_COMPILATION_ARGUMENT_DATA, type), sizeof(type));
++  if (type == SM50_SHADER_TRANSLATE_PAIR_V1) {
++    bool paired = translate_pair(params, (struct SM50_SHADER_TRANSLATE_PAIR_DATA *)data);
++    report_pair(paired);
++    if (paired)
++      return STATUS_SUCCESS;
++    data = data->next;
++  }
++#endif
++  params->ret = SM50Compile(params->shader, data, params->func_name, params->bitcode, params->error);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2026,6 +2116,9 @@
+       data->elements = UInt32ToPtr(src->elements);
+       break;
+     }
++    case SM50_SHADER_TRANSLATE_PAIR_V1:
++      // The paired request contains 64-bit pointers and has no WoW64 variant.
++      break;
+     case SM50_SHADER_VERTEX_READS:
+       // This optional output is available only to the 64-bit client.
+       break;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -181,7 +181,8 @@
+   UINT IsComputePipelineState;
+ 
+   static HRESULT
+-  InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
++  InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
++                   bool *is_dxil = nullptr);
+ };
+ 
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -261,7 +261,8 @@
+ 
+ HRESULT
+ MTLD3D12PipelineState::InitializeShader(
+-    D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
++    D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
++    bool *is_dxil
+ ) {
+   using namespace microsoft;
+   HRESULT hr;
+@@ -269,6 +270,8 @@
+   if (FAILED(hr = Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
+     return hr;
+ 
++  if (is_dxil)
++    *is_dxil = Parser.FindNextMatchingBlob(DXBC_DXIL, 0) != DXBC_BLOB_NOT_FOUND;
+   SM50Error error;
+   if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+     ERR("Failed to initialize shader: ", SM50GetErrorMessageString(error));
+@@ -535,18 +538,25 @@
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+ 
++    // Keep the entire VS chain alive until both calls have returned,
++    // including the element vector and the optional dependency output.
++    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{};
++    std::vector<SM50_IA_INPUT_ELEMENT> elements;
++    SM50_SHADER_ROOT_SIGNATURE_DATA vs_root{};
++    SM50_SHADER_VERTEX_READS_DATA inputs{};
++    bool need_vertex = false;
++    bool vs_dxil = false, ps_dxil = false;
+     if (pDesc->VS.pShaderBytecode) {
+ #if UINTPTR_MAX == UINT64_MAX
+       bool vs_reflected = vs_cache.reflect(pDesc->VS, true, ref_vs);
+-      if (!vs_reflected && FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
++      if (!vs_reflected && FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs, &vs_dxil)))
+ #else
+-      if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
++      if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs, &vs_dxil)))
+ #endif
+         return hr;
+-      SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+       data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+       data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+-      std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
++      elements.resize(pDesc->InputLayout.NumElements);
+       if (FAILED(
+               hr = ExtractMTLInputLayoutElements(
+                   device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
+@@ -563,60 +573,90 @@
+       data_ia_layout.slot_mask = slot_mask;
+       data_ia_layout.next = &common;
+ 
+-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+-      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++      vs_root.type = SM50_SHADER_ROOT_SIGNATURE;
+       if (pDesc->pRootSignature) {
+-        rootsig.bytecode_length =
+-            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++        vs_root.bytecode_length =
++            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&vs_root.bytecode);
+       } else {
+-        rootsig.bytecode = pDesc->VS.pShaderBytecode;
+-        rootsig.bytecode_length = pDesc->VS.BytecodeLength;
+-      }
+-      rootsig.next = &data_ia_layout;
+-
+-      SM50_SHADER_VERTEX_READS_DATA inputs{};
++        vs_root.bytecode = pDesc->VS.pShaderBytecode;
++        vs_root.bytecode_length = pDesc->VS.BytecodeLength;
++      }
++      vs_root.next = &data_ia_layout;
++
+       if (TrackVertexTextures()) {
+         inputs.type = SM50_SHADER_VERTEX_READS;
+-        inputs.next = rootsig.next;
+-        rootsig.next = &inputs;
++        inputs.next = vs_root.next;
++        vs_root.next = &inputs;
+       }
+ #if UINTPTR_MAX == UINT64_MAX
+-      vs_hit = vs_cache.find(rootsig, common, &data_ia_layout,
+-                             rootsig.next == &inputs ? &inputs : nullptr, nullptr, ref_vs);
++      vs_hit = vs_cache.find(vs_root, common, &data_ia_layout,
++                             vs_root.next == &inputs ? &inputs : nullptr, nullptr, ref_vs);
+       if (!vs_hit)
+ #endif
+       {
+ #if UINTPTR_MAX == UINT64_MAX
+         if (vs_reflected) {
+           MTL_SHADER_REFLECTION fresh{};
+-          if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &fresh)))
++          if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &fresh, &vs_dxil)))
+             return hr;
+           vs_cache.validate(ref_vs, fresh);
+           ref_vs = fresh;
+         }
+ #endif
+-        SM50ShaderBitcode vs_bitcode;
+-        if (SM50Compile(
+-                shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
+-            )) {
+-          ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
+-          return E_FAIL;
+-        }
+-        SM50_COMPILED_BITCODE out;
+-        SM50GetCompiledBitcode(vs_bitcode, &out);
+-        auto data = WMT::MakeDispatchData(out.Data, out.Size);
+-        auto lib = metal.newLibrary(data, err);
+-        vs_func = lib.newFunction("vs_main");
+-#if UINTPTR_MAX == UINT64_MAX
+-        vs_cache.compiled(out, inputs, vs_func, ref_vs);
+-#endif
+-      }
+-      vertex_reads = inputs;
+-      vertex_reads.next = nullptr;
++        need_vertex = true;
++      }
+     } else {
+       ERR("no vertex shader");
+       return E_INVALIDARG;
+     }
++    auto *vertex_args = reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&vs_root);
++    auto vertex = [&](SM50_SHADER_COMPILATION_ARGUMENT_DATA *args) -> HRESULT {
++      if (!need_vertex)
++        return S_OK;
++      need_vertex = false;
++      SM50ShaderBitcode vs_bitcode;
++      if (SM50Compile(
++              shader_vs, args, "vs_main", &vs_bitcode, &sm50_err
++          )) {
++        ERR("Failed to compile vs shader: ", sm50_err ? SM50GetErrorMessageString(sm50_err) : "no compiler diagnostic");
++        return E_FAIL;
++      }
++      if (!vs_bitcode)
++        return E_FAIL;
++      SM50_COMPILED_BITCODE out{};
++      SM50GetCompiledBitcode(vs_bitcode, &out);
++      if (!out.Data || !out.Size)
++        return E_FAIL;
++      auto data = WMT::MakeDispatchData(out.Data, out.Size);
++      auto lib = metal.newLibrary(data, err);
++      vs_func = lib.newFunction("vs_main");
++#if UINTPTR_MAX == UINT64_MAX
++      vs_cache.compiled(out, inputs, vs_func, ref_vs);
++#endif
++      return S_OK;
++    };
++
++    bool defer = false;
++#if defined(_WIN64) && defined(__x86_64__)
++    static const bool pair = env::getEnvVar("DXMT_LAB_PARALLEL_STAGES") == "1";
++    defer = pair && need_vertex && vs_dxil && pDesc->pRootSignature && vs_root.bytecode && vs_root.bytecode_length &&
++            pDesc->PS.pShaderBytecode && pDesc->PS.BytecodeLength && pDesc->NumRenderTargets <= 8;
++    // When the app already distributes compilation, adding workers at its
++    // barriers can slow the last thread. Resume on a consecutive request from
++    // the same creator. The hint never establishes a data dependency.
++    if (defer) {
++      static std::atomic<DWORD> creator{0};
++      const DWORD current = GetCurrentThreadId();
++      const DWORD previous = creator.exchange(current, std::memory_order_relaxed);
++      defer = previous == 0 || previous == current;
++    }
++#endif
++    if (!defer && FAILED(hr = vertex(vertex_args)))
++      return hr;
++    auto failed_pixel_setup = [&](HRESULT reason) {
++      HRESULT result = vertex(vertex_args);
++      return FAILED(result) ? result : reason;
++    };
+ 
+     WMTRenderPipelineInfo info;
+     WMT::InitializeRenderPipelineInfo(info);
+@@ -624,11 +664,11 @@
+     if (pDesc->PS.pShaderBytecode) {
+ #if UINTPTR_MAX == UINT64_MAX
+       ps_reflected = ps_cache.reflect(pDesc->PS, false, ref_ps);
+-      if (!ps_reflected && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++      if (!ps_reflected && FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps, &ps_dxil)))
+ #else
+-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps, &ps_dxil)))
+ #endif
+-        return hr;
++        return failed_pixel_setup(hr);
+     }
+ 
+     vertex_buffers = ref_vs.VertexInputs.OutputsOnly == SM50_OUTPUTS_ONLY &&
+@@ -639,7 +679,7 @@
+     bool dual_source_blending = false;
+ 
+     if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
+-      return hr;
++      return failed_pixel_setup(hr);
+ 
+     if (pDesc->PS.pShaderBytecode) {
+       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
+@@ -648,7 +688,8 @@
+       data_ps.unorm_output_reg_mask = 0;
+       data_ps.sample_mask = pDesc->SampleMask;
+       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+-      data_ps.next = &common;
++      auto pixel_common = common;
++      data_ps.next = &pixel_common;
+ 
+       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+       for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
+@@ -667,15 +708,15 @@
+       rootsig.next = &data_ps;
+ 
+ #if UINTPTR_MAX == UINT64_MAX
+-      ps_hit = ps_cache.find(rootsig, common, nullptr, nullptr, &data_ps, ref_ps);
++      ps_hit = ps_cache.find(rootsig, pixel_common, nullptr, nullptr, &data_ps, ref_ps);
+       if (!ps_hit)
+ #endif
+       {
+ #if UINTPTR_MAX == UINT64_MAX
+         if (ps_reflected) {
+           MTL_SHADER_REFLECTION fresh{};
+-          if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &fresh)))
+-            return hr;
++          if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &fresh, &ps_dxil)))
++            return failed_pixel_setup(hr);
+           // InitializePSO already consumed the reflection. On disagreement,
+           // disable the cache and rebuild all dependent state from scratch.
+           if (!ps_cache.validate(ref_ps, fresh))
+@@ -686,14 +727,42 @@
+         auto sha1 = Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
+         std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
+         SM50ShaderBitcode ps_bitcode;
+-        if (SM50Compile(
+-                shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+-            )) {
+-          ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
++        auto *pixel_args = reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&rootsig);
++        SM50Error pixel_error;
++        bool handled = false;
++        int pixel_status = -1;
++#if defined(_WIN64) && defined(__x86_64__)
++        // Only two independent DXIL translations overlap. All reflection, cache
++        // access, library creation and pipeline state stay on the original thread.
++        if (defer && ps_dxil) {
++          SM50_SHADER_TRANSLATE_PAIR_DATA request{};
++          request.header = {vertex_args, SM50_SHADER_TRANSLATE_PAIR_V1};
++          request.size = sizeof(request);
++          request.pixel = shader_ps;
++          request.args = pixel_args;
++          request.name = ps_name.c_str();
++          request.code = &ps_bitcode;
++          request.error = &pixel_error;
++          if (FAILED(hr = vertex(&request.header)))
++            return hr;
++          handled = request.handled;
++          pixel_status = request.result;
++        } else if (need_vertex && FAILED(hr = vertex(vertex_args))) {
++          return hr;
++        }
++#endif
++        if (!handled)
++          pixel_status = SM50Compile(shader_ps, pixel_args, ps_name.c_str(), &ps_bitcode, &pixel_error);
++        if (pixel_status) {
++          ERR("Failed to compile ps shader: ", pixel_error ? SM50GetErrorMessageString(pixel_error) : "no compiler diagnostic");
+           return E_FAIL;
+         }
+-        SM50_COMPILED_BITCODE out;
++        if (!ps_bitcode)
++          return E_FAIL;
++        SM50_COMPILED_BITCODE out{};
+         SM50GetCompiledBitcode(ps_bitcode, &out);
++        if (!out.Data || !out.Size)
++          return E_FAIL;
+         auto data = WMT::MakeDispatchData(out.Data, out.Size);
+         auto lib = metal.newLibrary(data, err);
+         ps_func = lib.newFunction(ps_name.c_str());
+@@ -702,6 +771,12 @@
+ #endif
+       }
+     }
++
++    // A pixel cache hit can leave a cold vertex stage to finish.
++    if (need_vertex && FAILED(hr = vertex(vertex_args)))
++      return hr;
++    vertex_reads = inputs;
++    vertex_reads.next = nullptr;
+ 
+     // PSO
+     {

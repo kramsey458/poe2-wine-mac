@@ -12,12 +12,24 @@ import Foundation
 
         let clean = resolve()
         precondition(clean.dxmtExperiments(grid: true, supportsTuning: true).isEmpty)
+        prefs.set(true, forKey: LaunchOptions.parallelStagesKey)
+        for scaled in [false, true] {
+            precondition(resolve().dxmtExperiments(grid: scaled, supportsTuning: true) ==
+                         ["DXMT_LAB_PARALLEL_STAGES": "1"])
+            precondition(resolve().dxmtExperiments(grid: scaled, supportsTuning: false).isEmpty)
+            precondition(resolve(shift: true).dxmtExperiments(grid: scaled, supportsTuning: true).isEmpty)
+        }
+        prefs.set(false, forKey: LaunchOptions.parallelStagesKey)
         for k in [LaunchOptions.reuseStagesKey, LaunchOptions.stableDetailKey, LaunchOptions.smoothTimingKey] {
             prefs.set(true, forKey: k)
         }
         let reuse = ["DXMT_LAB_STAGE_CACHE": "reuse"]
         let quality = ["DXMT_LAB_STAGE_CACHE": "reuse", "DXMT_LAB_STABLE": "1"]
         precondition(resolve().dxmtExperiments(grid: true, supportsTuning: true) == quality)
+        prefs.set(true, forKey: LaunchOptions.parallelStagesKey)
+        precondition(resolve().dxmtExperiments(grid: false, supportsTuning: true) ==
+                     ["DXMT_LAB_PARALLEL_STAGES": "1", "DXMT_LAB_STAGE_CACHE": "reuse"])
+        prefs.set(false, forKey: LaunchOptions.parallelStagesKey)
         precondition(resolve().dxmtExperiments(grid: true, supportsTuning: false).isEmpty)
         precondition(!clean.inputPacing && !resolve(["--queue-2"]).inputPacing)
         prefs.set(true, forKey: LaunchOptions.inputPacingKey)

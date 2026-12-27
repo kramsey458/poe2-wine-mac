@@ -17,6 +17,20 @@ The second uses [grid 76](../labs/dxmt/Grid.md#local-observations), a shorter qu
 
 We still saw occasional 25–32 ms gaps in the longer run. A populated endgame map with combat, movement and particles could behave very differently.
 
+## What happened in combat
+
+One M5 Pro development session on the built-in panel used the same graphics settings throughout, with a 2432 × 1368 backbuffer reconstructed at 3008 × 1692. The game also had NIS Ultra Quality selected. Dynamic resolution and dynamic particle culling were off. We counted frames over complete foreground timing windows.
+
+| Period | Frames | Time | Average FPS | Mean GPU time per frame | Longest displayed gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before the encounter | 4,091 | 40.99 s | 99.8 | 8.50 ms | 41 ms |
+| Fighting | 3,006 | 46.99 s | 64.0 | 15.25 ms | 40 ms |
+
+Every one of the 47 combat windows exceeded the 11.11 ms GPU budget for 90 FPS. We would need to remove about 4.14 ms from the average frame, and more in the busiest moments. The slowest window averaged 47.5 FPS. This was one campaign encounter on an earlier development renderer. Endgame performance and any gains from the new shader settings remain open questions.
+
+The longest pauses were at scene changes. One gap reached 329 ms in a window where the longest recorded GPU work was 19 ms. The aggregate counters cannot tell us how the remaining time was spent. [Optional interval diagnostics](../labs/dxmt/Play.md#investigating-pauses) can help separate submission, GPU and presentation delays in a future run.
+
+
 ## Repeated shader compilation
 
 When two effects use the same shader with different blend settings, DXMT can now reuse the compiled shader and still build each pipeline separately. This could shorten a hitch when loading an effect. It won't make a shader run faster once it's on the GPU. [Shader reuse](../labs/dxmt/Desk.md#shader-reuse) starts off.
@@ -34,6 +48,23 @@ We measured the time spent inside DX12 graphics pipeline creation on this M5 Pro
 The smaller groups are part of the full run. We verified the translations first, then alternated separate processes in the order off, reuse, reuse, off, reuse, off, off, reuse. Each cell is the median of four run totals or four per-run percentiles. The full totals ranged from 1,232 to 1,446 ms off and 826 to 1,025 ms with reuse. Rendering and readback are outside the timer.
 
 Each reuse run hit 316 vertex and 316 pixel stages out of 1,536 lookups, with 776 evictions. The verify run found zero disagreements. A separate DXBC control took 1,716 ms off and 1,095 ms with reuse overall, but the no-hit group took 568 and 616 ms respectively. This is one synthetic workload. We haven't measured a reduction in PoE 2 hitches from this change.
+
+### Simultaneous requests in 0.22.0
+
+With reuse enabled, earlier builds could retranslate a shader simply because another worker was reading its entry. Now readers can share it. Publication and eviction still require exclusive access. The [four-worker probe](../labs/dxmt/RUN.md#four-workers-using-the-same-shaders) used the same workload and reuse setting for both builds, with parallel translation disabled. We ran four fresh processes per block in old, new, new, old order. All 16 processes passed the 16,384-pixel check.
+
+| Four workers, 256 warm requests per process | Exclusive readers | Shared readers |
+| --- | ---: | ---: |
+| Median sum of 64 wave spans | 17.48 ms | 2.15 ms |
+| Median of the eight p95 call times | 467.65 µs | 46.75 µs |
+| Stages retranslated across 4,096 measured requests | 267 | 0 |
+
+The roughly tenfold change applies to the p95 cost of a warm pipeline call in this fixture. It does not predict the change in game FPS or how often the game asks for a matching shader.
+
+### First use of new shaders
+
+The separate **Parallel** option can translate the vertex and pixel shader for one new pipeline concurrently. We measured [56 new pipelines](../labs/dxmt/RUN.md) after eight warmup requests in each fresh process, four runs per mode in interleaved order. The medians for one creator were 40.76 ms with normal translation and 31.60 ms with pairing. With four creators the same measure rose from 13.54 to 14.65 ms. With eight creators it fell from 11.42 to 10.14 ms but the p95 call time increased slightly. The system's compiler caches may have been warm. Keep this option off if you see new stalls.
+
 
 ## Frame delivery and input
 

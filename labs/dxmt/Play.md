@@ -60,7 +60,22 @@ python3 -IB labs/dxmt/play.py check --profile "$PROFILE" --source-sha256 "$SOURC
 python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURCE_SHA" --shaders reuse
 ```
 
-The selected game process gets `DXMT_LAB_STAGE_CACHE` only for reuse or verification. Profile preparation and the three required build probes keep their existing defaults. See [the optional workload](RUN.md#graphics-pipeline-reuse) for the counter format.
+To try translating new stages concurrently, pass `--shaders parallel`. To reuse exact matches and try pairing eligible misses, choose `--shaders reuse-parallel`. These options can make an already parallel workload slower. The default is `--shaders off`. Only the selected game receives the requested flags. Preparation and the three required build probes keep their existing defaults. [Run the optional tests](RUN.md#graphics-pipeline-reuse).
+
+## Investigating pauses
+
+Append `--hitches` to one `play` command to log sparse timing counters. Omit the option on the next launch to turn it off. The extra callbacks can add overhead. Close the game, then read the largest recorded intervals locally.
+
+```sh
+python3 -IB labs/dxmt/hitches.py --limit 5 "$PROFILE/Logs/Game.log"
+```
+
+The log can include previous launches and other private information. Keep it local. The reader prints only matching numeric timing fields. Each row relates two displayed frames. It samples occasional normal frames and includes request or display gaps of at least 20 ms, drops and lost observations. A hidden or sleeping display can produce no usable rows. Use these sparse rows to investigate a pause. They cannot give an overall FPS or percentile.
+
+- `gap` measures the time between two Metal presentation timestamps in microseconds. `calls` measures the interval between presentation requests. A positive `request_minus_previous_show` means the second request followed the previous display.
+- `queue.busy` adds the observed command buffer intervals on the presenting queue without counting overlaps twice. `queue.lag` measures time from the end of that GPU work to presentation. Queue coverage omits other GPU clients.
+- `presenting_thread` reports time in shader translation, library creation, graphics and compute pipelines, drawable acquisition and an unclassified remainder. `all_threads` counts completed operations across threads, so these durations can overlap. They do not establish which operation blocked the game.
+- Prefer rows with zero `flags`, `drop` and `lost`. The reader omits incomplete GPU or CPU groups and stops attributing rows if the renderer detects multiple presentation sources. Missing callbacks may leave the last interval unreported. These counters cannot measure controller-to-screen latency.
 
 ## Offline checks
 

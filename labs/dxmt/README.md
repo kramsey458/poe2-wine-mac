@@ -18,6 +18,15 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Shader compilation and frame intervals in 0.22.0
+
+[**H → 2 · Reuse**](Desk.md#shader-reuse) allows overlapping requests for already compiled vertex and pixel stages. Each reader pins the matching entry while building its own pipeline. An exclusive writer still owns replacement. The shader key, capacity and eviction policy stay the same. See [the four-worker test](../../docs/Performance.md#simultaneous-requests-in-0220).
+
+[Patch 42](patches/42-parallel-stages.patch) adds optional parallel translation when both stages of an eligible DXIL graphics pipeline are new. A single additional native worker can translate the vertex stage while the calling thread translates the pixel stage. The caller waits for both results. A busy worker, a change of creator or unsupported input keeps the ordinary path. The shader cache, device and Metal pipeline remain on the caller. This can help a serial workload and slow one that is already parallel. Both experiments default to off.
+
+[Patch 43](patches/43-frame-intervals.patch) adds [opt-in timing diagnostics](Play.md#investigating-pauses) for long frames. You can inspect the numeric records locally, without capturing game images or inputs.
+
+
 ## Moving detail in 0.21.0
 
 [Stable](Grid.md#stable-filter) is an optional filter for grid 76. It changes how the final draw combines the same eight samples, using a shared color adjustment to keep saturated strokes from splitting into different colored edges. The default is Original. The new filter has passed offscreen Metal checks. Its effect on live play is unverified.

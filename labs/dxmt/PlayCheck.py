@@ -73,6 +73,20 @@ class Recipe(unittest.TestCase):
         with self.assertRaises(ValueError):
             play.environment(root, "tester", True, game=True, timing="off-menu")
 
+    def test_hitches_are_opt_in_and_game_only(self):
+        key = "DXMT_LAB_HITCHES"
+        with patch.dict(os.environ, {key: "all"}):
+            for grid in (True, False):
+                base = play.environment(Path("trial"), "tester", grid, game=True)
+                self.assertNotIn(key, base)
+                traced = play.environment(Path("trial"), "tester", grid, game=True, hitches=True)
+                self.assertEqual(traced.pop(key), "1")
+                self.assertEqual(traced, base)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, hitches=True)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, game=True, hitches="all")
+
     def test_shader_reuse_must_be_enabled_for_the_game_explicitly(self):
         key = "DXMT_LAB_STAGE_CACHE"
         with patch.dict(os.environ, {key: "reuse"}):
@@ -88,6 +102,20 @@ class Recipe(unittest.TestCase):
                         else:
                             with self.assertRaises(ValueError):
                                 play.environment(Path("trial"), "tester", scaled, game=game, shaders=mode)
+
+    def test_parallel_translation_is_opt_in_and_independent_of_cache(self):
+        pair, log, cache = "DXMT_LAB_PARALLEL_STAGES", "DXMT_LAB_PAIR_LOG", "DXMT_LAB_STAGE_CACHE"
+        with patch.dict(os.environ, {pair: "1", log: "1", cache: "verify"}):
+            for scaled in (False, True):
+                for mode in play.SHADERS:
+                    env = play.environment(Path("trial"), "tester", scaled, game=True, shaders=mode)
+                    self.assertNotIn(log, env)
+                    self.assertEqual(env.get(pair), "1" if mode in ("parallel", "reuse-parallel") else None)
+                    expected = {"reuse": "reuse", "verify": "verify", "reuse-parallel": "reuse"}.get(mode)
+                    self.assertEqual(env.get(cache), expected)
+                    if mode != "off":
+                        with self.assertRaises(ValueError):
+                            play.environment(Path("trial"), "tester", scaled, shaders=mode)
 
     def test_stable_filter_is_only_for_scaled_gameplay(self):
         name = "DXMT_LAB_STABLE"
@@ -116,7 +144,7 @@ class Recipe(unittest.TestCase):
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
-                         "41-stable-grid.patch"} <= names)
+                         "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

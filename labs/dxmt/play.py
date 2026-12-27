@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
-SHADERS = ("off", "reuse", "verify")
+SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
 
@@ -200,7 +200,9 @@ def display_ok():
         cg.CGDisplayModeRelease(mode)
 
 
-def environment(root, account, scaled, *, game=False, timing="standard", shaders="off", image_filter="original"):
+def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
+                image_filter="original", hitches=False):
+    require(isinstance(hitches, bool) and (game or not hitches), "Frame diagnostics require a game launch.")
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
@@ -222,8 +224,12 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
         # Keep the boot policy identical to the probes. Restrict the game and
         # its patcher only. The separate D3D11 device probe keeps its own DLL.
         env["WINEDLLOVERRIDES"] += ";nvapi64,nvngx,d3d11,d3d10core=d"
-        if shaders != "off":
-            env["DXMT_LAB_STAGE_CACHE"] = shaders
+        if shaders in ("reuse", "reuse-parallel", "verify"):
+            env["DXMT_LAB_STAGE_CACHE"] = "verify" if shaders == "verify" else "reuse"
+        if shaders in ("parallel", "reuse-parallel"):
+            env["DXMT_LAB_PARALLEL_STAGES"] = "1"
+        if hitches:
+            env["DXMT_LAB_HITCHES"] = "1"
         if scaled:
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
@@ -357,11 +363,13 @@ def launch(args, account):
         timing = getattr(args, "timing", "standard")
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
+        hitches = getattr(args, "hitches", False)
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
-                          shaders=shaders, image_filter=image_filter)
+                          shaders=shaders, image_filter=image_filter, hitches=hitches)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
-                  f"Shader reuse {shaders}. Picture filter {image_filter}. No launch.")
+                  f"Shader mode {shaders}. Picture filter {image_filter}. "
+                  f"Frame diagnostics {'on' if hitches else 'off'}. No launch.")
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -391,10 +399,12 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--hitches", action="store_true",
+                           help="Record sparse frame timing counters in the private game log")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
                            help="Optional grid 76 picture filter")
             p.add_argument("--shaders", choices=SHADERS, default="off",
-                           help="Reuse exact graphics stages, verify against a fresh compile, or leave off")
+                           help="Choose exact stage reuse, cache verification or parallel DXIL translation")
             p.add_argument("--timing", choices=("standard", "responsive", "smooth"), default="standard",
                            help="Optional grid 76 frame delivery policy")
         if action == "prepare":

@@ -22,7 +22,7 @@ Wine lets the Windows game run on macOS. DXMT turns the game’s graphics comman
 | The Windows installer only, or an existing **PoE 2 Wine.app** | The [Apple D3DMetal launcher](docs/Setup.md) supports the installer and has its own requirements. |
 | No game, just an interest in graphics work | Run the [offline renderer checks](labs/dxmt/Iteration.md) without signing in. |
 
-**Already on DXMT 0.17–0.20.0?** Close the game and choose **R** to update the renderer in your current profile. This includes [texture detail](labs/dxmt/README.md#texture-detail-in-0195) and [color compatibility](labs/dxmt/README.md#texture-compatibility-in-0194) fixes. **B** starts a new profile.
+**Already on DXMT 0.17 through 0.21?** Close the game and choose **R** to update the renderer in your existing profile. Keep the matching checkout and proof for your old build. **B** starts a new profile.
 
 ### 1. Get the prerequisites
 
@@ -57,15 +57,15 @@ Start with **Retina**. If you have a single unmirrored built-in 1512 × 982 poin
 
 On grid 76, [**T · Timing**](labs/dxmt/Desk.md#frame-timing-on-grid-76) offers **Responsive** to limit how far the CPU runs ahead or **Smooth** to reduce uneven motion at the cost of some extra delay. Choose **Standard** to return to the default.
 
-**New in 0.21.0** · If thin lines shimmer as you move on grid 76, try [**F · Picture filter**](labs/dxmt/Desk.md#picture-filter-on-grid-76) → **2 · Stable**. It uses the same resolution. **1 · Original** restores the default.
+If thin lines shimmer as you move on grid 76, try [**F · Picture filter**](labs/dxmt/Desk.md#picture-filter-on-grid-76) → **2 · Stable**. It uses the same resolution. **1 · Original** restores the default.
 
-[**H · Shader reuse**](labs/dxmt/Desk.md#shader-reuse) can save repeated setup work when several effects share a shader. It’s experimental and starts off. It leaves resolution, shadows and texture detail alone.
+**New in 0.22.0** · Try [**H · Shader compilation**](labs/dxmt/Desk.md#shader-reuse) → **2 · Reuse** if new effects cause hitches. Several workers can now read the same compiled shader at once. **4 · Parallel** is a separate experiment for new shaders and can slow some workloads. **1 · Off** is the default. Neither option changes your graphics settings.
 
 ## How fast is it?
 
 On one M5 Pro, overlapping GPU work in DXMT increased displayed throughput from **70.11 to 72.52 FPS** at 3016 × 1702 in a stationary Clearfell scene. A different profile reached **100.5 FPS with the map closed and 97.1 with it open** using grid 76 and lower screen-space shadow detail. That profile shades 34.6% fewer pixels than the output contains.
 
-These are development measurements. Busy fights, input-to-screen delay and performance on the public Finder build remain open questions. [See the methods and earlier CrossOver comparison](docs/Performance.md).
+In another development session the same settings delivered **99.8 FPS before an encounter and 64.0 FPS during the fight**. The GPU work per frame nearly doubled. Playable results depend on the scene. The public Finder launch path and controller response still need in-game testing. [Measurements, limits and earlier CrossOver comparison](docs/Performance.md).
 
 ## Set up with a coding agent
 

@@ -1,0 +1,402 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -124,10 +124,242 @@
+   return STATUS_SUCCESS;
+ }
+ 
++// Optional numeric timing. No command, resource or thread identities are emitted.
++#include <os/lock.h>
++#include <objc/runtime.h>
++#include <string.h>
++
++static bool h_all_rows;
++static bool h_on(void) {
++  static dispatch_once_t once;
++  static bool enabled;
++  dispatch_once(&once, ^{
++    const char *s = getenv("DXMT_LAB_HITCHES");
++    h_all_rows = s && !strcmp(s, "all");
++    enabled = h_all_rows || (s && !strcmp(s, "1"));
++  });
++  return enabled;
++}
++
++// Begin interval accounting
++enum { H_AIR, H_LIB, H_RENDER, H_COMPUTE, H_ACQ, H_KINDS, H_CAP = 64 };
++enum { H_PARTIAL = 1, H_CALLER = 2, H_DROP = 4, H_CLOCK = 8, H_CPU = 16 };
++struct h_cpu { uint64_t us[H_KINDS], render, compute, bad; };
++struct h_frame {
++  uint64_t ticket, request, shown, caller, gpu_end, busy;
++  struct h_cpu local, total;
++  unsigned flags;
++  bool got_gpu, got_show, gpu_anchor;
++};
++struct h_row {
++  struct h_frame prev, curr;
++  struct h_cpu self, all;
++  uint64_t gap, calls, gpu_gap, rest, lag, dropped, lost;
++  unsigned flags;
++};
++static uint64_t h_us(double t) { return t > 0 && t < 1e12 ? (uint64_t)(t * 1e6 + .5) : 0; }
++static os_unfair_lock h_lock = OS_UNFAIR_LOCK_INIT;
++static struct h_frame h_slots[H_CAP], h_prev;
++static struct h_cpu h_total;
++static uint64_t h_counter, h_seq, h_next = 1, h_lost, h_drop, h_busy;
++static unsigned h_flags;
++static bool h_stop, h_printing;
++static _Thread_local struct h_cpu h_local;
++static _Thread_local uint64_t h_caller;
++
++struct h_timer { uint64_t start; unsigned kind; };
++static void h_finish(struct h_timer *t) {
++  if (!t->start) return;
++  uint64_t end = h_us(CACurrentMediaTime());
++  uint64_t elapsed = end >= t->start ? end - t->start : 0;
++  os_unfair_lock_lock(&h_lock);
++  h_total.us[t->kind] += elapsed;
++  h_local.us[t->kind] += elapsed;
++  if (t->kind == H_RENDER) { ++h_total.render; ++h_local.render; }
++  if (t->kind == H_COMPUTE) { ++h_total.compute; ++h_local.compute; }
++  if (end < t->start) { ++h_local.bad; ++h_total.bad; }
++  os_unfair_lock_unlock(&h_lock);
++}
++#define H_TIMER(k) struct h_timer h_t __attribute__((cleanup(h_finish))) = {h_on() ? h_us(CACurrentMediaTime()) : 0, k}
++
++// Reserve under h_lock. One owner per presenting thread, never an OS identifier.
++static uint64_t h_reserve(uint64_t now) {
++  if (!h_caller) h_caller = ++h_counter;
++  uint64_t i = ++h_seq;
++  if (i - h_next >= H_CAP) {
++    ++h_next;
++    ++h_lost;
++    h_prev = (struct h_frame){0};
++    h_busy = h_drop = h_flags = 0;
++  }
++  h_slots[i % H_CAP] = (struct h_frame){.ticket=i, .request=now, .caller=h_caller,
++                                       .local=h_local, .total=h_total};
++  return i;
++}
++
++// The DX12 waiting thread consumes each queue in submission order. A buffer
++// may have multiple status reads. Charge their union once, clipped at the
++// previous present command's GPU end. Late status never implies idle time.
++struct h_gpu { uint64_t ticket, start, end, busy; unsigned flags; };
++static _Thread_local struct h_gpu h_seen;
++static void h_complete(uint64_t i, uint64_t a, uint64_t b) {
++  struct h_gpu *g = &h_seen;
++  if (i && i == g->ticket) return;
++  if (!a || b < a || a < g->start) g->flags |= H_PARTIAL;
++  if (a && b >= a) {
++    uint64_t start = a > g->end ? a : g->end;
++    if (b > start) g->busy += b - start;
++    if (b > g->end) g->end = b;
++    g->start = a;
++  }
++  if (!i) return;
++  if (g->ticket + 1 != i || !b || b != g->end) g->flags |= H_PARTIAL;
++  os_unfair_lock_lock(&h_lock);
++  struct h_frame *f = &h_slots[i % H_CAP];
++  if (f->ticket == i && !f->got_gpu) {
++    f->busy = g->busy;
++    f->gpu_end = b;
++    f->gpu_anchor = a && b >= a && b == g->end && i > g->ticket;
++    f->flags |= g->flags;
++    f->got_gpu = true;
++  }
++  os_unfair_lock_unlock(&h_lock);
++  g->ticket = i;
++  g->busy = g->flags = 0;
++}
++
++static struct h_cpu h_delta(struct h_cpu b, struct h_cpu a) {
++  for (unsigned k = 0; k < H_KINDS; ++k) b.us[k] -= a.us[k];
++  b.render -= a.render;
++  b.compute -= a.compute;
++  b.bad -= a.bad;
++  return b;
++}
++
++// Consume in ticket order only after both times arrive. A missing callback
++// eventually expires on slot reuse, resetting the comparison anchor.
++static bool h_take(struct h_row *r) {
++  while (h_next <= h_seq) {
++    struct h_frame f = h_slots[h_next % H_CAP];
++    if (f.ticket != h_next || !f.got_gpu || !f.got_show) break;
++    ++h_next;
++    h_busy += f.busy;
++    h_flags |= f.flags;
++    if (!f.shown && !(f.flags & H_CLOCK)) { ++h_drop; continue; }
++    struct h_frame p = h_prev;
++    f.busy = h_busy;
++    *r = (struct h_row){.prev=p, .curr=f, .dropped=h_drop, .lost=h_lost,
++                         .flags=h_flags | (h_drop ? H_DROP : 0)};
++    h_busy = h_drop = h_flags = 0;
++    if (!f.request || f.shown < f.request || (f.flags & H_CLOCK) ||
++        (p.ticket && (f.request <= p.request || f.shown <= p.shown))) {
++      h_prev = (struct h_frame){0};
++      ++h_lost;
++      continue;
++    }
++    h_prev = f;
++    if (!p.ticket) continue;
++    r->gap = f.shown - p.shown;
++    r->calls = f.request - p.request;
++    r->all = h_delta(f.total, p.total);
++    if (r->all.bad) r->flags |= H_CPU;
++    if (p.caller == f.caller) {
++      r->self = h_delta(f.local, p.local);
++      uint64_t covered = 0;
++      for (unsigned k = 0; k < H_KINDS; ++k) covered += r->self.us[k];
++      if (r->self.bad || covered > r->calls) r->flags |= H_CPU;
++      else r->rest = r->calls - covered;
++    } else r->flags |= H_CALLER;
++    if (!p.gpu_anchor || !f.gpu_anchor || p.gpu_end < p.request || f.gpu_end <= p.gpu_end || f.gpu_end < f.request ||
++        f.gpu_end > f.shown || p.gpu_end > p.shown) r->flags |= H_PARTIAL;
++    else {
++      r->gpu_gap = f.gpu_end - p.gpu_end;
++      r->lag = f.shown - f.gpu_end;
++      if (f.busy > r->gpu_gap) r->flags |= H_PARTIAL;
++    }
++    if (h_all_rows || r->calls >= 20000 || r->gap >= 20000 || f.ticket % 120 == 0 ||
++        p.ticket == 1 || h_lost || r->dropped) {
++      h_lost = 0;
++      return true;
++    }
++  }
++  return false;
++}
++
++static void h_write(const struct h_row *r) {
++  const struct h_cpu *s = &r->self, *a = &r->all;
++  fprintf(stderr, "\nLABHITCH n=%llu req=%llu show=%llu end=%llu gap=%llu calls=%llu "
++          "gpuGap=%llu busy=%llu lag=%llu air=%llu lib=%llu gfx=%llu cs=%llu acq=%llu rest=%llu "
++          "gfxN=%llu csN=%llu allAir=%llu allLib=%llu allGfx=%llu allCs=%llu allGfxN=%llu allCsN=%llu flags=%u drop=%llu lost=%llu\n",
++          r->curr.ticket,r->curr.request,r->curr.shown,r->curr.gpu_end,r->gap,r->calls,
++          r->gpu_gap,r->curr.busy,r->lag,s->us[H_AIR],s->us[H_LIB],s->us[H_RENDER],s->us[H_COMPUTE],
++          s->us[H_ACQ],r->rest,s->render,s->compute,a->us[H_AIR],a->us[H_LIB],a->us[H_RENDER],a->us[H_COMPUTE],
++          a->render,a->compute,r->flags,r->dropped,r->lost);
++}
++
++static void h_shown(uint64_t i, double shown) {
++  os_unfair_lock_lock(&h_lock);
++  struct h_frame *f = &h_slots[i % H_CAP];
++  if (f->ticket == i && !f->got_show) {
++    f->got_show = true;
++    f->shown = h_us(shown);
++    if (!f->shown && shown != 0) f->flags |= H_CLOCK;
++  }
++  // Only presentation callbacks print. Keep queue completion, resource release
++  // and all other callbacks independent of the log sink.
++  if (!h_printing && !h_stop) {
++    h_printing = true;
++    struct h_row row;
++    for (unsigned n = 0; n < H_CAP && !h_stop && h_take(&row); ++n) {
++      os_unfair_lock_unlock(&h_lock);
++      h_write(&row);
++      os_unfair_lock_lock(&h_lock);
++    }
++    h_printing = false;
++  }
++  os_unfair_lock_unlock(&h_lock);
++}
++// End interval accounting
++
++static char h_layer_key, h_queue_key, h_buffer_key;
++static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
++  id layer = [drawable respondsToSelector:@selector(layer)] ? [(id<CAMetalDrawable>)drawable layer] : nil;
++  id queue = cmd.commandQueue;
++  bool warn = false;
++  uint64_t i = 0;
++  os_unfair_lock_lock(&h_lock);
++  if (!h_stop && layer && queue && !h_seq) {
++    objc_setAssociatedObject(layer,&h_layer_key,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    objc_setAssociatedObject(queue,&h_queue_key,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  }
++  if (!h_stop && !drawable) {
++    h_lost += h_seq + 2 - h_next;
++    h_next = h_seq + 1;
++    h_prev = (struct h_frame){0};
++    h_busy = h_drop = h_flags = 0;
++  } else if (!h_stop && layer && queue && objc_getAssociatedObject(layer,&h_layer_key) &&
++             objc_getAssociatedObject(queue,&h_queue_key)) {
++    i = h_reserve(h_us(CACurrentMediaTime()));
++  } else if (!h_stop) warn = h_stop = true;
++  os_unfair_lock_unlock(&h_lock);
++  if (warn) fprintf(stderr,"\nLABHITCH ambiguous=1\n");
++  if (!i) return;
++  objc_setAssociatedObject(cmd,&h_buffer_key,@(i),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  [drawable addPresentedHandler:^(id<MTLDrawable> result) { h_shown(i,result.presentedTime); }];
++}
++static void h_status(id<MTLCommandBuffer> cmd, uint64_t status) {
++  if (status < MTLCommandBufferStatusCompleted || !h_on() ||
++      !objc_getAssociatedObject(cmd.commandQueue,&h_queue_key)) return;
++  NSNumber *token = objc_getAssociatedObject(cmd,&h_buffer_key);
++  const bool good = status == MTLCommandBufferStatusCompleted;
++  h_complete(token.unsignedLongLongValue, good ? h_us(cmd.GPUStartTime) : 0, good ? h_us(cmd.GPUEndTime) : 0);
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_status(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+   params->ret = [(id<MTLCommandBuffer>)params->handle status];
++  h_status((id<MTLCommandBuffer>)params->handle, params->ret);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -348,6 +580,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newLibrary(void *obj) {
++  H_TIMER(H_LIB);
+   struct unixcall_mtldevice_newlibrary *params = obj;
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   NSError *err = NULL;
+@@ -358,6 +591,7 @@
+ 
+ static NTSTATUS
+ _MTLLibrary_newFunction(void *obj) {
++  H_TIMER(H_LIB);
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+@@ -382,6 +616,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newComputePipelineState(void *obj) {
++  H_TIMER(H_COMPUTE);
+   struct unixcall_mtldevice_newcomputepso *params = obj;
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   const struct WMTComputePipelineInfo *info = params->info.ptr;
+@@ -532,6 +767,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newRenderPipelineState(void *obj) {
++  H_TIMER(H_RENDER);
+   struct unixcall_mtldevice_newrenderpso *params = obj;
+   const struct WMTRenderPipelineInfo *info = params->info.ptr;
+   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+@@ -597,6 +833,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newMeshRenderPipelineState(void *obj) {
++  H_TIMER(H_RENDER);
+   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
+   const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
+   MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
+@@ -1315,7 +1552,8 @@
+ // Presentation is distinct from command completion. The callbacks report
+ // aggregate timings only. They never request drawable or texture contents.
+ static void
+-trace_drawable(id<MTLDrawable> drawable) {
++trace_drawable(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
++  if (h_on()) h_submit(cmd, drawable);
+   static dispatch_once_t once;
+   static bool enabled;
+   dispatch_once(&once, ^{
+@@ -1344,7 +1582,7 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+-  trace_drawable((id<MTLDrawable>)params->arg);
++  trace_drawable((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -1352,7 +1590,7 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
+-  trace_drawable((id<MTLDrawable>)params->arg0);
++  trace_drawable((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg0);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+@@ -1644,6 +1882,7 @@
+ 
+ static NTSTATUS
+ _MetalLayer_nextDrawable(void *obj) {
++  H_TIMER(H_ACQ);
+   struct unixcall_generic_obj_obj_ret *params = obj;
+   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+   return STATUS_SUCCESS;
+@@ -1782,6 +2021,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50Initialize(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_initialize_params *params = args;
+ 
+   params->ret =
+@@ -1880,6 +2120,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50Compile(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_compile_params *params = args;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data = params->args;
+ #if defined(__x86_64__) && !defined(DXMT_NATIVE)
+@@ -1936,6 +2177,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50CompileTessellationPipelineHull(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_compile_tessellation_pipeline_hull_params *params = args;
+ 
+   params->ret = SM50CompileTessellationPipelineHull(
+@@ -1947,6 +2189,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50CompileTessellationPipelineDomain(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_compile_tessellation_pipeline_domain_params *params = args;
+ 
+   params->ret = SM50CompileTessellationPipelineDomain(
+@@ -1958,6 +2201,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50CompileGeometryPipelineVertex(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_compile_geometry_pipeline_vertex_params *params = args;
+ 
+   params->ret = SM50CompileGeometryPipelineVertex(
+@@ -1969,6 +2213,7 @@
+ 
+ static NTSTATUS
+ thunk_SM50CompileGeometryPipelineGeometry(void *args) {
++  H_TIMER(H_AIR);
+   struct sm50_compile_geometry_pipeline_geometry_params *params = args;
+ 
+   params->ret = SM50CompileGeometryPipelineGeometry(
+@@ -2583,6 +2828,7 @@
+ 
+ static NTSTATUS
+ _MTLLibrary_newFunctionWithConstants(void *obj) {
++  H_TIMER(H_LIB);
+   struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
+   id<MTLLibrary> library = (id<MTLLibrary>)params->library;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
+@@ -3045,7 +3291,7 @@
+     if (!layer || layer.maximumDrawableCount != 2 || layer.displaySyncEnabled ||
+         layer.presentsWithTransaction || !drawable.texture)
+       break;
+-    trace_drawable(drawable);
++    trace_drawable(cmdbuf, drawable);
+     [cmdbuf presentDrawable:drawable atTime:CACurrentMediaTime()];
+     params->ret = 1;
+     break;
+@@ -3071,6 +3317,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newTileRenderPipelineState(void *obj) {
++  H_TIMER(H_RENDER);
+   struct unixcall_mtldevice_newrenderpso *params = obj;
+   const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
+   MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
+@@ -3298,6 +3545,7 @@
+ 
+ static NTSTATUS
+ _MTLDevice_newLibraryWithSource(void *obj) {
++  H_TIMER(H_LIB);
+   struct unixcall_mtldevice_newlibrarywithsource *params = obj;
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   NSString *source =

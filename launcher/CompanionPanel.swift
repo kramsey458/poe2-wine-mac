@@ -55,6 +55,8 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMen
             parent.submenu = experiments
             option("Reuse Compiled Shaders", key: LaunchOptions.reuseStagesKey,
                    tip: "Reuse matching vertex and pixel functions during this session. New combinations may cost more to compile.", in: experiments)
+            option("Compile Shaders in Parallel", key: LaunchOptions.parallelStagesKey,
+                   tip: "Use up to one extra CPU thread for new shader pairs. Turn this off if loading becomes uneven.", in: experiments)
             if renderer == .dxmtGrid {
                 option("Steadier Fine Detail", key: LaunchOptions.stableDetailKey,
                        tip: "Reduce shimmer along fine edges. Some details can look softer.", in: experiments)

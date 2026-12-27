@@ -129,7 +129,7 @@ def call(action, *args):
 
 
 TIMING = ("standard", "responsive", "smooth")
-SHADERS = ("off", "reuse", "verify")
+SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 
 
@@ -401,7 +401,7 @@ def menu():
     print("PoE 2  •  DXMT source preview")
     print("G  Check game folder before setup     See labs/dxmt/Inputs.md for build instructions")
     print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
-    print("F  Picture filter     H  Shader reuse  (experimental)")
+    print("F  Picture filter     H  Shader compilation  (experimental)")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
@@ -424,10 +424,12 @@ def menu():
         print("1  Off      Compile each pipeline normally (default)")
         print("2  Reuse    Keep matching vertex and pixel shaders in memory for this run")
         print("3  Verify   Compile fresh and check the cache for mismatches")
-        number = input("Choose 1, 2 or 3, or press Return to cancel  ").strip()
+        print("4  Parallel       Translate a new vertex and pixel shader together when possible")
+        print("5  Reuse + parallel    Try both in this profile")
+        number = input("Choose 1–5, or press Return to cancel  ").strip()
         if not number:
             raise SystemExit(0)
-        need(number in ("1", "2", "3"), "Choose one of the listed numbers.")
+        need(number in ("1", "2", "3", "4", "5"), "Choose one of the listed numbers.")
         return argparse.Namespace(action="shaders", mode=SHADERS[int(number)-1])
     if choice == "t":
         print("1  Standard     Original timing, default on every new build")
