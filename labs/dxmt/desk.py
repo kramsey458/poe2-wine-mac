@@ -186,9 +186,11 @@ def switch(folder, args, recipe, slots, pending):
     # Keep recovery reachable even if publication of this recipe was interrupted.
     control = controller()
     target = pending or choice(folder, CURRENT) or next(iter(slots), None)
-    if target is None and recipe != control.LEGACY:
-        older = read(folder / (control.LEGACY + ".json"))
-        target = next(iter(older), None)
+    for previous in control.PREDECESSORS:
+        if target is not None:
+            break
+        if previous != recipe:
+            target = next(iter(read(folder / (previous + ".json"))), None)
     need(target, "No saved profile. Choose Build or Use first.")
     root = Path(target["profile"])
 

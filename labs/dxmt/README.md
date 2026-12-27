@@ -16,6 +16,12 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Texture compatibility in 0.19.4
+
+DX12 lets a game render color into a texture and then read the same bytes as integers. An optimization in grid 76 could prevent Metal from creating those views. The driver now keeps the required flag on R8 and RGBA8 targets, including sRGB. Eligible floating-point and BGRA targets keep their previous layout policy.
+
+Use [**R · Refresh renderer**](Desk.md#refresh-without-importing-the-game-again) with the game closed to update an existing profile. In the [offscreen Wine test](RUN.md), all 589,824 raw copies and 196,608 integer-view pixels matched on an M5 Pro with Metal validation enabled. This checks texture correctness. The area-entry issue remains under investigation.
+
 ## Check the installed client before building in 0.19.3
 
 Open **DXMT.command** at the repository root. Choose [**G**](Desk.md#first-use) to check your existing Windows game folder without preparing the build inputs. **B** and **M** also reject an incompatible client, volume or grid 76 display before they compile DXMT. Existing drivers, game files and profiles need no refresh for this menu update.
@@ -198,7 +204,7 @@ Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive 
 
 The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
 
-An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. The [fully typed casting rules](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) allow integer views of normalized R8 and RGBA8 textures, so those formats retain [Metal pixel format views](https://developer.apple.com/documentation/metal/mtltextureusage/pixelformatview). Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
 
 ## Concurrent dispatch in 0.3.0
 

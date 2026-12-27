@@ -162,6 +162,24 @@ class Refresh(unittest.TestCase):
         self.menu("s")
         self.assertEqual(self.calls, ["build","play","play"])
 
+    def test_refresh_019_before_older_slots_and_restore(self):
+        previous = dict(OLD, inputs="3071c819da8dda00262311b94cfa08b8d7d60cc9dda398fb8e4c9af589dd5621")
+        key = u.sha(p.encode(previous))
+        self.assertEqual(key, c.PREDECESSORS[0])
+        self.initial = self.package(self.build, "A", previous)
+        put(self.root / u.STAMP, (self.build / u.STAMP).read_bytes())
+        # An older slot also exists. Refresh must select the recent profile.
+        d.save(self.old_slot, [d.entry(str(self.folder / "other-profile"), "a"*64)])
+        slot = self.folder / (key + ".json")
+        d.save(slot, [d.entry(str(self.root), self.initial)])
+        self.menu("r")
+        self.check("B")
+        self.menu("v")
+        self.check("A")
+        self.current = previous
+        self.menu("s")
+        self.assertEqual(self.calls, ["build", "play"])
+
     def test_second_update_then_original(self):
         self.menu("r")
         shutil.rmtree(self.build)

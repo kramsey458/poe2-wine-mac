@@ -82,7 +82,10 @@ must go from zero to 18. The last case uses 385 × 226, which requires
 With the source-built bridge, `--case color-copy` enables `DXMT_LAB_COLOR`
 and round-trips arbitrary bits through nine render-target formats. It checks
 589,824 pixels without a draw, including packed HDR NaNs and every 16-bit
-value at each half-float lane.
+value at each half-float lane. A second submission reads the same typed
+R8, RGBA8 and sRGB RGBA8 targets through unsigned integer shader views.
+It checks all four output channels for 196,608 pixels. Both submissions
+must finish and the final line must report `casts=3 cast_pixels=196608`.
 
 On Apple GPU family 9 and newer, use `--case lead --case lead-tiles` with
 the source-built bridge digest. Both cases enable `DXMT_LAB_LEAD=1`. The

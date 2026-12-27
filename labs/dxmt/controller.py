@@ -12,8 +12,12 @@ from contextlib import ExitStack
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-# One reviewed predecessor. Never add keys discovered in a package or CLI argument.
+# Only reviewed, previously installed recipes. Never take keys from a package or CLI.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
+PREDECESSORS = (
+    "b470ae794283e3907bd26499514923f06e135802a4cf4cb3e72ea0c3e78947d6",  # 0.19
+    LEGACY,  # 0.17 and 0.18
+)
 
 
 def local_module(name):
@@ -86,7 +90,7 @@ def dispatch_locked(folder, args):
     root = upgrade.canonical(args.profile)
     desk.need(play.probe.local(root) == root, "Select a canonical lab session.")
     current = recipe_key()
-    allowed = {current, LEGACY}
+    allowed = {current, *PREDECESSORS}
     engine = None
     pending = desk.choice(folder, desk.PENDING)
     desk.need(not pending or (args.action == "recover" and pending["profile"] == str(root)),
@@ -103,8 +107,7 @@ def dispatch_locked(folder, args):
         unchanged()
         desk.need(key in allowed and (role != "update" or key == current),
                   "Unrecognized or stale renderer recipe.")
-        # Only this checkout's code is loaded. The legacy recipe is an exact,
-        # independently reviewed data digest, restricted to prior installations.
+        # Load only this checkout's code. Older keys authorize prior installations only.
         wine = data["wine"]
         desk.need(wine["tree"] == play.receipt.LAB_GRID_TREE and wine["wine"] == play.receipt.VERSION
                   and wine["wow64"] is False and data["dxc"] == play.probe.DXC
@@ -112,7 +115,7 @@ def dispatch_locked(folder, args):
         if key == current and role != "update":
             verified = play.verify_stamp(Path(ref["path"]) / upgrade.STAMP, ref["digest"])
             desk.need(verified == data, "Current build proof changed.")
-        if role in ("register", "active") or (key == LEGACY and key != current):
+        if role in ("register", "active") or key != current:
             approved = saved(key, ref["digest"])
             # On a rollback the journal chooses an already approved generation.
             # A same-profile rebuild can rotate its older digest out of the menu.

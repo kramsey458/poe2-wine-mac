@@ -32,12 +32,17 @@ class Synthetic(unittest.TestCase):
 
     def test_reports(self):
         path = self.path
-        expected = "PASS color-copy formats=9 pixels=589824"
-        raw = expected + "\nLABGPU 1 execute 1 0 0 0 10 20 0\nLABGPU 2 signal 0 0 0 0 19 22 0\nLABEND 2 2\n"
+        copied = "PASS color-copy formats=9 pixels=589824"
+        expected = copied + " casts=3 cast_pixels=196608"
+        first = "\nLABGPU 1 execute 1 0 0 0 10 20 0\nLABGPU 2 signal 0 0 0 0 19 22 0\n"
+        raw = (expected + first + "LABGPU 3 execute 1 0 0 0 26 40 0\n"
+               "LABGPU 4 signal 0 0 0 0 39 42 0\nLABEND 4 4\n")
         path.write_text(raw)
         self.assertEqual(run.evaluate("color-copy", path, report),expected)
-        for bad in ("FAIL\n"+raw,raw.replace("2 signal","3 signal"),
-                    raw.replace("2 2\n","2 3\n"),raw.replace("19 22","23 22")):
+        for bad in ("FAIL\n"+raw, raw.replace("2 signal","3 signal"),
+                    raw.replace("4 4\n","4 5\n"), raw.replace("19 22","23 22"),
+                    expected+first+"LABEND 2 2\n", raw.replace(expected,copied),
+                    raw.replace("196608","196607")):
             path.write_text(bad)
             with self.assertRaises(ValueError): run.evaluate("color-copy", path, report)
 

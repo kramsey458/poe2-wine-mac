@@ -247,10 +247,10 @@ def evaluate(case, log, report):
         require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete view probe in {log}")
         return expected
     if case == "color-copy":
-        expected = "PASS color-copy formats=9 pixels=589824"
+        expected = "PASS color-copy formats=9 pixels=589824 casts=3 cast_pixels=196608"
         require(text.splitlines().count(expected) == 1, f"Missing color-copy verdict in {log}")
         rows, _ = report.parse(log)
-        require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete color copy in {log}")
+        require([r[0] for r in rows] == ["execute", "signal"] * 2, f"Incomplete color copy in {log}")
         return expected
     if case in LEAD_CASES:
         expected = "PASS dependency modes=4 batches=8 submissions=120 frames=48 images=144 checked=8810064 failed_batches=0"
