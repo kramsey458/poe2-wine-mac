@@ -1,0 +1,66 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -99,22 +99,27 @@
+   D3D12_COMMAND_QUEUE_DESC desc_;
+   const bool compute_abba_ = env::getEnvVar("DXMT_LAB_COMPUTE") == "abba";
+   uint64_t presents_ = 0;
+-  bool distribute_ = false, distribute_abba_ = false;
+-
+-  bool distribute() const {
+-    return distribute_ && (!distribute_abba_ || ((presents_ / 240 + 1) & 2));
++  bool distribute_ = false, distribute_abba_ = false, wider_grid_ = false;
++
++  unsigned gridLimit() const {
++    if (!distribute_) return 0;
++    // Compare just the additional work. Keep the small filters active
++    // on both sides when the larger grid alternates.
++    if (distribute_abba_ && !((presents_ / 240 + 1) & 2))
++      return wider_grid_ ? 32 : 0;
++    return wider_grid_ ? 96 : 32;
+   }
+
+   // A small color filter can leave GPU cores idle. On the tested device
+   // a 188 x 106 pass has 24 default tiles and 84 with a 16 x 16 tile.
+-  static bool underfilled(const RenderEncoderData &pass) {
++  static bool underfilled(const RenderEncoderData &pass, unsigned limit) {
+     if (pass.render_target_count != 1 || !pass.colors[0].attachment || !pass.single_sample ||
+         pass.depth.attachment || pass.stencil.attachment || pass.colors[0].resolve_attachment ||
+         !pass.has_draws || !pass.outputs_only || pass.use_visibility_result || pass.default_raster_sample_count ||
+         pass.render_target_array_length || pass.cmd_prepass_tail->type != WMTComputeCommandNop) return false;
+     const unsigned cols = (pass.render_target_width + 31) / 32;
+     const unsigned rows = (pass.render_target_height + 31) / 32;
+-    return cols > 1 && rows > 1 && cols * rows <= 32;
++    return cols > 1 && rows > 1 && cols * rows <= limit;
+   }
+
+   bool parallel_compute() const {
+@@ -355,8 +360,9 @@
+
+     auto metal_device = device_->GetMTLDevice();
+     const auto grid = env::getEnvVar("DXMT_LAB_DISTRIBUTE");
+-    distribute_abba_ = grid == "abba";
+-    distribute_ = (distribute_abba_ || grid == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
++    wider_grid_ = grid == "wide" || grid == "wide-abba";
++    distribute_abba_ = grid == "abba" || grid == "wide-abba";
++    distribute_ = (wider_grid_ || distribute_abba_ || grid == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                   metal_device.supportsFamily(WMTGPUFamilyApple9);
+     queue_ = metal_device.newCommandQueue(kCommandQueueSize);
+     if (!queue_)
+@@ -562,7 +568,7 @@
+             render_pass_info.render_target_array_length = data->render_target_array_length;
+             render_pass_info.render_target_width = data->render_target_width;
+             render_pass_info.render_target_height = data->render_target_height;
+-            if (distribute() && underfilled(*data)) {
++            if (unsigned limit = gridLimit(); limit && underfilled(*data, limit)) {
+               render_pass_info.tile_width = render_pass_info.tile_height = 16;
+               if (timing_) ++scope.inflight.stats.distributed;
+             }
+@@ -787,7 +793,7 @@
+     if (frames_) {
+       scope.inflight.stats.ticket = presents_;
+       scope.inflight.stats.policy = parallel_compute();
+-      scope.inflight.stats.small_tiles = distribute();
++      scope.inflight.stats.small_tiles = gridLimit() != 0;
+       scope.inflight.stats.lead = lead_vertices();
+     }
+     ++presents_;

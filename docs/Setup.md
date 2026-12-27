@@ -4,7 +4,7 @@ The source includes a Mac launcher and a build recipe. It runs on Apple silicon 
 
 ## Build from a checkout
 
-From the top of a reviewed checkout, run the following to open the two file pickers.
+Start with the [prerequisites](../README.md#1-get-the-prerequisites). From the top of a reviewed checkout, run the following to open the two file pickers.
 
 ```sh
 ./Setup.command
@@ -12,13 +12,12 @@ From the top of a reviewed checkout, run the following to open the two file pick
 
 Builds use a new folder named `~/poe-wine-build` and cache the verified source archives in `~/Library/Caches/PoE Wine/Sources`. The tool will reuse a finished local build in that folder. The receipt binds key files to their build version, and does not establish who built them. Avoid using someone else's build. The setup process never needs sudo.
 
-For an existing local engine, substitute the paths to your own inputs in the following example. The Apple path points to the mounted environment's `redist/lib` directory. The game argument can also be the standalone Windows installer.
+To skip the file pickers, set `VOLUME` to the mounted Apple volume and `GAME_DIRECTORY` to your standalone game folder or the full path of the Windows installer. Use both arguments together. This example builds Wine if needed. To supply your own unmodified build, add `--wine "$HOME/poe-wine-build/engine"` to the command.
 
 ```sh
-/usr/bin/python3 -IB setup/install.py \
-  --wine "$HOME/poe-wine-build/engine" \
-  --apple-lib "$VOLUME/redist/lib" \
-  --game "$GAME_DIRECTORY" \
+./Setup.command \
+  --apple-lib "${VOLUME:?Set VOLUME to the mounted Apple volume}/redist/lib" \
+  --game "${GAME_DIRECTORY:?Set GAME_DIRECTORY to the game folder or installer}" \
   --size 2560x1440
 ```
 
@@ -51,7 +50,7 @@ Hold **Option** when opening the app. In the gamepad menu, look under **Next gam
 
 The full-screen request in 0.5.0 can start when Metal reports the first displayed frame. The app keeps the one-second fallback for a dropped frame or a window still becoming active. If the view is hidden or too small at that point, Wine allows up to seven more seconds for it to become eligible. Look in `Game.log` for `space=requested trigger=display` or `trigger=timeout`, then `space=entered`. A window that loses focus can stay windowed. Quit and launch with `--windowed` to skip that transition entirely.
 
-Wine can reuse the geometry of a stationary game window for up to 125 ms after requesting an update. If the window queue is busy, a retry uses the same request number so a late reply stays valid. Moving the view, changing displays or crossing a full-screen boundary invalidates it. This optimization concerns the position of a surface. Metal still draws and presents game frames.
+In 0.6.0, Wine checks the layout of a stationary game window every 125 ms. In active full screen, each timely confirmation doubles this interval up to two seconds. Wine still checks for a changed layout on every drawable. Moving, hiding or resizing the window, changing displays or leaving full screen invalidates the old layout. If the window queue is busy, a retry uses the same request number so a late reply stays valid. Metal still draws and presents game frames. See [Wine driver changes](FrameQueue.md).
 
 The summary combines consecutive complete reports with the same layer, size, queue and sync setting. It covers up to 30 seconds, or just the newest report if a stall lasted longer. FPS uses total intervals divided by elapsed time. Drawable age is weighted by sample count. The p95 bucket applies to the most recent report only. Partial timestamps can hide missed frames. Trace recording starts off.
 

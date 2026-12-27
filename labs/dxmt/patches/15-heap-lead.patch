@@ -1,0 +1,165 @@
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -100,6 +100,7 @@
+   }
+
+   WMT::Reference<WMT::Heap> heap;
++  std::shared_ptr<std::atomic_bool> has_buffers;
+ };
+
+ class MTLD3D12Fence : public ID3D12Fence1 {
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -66,10 +66,15 @@
+     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
+
+     Flags<BufferAllocationFlag> flags;
+-    if (pHeap)
++    if (pHeap) {
++      // Mark before allocating. Never clear the mark on destruction:
++      // an older buffer can still be in flight or referenced by a list.
++      if (pHeap->has_buffers)
++        pHeap->has_buffers->store(true, std::memory_order_release);
+       buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
+-    else
++    } else {
+       buffer->rename(buffer->allocate(flags));
++    }
+     device_->RegisterResidencyAndVA(buffer->current());
+
+     return S_OK;
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -93,6 +93,12 @@
+     if (!heap)
+       return E_OUTOFMEMORY;
+
++    // Track one local heap, including all aliasing offsets. External
++    // allocations on a shared heap are outside this device's knowledge.
++    if (TileEdges::trackHeapBuffers() && pDesc->Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
++        !(pDesc->Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
++      has_buffers = std::make_shared<std::atomic_bool>(false);
++
+     device_->RegisterResidency(heap);
+
+     return S_OK;
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -249,6 +249,8 @@
+     Flags<TextureAllocationFlag> flags = {};
+     if (pHeap) {
+       texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
++      if (auto *allocation = texture->current())
++        allocation->heap_has_buffers = pHeap->has_buffers;
+     } else {
+       texture->rename(texture->allocate(flags));
+       device_->RegisterResidency(texture->current()->texture());
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -115,11 +115,26 @@
+     static const auto lead = env::getEnvVar("DXMT_LAB_LEAD");
+     return enabled() || lead == "1" || lead == "abba";
+   }
++
++  static bool trackHeapBuffers() {
++    static const auto lead = env::getEnvVar("DXMT_LAB_LEAD");
++    static const auto heaps = env::getEnvVar("DXMT_LAB_HEAP_LEAD");
++    return (lead == "1" || lead == "abba") && (heaps == "1" || heaps == "abba");
++  }
+ };
+
+ struct RenderEncoderData : EncoderData {
+   TileEdges leading, trailing;
+   bool has_draws = false, outputs_only = true, placed = false;
++  small_vector<std::shared_ptr<const std::atomic_bool>, 1> attachment_heaps;
++
++  bool textureOnly(bool check_heaps) const {
++    if (!placed) return true;
++    if (!check_heaps || !attachment_heaps.size()) return false;
++    for (const auto &seen : attachment_heaps)
++      if (!seen || seen->load(std::memory_order_acquire)) return false;
++    return true;
++  }
+   bool vertex_buffers = true, vertex_empty = true;
+   bool single_sample = true;
+   unsigned repeated_bindings = 0;
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -577,8 +577,15 @@
+       unsigned effective_rtvs = 0;
+       auto include = [&](const Target &t) {
+         if (TileEdges::track() && (!t.view->allocation ||
+-            t.view->allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap)))
++            t.view->allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))) {
+           render->placed = true;
++          if (TileEdges::trackHeapBuffers()) {
++            // Capture the token with the attachment, never the descriptor
++            // slot or the state of the heap at recording time.
++            auto *allocation = t.view->allocation;
++            render->attachment_heaps.push_back(allocation ? allocation->heap_has_buffers : nullptr);
++          }
++        }
+         ++effective_rtvs;
+         render_target_width = std::min(render_target_width, t.width);
+         render_target_height = std::min(render_target_height, t.height);
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -438,6 +438,8 @@
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     const bool lead = lead_vertices();
++    static const bool heap_abba = env::getEnvVar("DXMT_LAB_HEAP_LEAD") == "abba";
++    const bool heap_lead = lead && TileEdges::trackHeapBuffers() && (!heap_abba || ((presents_ / 240 + 1) & 2));
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+     bool seeded = false, frozen = false;
+@@ -587,7 +589,7 @@
+                               !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop;
+           bool empty = simple && data->vertex_empty;
+           bool early = simple && frozen && data->vertex_buffers;
+-          bool keep = simple && seeded && !data->placed;
++          bool keep = simple && seeded && data->textureOnly(heap_lead);
+           while (TileEdges::enabled() && !visibility_buffer) {
+             auto *neighbor = current->next;
+             const bool across = !neighbor;
+@@ -600,7 +602,7 @@
+             if (!CanShareTile(*data, *candidate, across)) break;
+             empty &= candidate->vertex_empty;
+             early &= candidate->vertex_buffers;
+-            keep &= !candidate->placed;
++            keep = keep && candidate->textureOnly(heap_lead);
+             if (across) ++i;
+             current = data = candidate;
+             if (timing_) {
+@@ -629,8 +631,9 @@
+               following = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[++list_index])->entry;
+             stream = static_cast<RenderEncoderData *>(following);
+           }
+-          // Freeze only an already-signalled producer. A placed attachment
+-          // can alias other resources, so its signal must advance both paths.
++          // Check all heaps on every submission, even on replay of a closed
++          // list. A possible buffer alias advances both paths. The fragment
++          // wait still orders every texture access against prior outputs.
+           if (keep && !frozen) std::swap(fence_, buffer_fence_);
+           frozen = keep && !data->trailing.blocked;
+           seeded = true;
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -25,6 +25,8 @@
+ #include "thread.hpp"
+ #include "util_flags.hpp"
+ #include "util_svector.hpp"
++#include <atomic>
++#include <memory>
+
+ namespace dxmt {
+
+@@ -146,6 +148,8 @@
+   }
+
+   Texture *descriptor;
++  // Optional lifetime token for a placement heap. Absent means unknown.
++  std::shared_ptr<const std::atomic_bool> heap_has_buffers;
+   void *mappedMemory;
+   uint64_t gpuResourceID;
+   mach_port_t machPort;

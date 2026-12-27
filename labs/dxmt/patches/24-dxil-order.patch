@@ -1,0 +1,98 @@
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -6,6 +6,7 @@
+
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/ADT/PostOrderIterator.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -60,27 +61,25 @@
+   auto PCFStart = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_start", ctx.function) : nullptr;
+   auto PCFEnd = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_end", ctx.function) : nullptr;
+
+-  if (entry.function) {
+-    for (auto &BB : *entry.function) {
++  // DXIL's serialized order is not a dominance order. Create every reachable
++  // block and phi first, then visit definitions before their non-phi users.
++  auto translate = [&](const llvm::Function *fn, llvm::BasicBlock *exit) -> llvm::Error {
++    ReversePostOrderTraversal<llvm::Function *> order(const_cast<llvm::Function *>(fn));
++    for (auto *BB : order) {
+       auto *NewBB = llvm::BasicBlock::Create(air.getContext(), "", ctx.function);
+-      block_map_[&BB] = NewBB;
++      block_map_[BB] = NewBB;
+       ir.SetInsertPoint(NewBB);
+-      for (auto &Inst : BB) {
+-        auto *PHI = dyn_cast<PHINode>(&Inst);
+-        if (!PHI)
+-          break;
+-        value_map_[PHI] = ir.CreatePHI(MapType(PHI->getType()), 0);
+-      }
++      for (auto &phi : BB->phis())
++        value_map_[&phi] = ir.CreatePHI(MapType(phi.getType()), phi.getNumIncomingValues());
+     }
+
+-    // FIXME: remove const_cast
+-    for (auto &BB : *const_cast<llvm::Function *>(entry.function)) {
+-      ir.SetInsertPoint(block_map_[&BB]);
+-      for (auto &Inst : BB) {
++    for (auto *BB : order) {
++      ir.SetInsertPoint(block_map_[BB]);
++      for (auto &Inst : *BB) {
+         if (isa<PHINode>(&Inst))
+           continue;
+         if (Inst.isTerminator()) {
+-          if (auto err = TranslateTerminator(&Inst, pcf_ ? PCFStart : ReturnBB))
++          if (auto err = TranslateTerminator(&Inst, exit))
+             return err;
+           break;
+         }
+@@ -91,39 +90,17 @@
+           value_map_[&Inst] = *Result;
+       }
+     }
++    return llvm::Error::success();
++  };
++
++  if (entry.function) {
++    if (auto err = translate(entry.function, pcf_ ? PCFStart : ReturnBB))
++      return std::move(err);
+   }
+
+   if (pcf_) {
+-    for (auto &BB : *pcf_) {
+-      auto *NewBB = llvm::BasicBlock::Create(air.getContext(), "", ctx.function);
+-      block_map_[&BB] = NewBB;
+-      ir.SetInsertPoint(NewBB);
+-      for (auto &Inst : BB) {
+-        auto *PHI = dyn_cast<PHINode>(&Inst);
+-        if (!PHI)
+-          break;
+-        value_map_[PHI] = ir.CreatePHI(MapType(PHI->getType()), 0);
+-      }
+-    }
+-
+-    // FIXME: remove const_cast
+-    for (auto &BB : *const_cast<llvm::Function *>(pcf_)) {
+-      ir.SetInsertPoint(block_map_[&BB]);
+-      for (auto &Inst : BB) {
+-        if (isa<PHINode>(&Inst))
+-          continue;
+-        if (Inst.isTerminator()) {
+-          if (auto err = TranslateTerminator(&Inst, PCFEnd))
+-            return err;
+-          break;
+-        }
+-        auto Result = TranslateInstruction(&Inst);
+-        if (!Result)
+-          return Result.takeError();
+-        if (*Result && !(*Result)->getType()->isVoidTy())
+-          value_map_[&Inst] = *Result;
+-      }
+-    }
++    if (auto err = translate(pcf_, PCFEnd))
++      return std::move(err);
+     ir.SetInsertPoint(PCFStart);
+     ir.CreateCondBr(
+         ir.CreateICmp(llvm::CmpInst::ICMP_EQ, ctx.resource.thread_id_in_patch, ir.getInt32(0)),

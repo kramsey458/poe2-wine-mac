@@ -1,0 +1,1037 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -217,6 +217,7 @@
+   SM50_SHADER_PSO_TESSELLATOR = 7,
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
++  SM50_SHADER_VERTEX_READS = 13,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+
+@@ -328,6 +329,19 @@
+   size_t bytecode_length;
+ };
+
++// Optional compile result. An unsupported, incomplete or missing description
++// is never a proof that a vertex shader has no texture dependencies.
++struct SM50_SHADER_VERTEX_READS_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t count;
++  struct {
++    uint32_t parameter;
++    uint32_t qword;
++    uint32_t offset;
++  } slots[16];
++};
++
+ AIRCONV_API int SM50Initialize(
+   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+   struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -648,9 +648,12 @@
+     );
+   };
+
++  SM50_SHADER_VERTEX_READS_DATA *reads = nullptr;
++  args_get_data<SM50_SHADER_VERTEX_READS, SM50_SHADER_VERTEX_READS_DATA>(pArgs, &reads);
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER, rootsig->bytecode,
+-                                   rootsig->bytecode_length
++                                   rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, reads
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -350,7 +350,7 @@
+ setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+-    uint32_t root_sig_slot, uint32_t static_sampler_slot
++    uint32_t root_sig_slot, uint32_t static_sampler_slot, SM50_SHADER_VERTEX_READS_DATA *reads
+ ) {
+   using namespace microsoft;
+   using namespace dxmt::dxbc;
+@@ -358,6 +358,7 @@
+   using namespace dxmt::shader::common;
+
+   auto binding_map = std::make_unique<RootSignatureBindingMap>();
++  if (reads) reads->count = 0;
+
+   const void *pRawRootSig;
+   UINT RawRootSigSize;
+@@ -416,18 +417,20 @@
+       return true;
+     if (range.size == ~0u)
+       return true;
+-    if (range.lower_bound + range.size <= range_rootsig.BaseShaderRegister + range_rootsig.NumDescriptors)
++    if (uint64_t(range.lower_bound) + range.size <= uint64_t(range_rootsig.BaseShaderRegister) + range_rootsig.NumDescriptors)
+       return true;
+     return false;
+   };
+
++  std::map<uint32_t, uint32_t> texture_parameters;
+   for (unsigned i = 0; i < root_sig.NumParameters; i++) {
+     auto &Parameter = root_sig.pParameters[i];
+
+     switch (Parameter.ParameterType) {
+     case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
++      const unsigned root_index = i;
+       auto &table = Parameter.DescriptorTable;
+-      unsigned descriptor_offset = 0;
++      uint64_t descriptor_offset = 0;
+       auto table_index = builder.DefineBuffer(
+           "table" + std::to_string(i), AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
+       );
+@@ -438,7 +441,8 @@
+         auto calculated_descriptor_offset = range.OffsetInDescriptorsFromTableStart == ~0u
+                                                 ? descriptor_offset
+                                                 : range.OffsetInDescriptorsFromTableStart;
+-        descriptor_offset = calculated_descriptor_offset + range.NumDescriptors;
++        if (calculated_descriptor_offset >= UINT32_MAX) reads = nullptr;
++        descriptor_offset = range.NumDescriptors == UINT32_MAX ? UINT64_MAX : calculated_descriptor_offset + range.NumDescriptors;
+         switch (range.RangeType) {
+         case D3D12_DESCRIPTOR_RANGE_TYPE_SRV: {
+           for (auto &[_, srv] : shader_info->srvMap) {
+@@ -446,10 +450,12 @@
+               continue;
+             if (range_contained(srv.range, range)) {
+               auto range_id = srv.range.range_id;
+-              binding_map->SRVs[range_id] = {
+-                  srv, calculated_descriptor_offset + (srv.range.lower_bound - range.BaseShaderRegister)
+-              };
++              auto offset = calculated_descriptor_offset + (srv.range.lower_bound - range.BaseShaderRegister);
++              if (offset >= UINT32_MAX) reads = nullptr;
++              binding_map->SRVs[range_id] = {srv, uint32_t(offset)};
+               binding_map->SRVs[range_id].first.arg_index = table_index;
++              if (reads && !texture_parameters.emplace(range_id, root_index).second)
++                reads = nullptr;
+             }
+           }
+           break;
+@@ -503,6 +509,7 @@
+     case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+       auto &constants = Parameter.Constants;
+       auto qwords = (constants.Num32BitValues >> 1) + (constants.Num32BitValues & 1);
++      if (!qwords) reads = nullptr;
+       auto first = builder.DefineInteger64("root_constant" + std::to_string(i), inc_attribute_index++);
+       for (unsigned x = 1; x < qwords; x++) {
+         builder.DefineInteger64("root_constant" + std::to_string(i) + "_" + std::to_string(x), inc_attribute_index++);
+@@ -572,6 +579,27 @@
+     }
+   }
+
++  // Use the offsets resolved by the converter itself, including APPEND,
++  // register spaces and shader visibility. Cover whole declared arrays.
++  if (reads) {
++    unsigned count = 0;
++    for (const auto &[id, srv] : shader_info->srvMap) {
++      if (srv.resource_type == ResourceType::TextureBuffer || srv.resource_type == ResourceType::NonApplicable)
++        continue;
++      auto slot = texture_parameters.find(id);
++      auto binding = binding_map->SRVs.find(id);
++      unsigned size = srv.range.size;
++      if (slot == texture_parameters.end() || binding == binding_map->SRVs.end() ||
++          !size || size > std::size(reads->slots) - count || binding->second.second > UINT32_MAX - size) {
++        count = 0;
++        break;
++      }
++      for (unsigned index = 0; index < size; ++index)
++        reads->slots[count++] = {slot->second, uint32_t(binding->second.first.arg_index),
++                                 uint32_t(binding->second.second) + index};
++    }
++    reads->count = count;
++  }
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+
+   binding_map->RootSignatureArgumentIndex = func_signature.DefineInput(air::ArgumentBindingIndirectBuffer{
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -424,7 +424,8 @@
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+     uint32_t root_sig_slot = SM50_BINDING_INDEX_ROOT_ARGUMENTS,
+-    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS
++    uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS,
++    SM50_SHADER_VERTEX_READS_DATA *reads = nullptr
+ );
+
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -19,12 +19,82 @@
+ #pragma once
+
+ #include "dxmt_texture.hpp"
++#include "airconv_public.h"
++#include "d3d12_descriptor_heap.hpp"
++#include <array>
+ #include "util_env.hpp"
+ #include "util_svector.hpp"
+ #include <cstdint>
+ #include <vector>
+
+ namespace dxmt {
++
++// Reuse only the most recent known buffer fence. A hash narrows
++// membership checks, but only an exact match rejects an input. Running
++// out of room or lacking an identity retains the ordinary wait.
++struct TextureWrites {
++  std::array<uintptr_t, 128> keys{};
++  bool unknown = false;
++
++  static unsigned hash(uintptr_t key) { return unsigned((key * UINT64_C(0x9e3779b97f4a7c15)) >> 57); }
++
++  void add(uintptr_t key) {
++    if (unknown) return;
++    if (key) {
++      for (unsigned i = hash(key), n = 0; n < keys.size(); ++n, i = (i + 1) % keys.size()) {
++        if (keys[i] == key) return;
++        if (!keys[i]) {
++          keys[i] = key;
++          return;
++        }
++      }
++    }
++    unknown = true;
++  }
++
++  bool contains(uintptr_t key) const {
++    if (!key || unknown) return true;
++    for (unsigned i = hash(key), n = 0; n < keys.size(); ++n, i = (i + 1) % keys.size()) {
++      if (!keys[i]) return false;
++      if (keys[i] == key) return true;
++    }
++    return true;
++  }
++};
++
++struct VertexAccesses {
++  std::shared_ptr<VertexMirror> table;
++  std::vector<uint32_t> slots;
++  bool complete = true;
++
++  bool record(const std::shared_ptr<VertexMirror> &active, const SM50_SHADER_VERTEX_READS_DATA &reads,
++              const uint64_t *arguments, const uint32_t *offsets, uint32_t parameters, uint32_t words) {
++    if (!complete || !reads.count || reads.count > std::size(reads.slots) || !active || !active->stride ||
++        (table && table != active) || !offsets || words > 64)
++      return false;
++    if (!table) table = active;
++    for (unsigned i = 0; i < reads.count; ++i) {
++      auto slot = reads.slots[i];
++      if (slot.parameter >= parameters || slot.qword >= words || offsets[slot.parameter] != slot.qword) return false;
++      uint64_t start = arguments[slot.qword];
++      if (start < table->base || (start - table->base) % table->stride) return false;
++      uint64_t index = (start - table->base) / table->stride;
++      if (index >= table->count || slot.offset >= table->count - index) return false;
++      uint32_t position = uint32_t(index) + slot.offset;
++      if (!slots.empty() && slots.back() == position) continue;
++      if (slots.size() == 4096) return false;
++      slots.push_back(position);
++    }
++    return true;
++  }
++
++  bool independent(const TextureWrites &writes) const {
++    if (!complete || !table || slots.empty()) return false;
++    for (uint32_t slot : slots)
++      if (writes.contains(table->entries[slot].load(std::memory_order_acquire))) return false;
++    return true;
++  }
++};
+
+ enum class EncoderType {
+   Null,
+@@ -124,15 +194,48 @@
+ };
+
+ struct RenderEncoderData : EncoderData {
++  VertexAccesses vertex_access;
++  // Record each target once, including packed depth/stencil. The view
++  // does not retain its allocation. Consult only owned tokens at replay.
++  struct Placement {
++    std::shared_ptr<const std::atomic_bool> seen;
++    std::shared_ptr<const HeapBufferPages> pages;
++    uint64_t begin, bytes;
++  };
++  small_vector<Placement, 1> placements;
++  std::array<uintptr_t, 9> outputs;
++  unsigned output_count = 0;
++
++  void rememberTarget(TextureAllocation *a) {
++    if (TrackVertexTextures()) {
++      if (output_count == outputs.size())
++        outputs[0] = 0;
++      else
++        outputs[output_count++] = VertexIdentity(a);
++    }
++    if (a && !a->flags().test(TextureAllocationFlag::AllocatedOnHeap)) return;
++    placed = true;
++    if (TileEdges::trackHeapBuffers() && a)
++      placements.push_back({a->heap_has_buffers, a->heap_buffer_pages, a->placement_begin, a->placement_bytes});
++    else
++      placements.push_back({});
++  }
++  void recordOutputs(TextureWrites &writes) const {
++    for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i]);
++  }
+   TileEdges leading, trailing;
+   bool has_draws = false, outputs_only = true, placed = false;
+-  small_vector<std::shared_ptr<const std::atomic_bool>, 1> attachment_heaps;
+-
+-  bool textureOnly(bool check_heaps) const {
++  bool textureOnly(bool check_heaps, bool check_pages = false) const {
++    // A resolve needs its own placement record before it can participate.
++    for (const auto &color : colors)
++      if (color.resolve_attachment) return false;
+     if (!placed) return true;
+-    if (!check_heaps || !attachment_heaps.size()) return false;
+-    for (const auto &seen : attachment_heaps)
+-      if (!seen || seen->load(std::memory_order_acquire)) return false;
++    if (!check_heaps || !placements.size()) return false;
++    for (const auto &p : placements) {
++      if (!p.seen) return false;
++      if (p.seen->load(std::memory_order_acquire) &&
++          !(check_pages && p.pages && p.pages->clear(p.begin, p.bytes))) return false;
++    }
+     return true;
+   }
+   bool vertex_buffers = true, vertex_empty = true;
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -549,6 +549,12 @@
+       }
+       rootsig.next = &data_ia_layout;
+
++      SM50_SHADER_VERTEX_READS_DATA inputs{};
++      if (TrackVertexTextures()) {
++        inputs.type = SM50_SHADER_VERTEX_READS;
++        inputs.next = rootsig.next;
++        rootsig.next = &inputs;
++      }
+       SM50ShaderBitcode vs_bitcode;
+
+       if (SM50Compile(
+@@ -558,6 +564,8 @@
+         return E_FAIL;
+       }
+
++      vertex_reads = inputs;
++      vertex_reads.next = nullptr;
+       SM50_COMPILED_BITCODE vs_bitcode_compiled;
+       SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+       auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -349,6 +349,7 @@
+   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
+   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
+   uint64_t rootarg_graphics_staging_[64];
++  std::shared_ptr<VertexMirror> vertex_mirror_;
+
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+@@ -403,6 +404,7 @@
+
+     rootsig_graphics_ = nullptr;
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
++    vertex_mirror_.reset();
+
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+@@ -576,16 +578,7 @@
+
+       unsigned effective_rtvs = 0;
+       auto include = [&](const Target &t) {
+-        if (TileEdges::track() && (!t.view->allocation ||
+-            t.view->allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))) {
+-          render->placed = true;
+-          if (TileEdges::trackHeapBuffers()) {
+-            // Capture the token with the attachment, never the descriptor
+-            // slot or the state of the heap at recording time.
+-            auto *allocation = t.view->allocation;
+-            render->attachment_heaps.push_back(allocation ? allocation->heap_has_buffers : nullptr);
+-          }
+-        }
++        if (TileEdges::track()) render->rememberTarget(t.view->allocation);
+         ++effective_rtvs;
+         render_target_width = std::min(render_target_width, t.width);
+         render_target_height = std::min(render_target_height, t.height);
+@@ -1500,7 +1493,7 @@
+     if (Count && list_current_encoder_type_ == EncoderType::Render) {
+       auto *pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+       pass->has_barrier = true;
+-      if (pass->repeated_bindings) EndCommandListPass();
++      if (pass->repeated_bindings || pass->trailing.blocked) EndCommandListPass();
+     }
+     if (Count && allocator_ && !allocator_->encoder_current && allocator_->encoder_last &&
+         allocator_->encoder_last->type == EncoderType::Clear)
+@@ -1511,7 +1504,11 @@
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+
+   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+-    // no need to do anything here because because we encode the full descriptor table address in root argument
++    if (!TrackVertexTextures()) return;
++    vertex_mirror_.reset();
++    for (UINT i = 0; i < HeapCount; ++i)
++      if (Heaps[i] && Heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++        vertex_mirror_ = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i])->vertex_mirror;
+   };
+
+   void STDMETHODCALLTYPE
+@@ -1520,7 +1517,7 @@
+       return;
+     if (pRootSignature) {
+       rootsig_compute_ = static_cast<MTLD3D12RootSignature *>(pRootSignature);
+-      assert(rootsig_compute_->UploadQwords < std::size(rootarg_compute_staging_));
++      assert(rootsig_compute_->UploadQwords <= std::size(rootarg_compute_staging_));
+     } else {
+       rootsig_compute_ = nullptr;
+     }
+@@ -1533,7 +1530,7 @@
+       return;
+     if (pRootSignature) {
+       rootsig_graphics_ = static_cast<MTLD3D12RootSignature *>(pRootSignature);
+-      assert(rootsig_graphics_->UploadQwords < std::size(rootarg_graphics_staging_));
++      assert(rootsig_graphics_->UploadQwords <= std::size(rootarg_graphics_staging_));
+     } else {
+       rootsig_graphics_ = nullptr;
+     }
+@@ -1543,7 +1540,7 @@
+   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1553,7 +1550,7 @@
+   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = BaseDescriptor.ptr;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1562,7 +1559,7 @@
+   void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots || DstOffset >= rootsig_compute_->constant_counts[Index])
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
+     dst[DstOffset] = Data;
+@@ -1573,7 +1570,7 @@
+   SetGraphicsRoot32BitConstant(UINT Index, UINT Data, UINT DstOffset) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots || DstOffset >= rootsig_graphics_->constant_counts[Index])
+       return;
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
+     dst[DstOffset] = Data;
+@@ -1584,7 +1581,8 @@
+   SetComputeRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots || DstOffset > rootsig_compute_->constant_counts[Index] ||
++        ConstantCount > rootsig_compute_->constant_counts[Index] - DstOffset)
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_compute_staging_ + rootsig_compute_->SlotQwordOffsets[Index]);
+@@ -1598,7 +1596,8 @@
+   SetGraphicsRoot32BitConstants(UINT Index, UINT ConstantCount, const void *pData, UINT DstOffset) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots || DstOffset > rootsig_graphics_->constant_counts[Index] ||
++        ConstantCount > rootsig_graphics_->constant_counts[Index] - DstOffset)
+       return;
+     auto src = reinterpret_cast<const uint32_t *>(pData);
+     auto dst = reinterpret_cast<uint32_t *>(rootarg_graphics_staging_ + rootsig_graphics_->SlotQwordOffsets[Index]);
+@@ -1611,7 +1610,7 @@
+   void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1621,7 +1620,7 @@
+   SetGraphicsRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1630,7 +1629,7 @@
+   void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1640,7 +1639,7 @@
+   SetGraphicsRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -1649,7 +1648,7 @@
+   void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_compute_)
+       return;
+-    if (Index > rootsig_compute_->ParameterSlots)
++    if (Index >= rootsig_compute_->ParameterSlots)
+       return;
+     rootarg_compute_staging_[rootsig_compute_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::ComputeRootArguments);
+@@ -1659,7 +1658,7 @@
+   SetGraphicsRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!rootsig_graphics_)
+       return;
+-    if (Index > rootsig_graphics_->ParameterSlots)
++    if (Index >= rootsig_graphics_->ParameterSlots)
+       return;
+     rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[Index]] = VA;
+     dirty_state_.set(DirtyState::GraphicsRootArguments);
+@@ -2006,6 +2005,12 @@
+     assert(allocator_->encoder_current->type == EncoderType::Render);
+     auto encoder = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+     encoder->has_draws = true;
++    if (TrackVertexTextures() && !pso_graphics_->vertex_buffers) {
++      auto *sig = rootsig_graphics_.ptr();
++      encoder->vertex_access.complete =
++          sig && encoder->vertex_access.record(vertex_mirror_, pso_graphics_->vertex_reads, rootarg_graphics_staging_,
++                                               sig->SlotQwordOffsets, sig->ParameterSlots, sig->UploadQwords);
++    }
+     encoder->vertex_buffers &= pso_graphics_->vertex_buffers;
+     encoder->vertex_empty &= !indexed && pso_graphics_->vertex_empty;
+     encoder->outputs_only &= pso_graphics_->outputs_only;
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -119,6 +119,9 @@
+         buffer_ = nullptr;
+         return E_OUTOFMEMORY;
+       }
++      if (TrackVertexTextures())
++        vertex_mirror = std::make_shared<VertexMirror>(argument_buffer_gpu_address_, pDesc->NumDescriptors,
++                                                        sizeof(ShaderVisibleDescriptorGPUStorage));
+       if (tail) {
+         // One immutable zero row outside the addressable descriptors. It
+         // shares the heap's residency, lifetime and command submission.
+@@ -192,12 +195,15 @@
+     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
+     cpu_storage.SRVTexture.texture = Texture;
+     cpu_storage.SRVTexture.view = View;
++    if (TrackVertexTextures())
++      cpu_storage.SRVTexture.identity = VertexIdentity(Texture->current());
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.SRVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+     virtual HRESULT
+@@ -213,6 +219,7 @@
+       gpu_storage.ConstantBuffer.address = VA;
+       gpu_storage.ConstantBuffer.size = SizeInBytes;
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -230,6 +237,7 @@
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -253,6 +261,7 @@
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -276,6 +285,7 @@
+         gpu_storage.UAVBuffer.counter_pointer = 0;
+       }
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -298,6 +308,7 @@
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -319,6 +330,7 @@
+       }
+       gpu_storage.SRVBuffer.padding = zero_address_;
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -337,6 +349,7 @@
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {0, 0, 0, zero_address_};
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -355,6 +368,7 @@
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+     }
++    trackView(Index, cpu_storage);
+     return S_OK;
+   }
+
+@@ -379,6 +393,7 @@
+           entry.ZeroFilled[3] = dst->zero_address_;
+       }
+       dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
++      dst->trackView(DescriptorTo + i, origin);
+     }
+   }
+ };
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -20,6 +20,8 @@
+ #include "d3d12.h"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
++#include <atomic>
++#include <memory>
+ #include "util_env.hpp"
+ #include <cstdint>
+
+@@ -28,6 +30,33 @@
+ #endif
+
+ namespace dxmt {
++
++inline bool
++TrackVertexTextures() {
++  static const auto option = env::getEnvVar("DXMT_LAB_TEXTURE_LEAD");
++  return option == "1" || option == "abba";
++}
++
++// Key by allocation, never by view, mip or slice. Placed textures on a
++// heap all use the same lifetime token, including different aliases.
++inline uintptr_t
++VertexIdentity(TextureAllocation *allocation) {
++  if (!allocation) return 0;
++  if (allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
++    return reinterpret_cast<uintptr_t>(allocation->heap_has_buffers.get());
++  return reinterpret_cast<uintptr_t>(allocation);
++}
++
++// Opaque identity only. Keep no references to prior descriptor contents. A
++// close or a reset of the list never freezes the contents of a table.
++struct VertexMirror {
++  const uint64_t base;
++  const uint32_t count;
++  const uint32_t stride;
++  std::unique_ptr<std::atomic<uintptr_t>[]> entries;
++  VertexMirror(uint64_t address, uint32_t size, uint32_t step) :
++      base(address), count(size), stride(step), entries(new std::atomic<uintptr_t>[size]{}) {}
++};
+
+ // Capture once. Heap layout and PS compilation must always agree.
+ inline bool
+@@ -97,6 +126,7 @@
+ struct SRVTextureCPUStorage {
+   Texture *texture = nullptr;
+   TextureViewKey view{};
++  uintptr_t identity = 0;
+ };
+
+ using UAVTextureCPUStorage = SRVTextureCPUStorage;
+@@ -138,6 +168,13 @@
+
+ class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+ public:
++  std::shared_ptr<VertexMirror> vertex_mirror;
++  void trackView(UINT index, const ShaderVisibleDescriptorCPUStorage &storage) {
++    if (vertex_mirror)
++      vertex_mirror->entries[index].store(
++          storage.type == ShaderVisibleDescriptorType::SRVTexture ? storage.SRVTexture.identity : 0,
++          std::memory_order_release);
++  }
+   virtual HRESULT
+   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) = 0;
+
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -101,6 +101,7 @@
+
+   WMT::Reference<WMT::Heap> heap;
+   std::shared_ptr<std::atomic_bool> has_buffers;
++  std::shared_ptr<HeapBufferPages> buffer_pages;
+ };
+
+ class MTLD3D12Fence : public ID3D12Fence1 {
+@@ -118,6 +119,7 @@
+   uint32_t UploadQwords;
+   uint32_t ParameterSlots;
+   uint32_t const *SlotQwordOffsets;
++  uint8_t constant_counts[D3D12_MAX_ROOT_COST]{};
+
+   size_t NumStaticSamplers;
+   uint64_t const *EncodedStaticSamplers;
+@@ -153,6 +155,7 @@
+
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+ public:
++  SM50_SHADER_VERTEX_READS_DATA vertex_reads{};
+   bool outputs_only = false;
+   bool vertex_buffers = false, vertex_empty = false;
+   uint32_t slot_mask = 0;
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -54,8 +54,10 @@
+     if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+       return E_INVALIDARG;
+
++    UINT64 allocation_bytes = 0;
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
++      allocation_bytes = size_and_align.size;
+       auto capacity = pHeap->GetDesc().SizeInBytes;
+       if (Offset > capacity || size_and_align.size > capacity - Offset)
+         return E_INVALIDARG;
+@@ -69,6 +71,8 @@
+     if (pHeap) {
+       // Mark before allocating. Never clear the mark on destruction:
+       // an older buffer can still be in flight or referenced by a list.
++      if (pHeap->buffer_pages)
++        pHeap->buffer_pages->observe(Offset, allocation_bytes >= desc_.Width ? allocation_bytes : 0);
+       if (pHeap->has_buffers)
+         pHeap->has_buffers->store(true, std::memory_order_release);
+       buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -98,6 +98,10 @@
+     if (TileEdges::trackHeapBuffers() && pDesc->Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
+         !(pDesc->Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
+       has_buffers = std::make_shared<std::atomic_bool>(false);
++    // WMTSizeAndAlign reports a 32-bit size. Only prove disjointness
++    // when *any* allocation that fits in the Metal heap is representable.
++    if (has_buffers && TrackVertexTextures() && pDesc->SizeInBytes && size_aligned <= UINT32_MAX)
++      buffer_pages = std::make_shared<HeapBufferPages>(pDesc->SizeInBytes);
+
+     device_->RegisterResidency(heap);
+
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -212,8 +212,10 @@
+                                                    : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+     }
+
++    UINT64 allocation_bytes = 0;
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
++      allocation_bytes = size_and_align.size;
+       auto capacity = pHeap->GetDesc().SizeInBytes;
+       if (HeapOffset > capacity || size_and_align.size > capacity - HeapOffset)
+         return E_INVALIDARG;
+@@ -249,8 +251,12 @@
+     Flags<TextureAllocationFlag> flags = {};
+     if (pHeap) {
+       texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
+-      if (auto *allocation = texture->current())
++      if (auto *allocation = texture->current()) {
+         allocation->heap_has_buffers = pHeap->has_buffers;
++        allocation->heap_buffer_pages = pHeap->buffer_pages;
++        allocation->placement_begin = HeapOffset;
++        allocation->placement_bytes = allocation_bytes;
++      }
+     } else {
+       texture->rename(texture->allocate(flags));
+       device_->RegisterResidency(texture->current()->texture());
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -136,6 +136,11 @@
+     return buffer_fence_ && (!lead_abba_ || ((presents_ / 240 + 1) & 2));
+   }
+
++  bool lead_textures() const {
++    static const auto option = env::getEnvVar("DXMT_LAB_TEXTURE_LEAD");
++    return lead_vertices() && (option == "1" || (option == "abba" && ((presents_ / 240 + 1) & 2)));
++  }
++
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+@@ -157,7 +162,8 @@
+     bool small_tiles = false;
+     unsigned distributed = 0;
+     bool lead = false;
+-    unsigned empty_inputs = 0, buffer_inputs = 0;
++    bool texture_lead = false;
++    unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -174,7 +180,7 @@
+     uint64_t busy = 0, present = 0, last = 0, first = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+     unsigned folded = 0, repeated = 0, parallel = 0, distributed = 0;
+-    unsigned empty_inputs = 0, buffer_inputs = 0;
++    unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+
+     void add(const Timing &s) {
+       const bool displayed = !std::strcmp(s.kind, "present");
+@@ -191,6 +197,7 @@
+       distributed += s.distributed;
+       empty_inputs += s.empty_inputs;
+       buffer_inputs += s.buffer_inputs;
++      texture_inputs += s.texture_inputs;
+       clear_pixels += s.clear_pixels;
+       folded_pixels += s.folded_pixels;
+       if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
+@@ -210,6 +217,8 @@
+                                " ", s.ticket + 1, " ", unsigned(s.policy), " ", parallel,
+                                " ", unsigned(s.small_tiles), " ", distributed,
+                                " ", unsigned(s.lead), " ", empty_inputs, " ", buffer_inputs));
++      if (TrackVertexTextures())
++        Logger::info(str::format("LABTEXTUREWINDOW ", s.ticket + 1, " ", unsigned(s.texture_lead), " ", texture_inputs));
+       if (TileEdges::enabled())
+         Logger::info(str::format("LABTILES ", joined, " ", joined_pixels));
+       *this = {};
+@@ -330,8 +339,9 @@
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+-      unsigned parallel = 0, joined = 0, distributed = 0, empty_inputs = 0, buffer_inputs = 0;
++      unsigned parallel = 0, joined = 0, distributed = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+       for (const auto &s : samples_) {
++        texture_inputs += s.texture_inputs;
+         empty_inputs += s.empty_inputs;
+         buffer_inputs += s.buffer_inputs;
+         distributed += s.distributed;
+@@ -346,6 +356,8 @@
+         Logger::info(str::format("LABTILES ", joined));
+       if (distribute_)
+         Logger::info(str::format("LABGRID ", distributed));
++      if (TrackVertexTextures())
++        Logger::info(str::format("LABTEXTURES ", texture_inputs));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+@@ -446,6 +458,8 @@
+     const bool lead = lead_vertices();
+     static const bool heap_abba = env::getEnvVar("DXMT_LAB_HEAP_LEAD") == "abba";
+     const bool heap_lead = lead && TileEdges::trackHeapBuffers() && (!heap_abba || ((presents_ / 240 + 1) & 2));
++    const bool track = lead_textures();
++    TextureWrites written;
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+     bool seeded = false, frozen = false;
+@@ -594,8 +608,20 @@
+           const bool simple = lead && !visibility_buffer && !data->leading.blocked && data->has_draws && data->outputs_only &&
+                               !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop;
+           bool empty = simple && data->vertex_empty;
+-          bool early = simple && frozen && data->vertex_buffers;
+-          bool keep = simple && seeded && data->textureOnly(heap_lead);
++          auto check = [&](const RenderEncoderData *stream) {
++            return stream->vertex_buffers || (track && stream->vertex_access.independent(written));
++          };
++          auto producer = [&](const RenderEncoderData *stream) {
++            return stream->textureOnly(heap_lead, track);
++          };
++          bool buffers = data->vertex_buffers;
++          bool early = simple && frozen && check(data);
++          // A blocked incoming edge forbids advancing this vertex stage.
++          // It need not hold a *later* stage behind a read-only draw if
++          // the prior producer was sealed in this same command buffer.
++          bool keep = seeded && producer(data) && (simple ||
++              (track && !frozen && !visibility_buffer && data->has_draws && data->outputs_only &&
++               !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop));
+           while (TileEdges::enabled() && !visibility_buffer) {
+             auto *neighbor = current->next;
+             const bool across = !neighbor;
+@@ -606,9 +632,10 @@
+             if (!neighbor || neighbor->type != EncoderType::Render) break;
+             auto *candidate = static_cast<RenderEncoderData *>(neighbor);
+             if (!CanShareTile(*data, *candidate, across)) break;
++            buffers &= candidate->vertex_buffers;
+             empty &= candidate->vertex_empty;
+-            early &= candidate->vertex_buffers;
+-            keep = keep && candidate->textureOnly(heap_lead);
++            early = early && check(candidate);
++            keep = keep && producer(candidate);
+             if (across) ++i;
+             current = data = candidate;
+             if (timing_) {
+@@ -623,13 +650,17 @@
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
+             if (timing_) {
+               scope.inflight.stats.empty_inputs += empty;
+-              scope.inflight.stats.buffer_inputs += !empty;
++              scope.inflight.stats.buffer_inputs += !empty && buffers;
++              scope.inflight.stats.texture_inputs += !buffers;
+             }
+           } else {
+             encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           }
++          keep &= !data->trailing.blocked;
++          if (track && keep && !frozen) written = {};
+           // Two references to the same list can have identical stream pointers.
+           for (auto *stream = first;;) {
++            if (track && keep) stream->recordOutputs(written);
+             encoder.encodeCommands(&stream->cmd_head);
+             if (list_index == i && stream == data) break;
+             auto *following = stream->next;
+@@ -641,7 +672,7 @@
+           // list. A possible buffer alias advances both paths. The fragment
+           // wait still orders every texture access against prior outputs.
+           if (keep && !frozen) std::swap(fence_, buffer_fence_);
+-          frozen = keep && !data->trailing.blocked;
++          frozen = keep;
+           seeded = true;
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+           encoder.endEncoding();
+@@ -667,6 +698,7 @@
+           encoder.encodeCommands(&data->cmd_head);
+           encoder.updateFence(fence_);
+           encoder.endEncoding();
++          if (track) seeded = true;
+           break;
+         }
+         case EncoderType::Resolve: {
+@@ -795,6 +827,7 @@
+       scope.inflight.stats.policy = parallel_compute();
+       scope.inflight.stats.small_tiles = gridLimit() != 0;
+       scope.inflight.stats.lead = lead_vertices();
++      scope.inflight.stats.texture_lead = lead_textures();
+     }
+     ++presents_;
+     auto &cmdbuf = scope.inflight.cmdbuf;
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -128,6 +128,36 @@
+   }
+ };
+
++// One bit of lifetime evidence per 64 KiB of a non-shared placement
++// heap. A previously observed buffer stays observed even after release.
++struct HeapBufferPages {
++  static constexpr uint64_t Shift = 16;
++  const uint64_t capacity;
++  std::atomic_bool unknown{false};
++  std::unique_ptr<std::atomic_bool[]> used;
++  explicit HeapBufferPages(uint64_t bytes) : capacity(bytes),
++      used(new std::atomic_bool[((bytes - 1) >> Shift) + 1]{}) {}
++
++  // A size disagreement cannot be treated as evidence of disjoint pages.
++  void observe(uint64_t start, uint64_t bytes) {
++    if (!bytes || start >= capacity || bytes > capacity - start) {
++      unknown.store(true, std::memory_order_release);
++      return;
++    }
++    uint64_t last = (start + bytes - 1) >> Shift;
++    for (uint64_t i = start >> Shift; i <= last; ++i)
++      used[i].store(true, std::memory_order_release);
++  }
++  bool clear(uint64_t start, uint64_t bytes) const {
++    if (unknown.load(std::memory_order_acquire) || !bytes || start >= capacity || bytes > capacity - start)
++      return false;
++    uint64_t last = (start + bytes - 1) >> Shift;
++    for (uint64_t i = start >> Shift; i <= last; ++i)
++      if (used[i].load(std::memory_order_acquire)) return false;
++    return true;
++  }
++};
++
+ class TextureAllocation final : public Allocation {
+   friend class Texture;
+
+@@ -150,6 +180,8 @@
+   Texture *descriptor;
+   // Optional lifetime token for a placement heap. Absent means unknown.
+   std::shared_ptr<const std::atomic_bool> heap_has_buffers;
++  std::shared_ptr<const HeapBufferPages> heap_buffer_pages;
++  uint64_t placement_begin = 0, placement_bytes = 0;
+   void *mappedMemory;
+   uint64_t gpuResourceID;
+   mach_port_t machPort;
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1323,7 +1323,7 @@
+   [drawable addPresentedHandler:^(id<MTLDrawable> result) {
+     double time = result.presentedTime;
+     uint64_t n = atomic_fetch_add_explicit(time > 0 ? &displayed : &dropped, 1, memory_order_relaxed) + 1;
+-    if (n <= 3 || n % 120 == 0)
++    if (n <= 3 || n % 120 == 0 || ticket % 240 == 60 || ticket % 240 == 0)
+       fprintf(stderr, "LABPRESENT ticket=%llu %s=%llu time=%.6f\n",
+               (unsigned long long)ticket, time > 0 ? "displayed" : "dropped", (unsigned long long)n, time);
+   }];
+@@ -2014,6 +2014,9 @@
+       data->elements = UInt32ToPtr(src->elements);
+       break;
+     }
++    case SM50_SHADER_VERTEX_READS:
++      // This optional output is available only to the 64-bit client.
++      break;
+     case SM50_SHADER_COMMON: {
+       struct SM50_SHADER_COMMON_DATA32 *src = (void *)args32;
+       struct SM50_SHADER_COMMON_DATA *data = malloc(sizeof(struct SM50_SHADER_COMMON_DATA));
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -406,10 +406,18 @@
+       if (desc.NumParameters > D3D12_MAX_ROOT_COST)
+         return E_INVALIDARG;
+
++      unsigned remaining = D3D12_MAX_ROOT_COST;
+       for (unsigned i = 0; i < desc.NumParameters; i++) {
+         if (!desc.pParameters)
+           return E_INVALIDARG;
+         auto &parameter = desc.pParameters[i];
++        unsigned cost = parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1 : 2;
++        if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
++          cost = parameter.Constants.Num32BitValues;
++        if (!cost || cost > remaining) return E_INVALIDARG;
++        remaining -= cost;
++        if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
++          constant_counts[i] = uint8_t(cost);
+         if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+           bool is_normal_range = false, is_sampler_range = false;
+           for (unsigned j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
+@@ -453,6 +461,7 @@
+     }
+
+     auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
++    if (total_qwords > D3D12_MAX_ROOT_COST) return E_INVALIDARG;
+     qword_offsets_ = offsets;
+     UploadQwords = total_qwords;
+     ParameterSlots = qword_offsets_.size();

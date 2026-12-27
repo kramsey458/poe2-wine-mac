@@ -1,0 +1,84 @@
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index e60d8d4..0656e9a 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -413,9 +413,9 @@ bool macdrv_metal_view_current(WineContentView *view, WineContentView *front, ui
+            (!front || front == view || __atomic_load_n(&front->d3dmetal_layer, __ATOMIC_ACQUIRE) == UINT64_MAX);
+ }
+
+-/* The first visible frame can arrive before the window becomes key. Give
+- * activation the same one-second grace period as a slow or dropped frame. */
+-BOOL macdrv_request_game_space(WineMetalLayer *layer, BOOL fallback)
++/* A layer may present while the launcher is still waiting for DX12 to
++ * become ready. Leave the request pending until AppKit can accept it. */
++BOOL macdrv_request_game_space(WineMetalLayer *layer, enum space_attempt attempt)
+ {
+     if (game_space_requested || !layer) return YES;
+     WineMetalView *view = (WineMetalView *)layer.delegate;
+@@ -435,14 +435,17 @@ BOOL macdrv_request_game_space(WineMetalLayer *layer, BOOL fallback)
+         view.bounds.size.width < 640 || view.bounds.size.height < 360) return NO;
+     if (![window canStartGameSpace])
+     {
+-        if (!fallback) return NO;
++        if (attempt != SPACE_FALLBACK) return NO;
+         game_space_requested = YES;
++        if (getenv("POE_WINE_TRACE"))
++            fprintf(stderr, "[POE2] activation active=%d key=%d current=%d resizing=%d\n",
++                    [NSApp isActive], [window isKeyWindow], [window isOnActiveSpace], [window inLiveResize]);
+         fprintf(stderr, "[POE2] space=windowed\n");
+         return YES;
+     }
+
+     game_space_requested = YES;
+-    fprintf(stderr, "[POE2] space=requested trigger=%s\n", fallback ? "timeout" : "display");
++    fprintf(stderr, "[POE2] space=requested trigger=%s\n", attempt == SPACE_DISPLAYED ? "display" : "timeout");
+     [window toggleFullScreen:nil];
+     return YES;
+ }
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+index 196782f..0835275 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -37,6 +37,7 @@ - (void) requestGameSpace;
+ @end
+
+ extern WineMetalLayer *macdrv_game_layer(uint64_t token);
+-extern BOOL macdrv_request_game_space(WineMetalLayer *layer, BOOL fallback);
++enum space_attempt { SPACE_DISPLAYED, SPACE_RETRY, SPACE_FALLBACK };
++extern BOOL macdrv_request_game_space(WineMetalLayer *layer, enum space_attempt attempt);
+
+ #endif
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index 372262b..a672be1 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -166,8 +166,9 @@ @implementation WineMetalLayer
+     @synthesize poeID = _poeID;
+
+     /* A discarded drawable need never call its presented handler. Sample
+-     * at most once per 50 ms until a shown frame or the one-second fallback.
+-     * A small or hidden startup window gets a bounded visibility grace.
++     * at most once per 50 ms. The one-second timer can still enter full
++     * screen on a dropped frame. Allow three ticks for focus to settle
++     * and up to eight for an initially hidden view, without taking focus.
+      * All delayed callbacks carry a number, never a view or drawable. */
+     - (void) checkGameSpaceAfterDelay:(unsigned int)remaining
+     {
+@@ -175,7 +176,7 @@ - (void) checkGameSpaceAfterDelay:(unsigned int)remaining
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+             WineMetalLayer *layer = macdrv_game_layer(token);
+             if (!layer || !__atomic_load_n(&layer->_spaceSample, __ATOMIC_ACQUIRE)) return;
+-            if (macdrv_request_game_space(layer, YES) || !remaining)
++            if (macdrv_request_game_space(layer, remaining > 5 ? SPACE_RETRY : SPACE_FALLBACK) || !remaining)
+                 __atomic_store_n(&layer->_spaceSample, 0, __ATOMIC_RELEASE);
+             else [layer checkGameSpaceAfterDelay:remaining - 1];
+         });
+@@ -311,7 +312,7 @@ - (void) postClientPresentation:(uint64_t)now
+                 dispatch_async(dispatch_get_main_queue(), ^{
+                     WineMetalLayer *layer = macdrv_game_layer(token);
+                     if (layer && __atomic_load_n(&layer->_spaceSample, __ATOMIC_ACQUIRE) &&
+-                        macdrv_request_game_space(layer, NO))
++                        macdrv_request_game_space(layer, SPACE_DISPLAYED))
+                         __atomic_store_n(&layer->_spaceSample, 0, __ATOMIC_RELEASE);
+                 });
+             }];

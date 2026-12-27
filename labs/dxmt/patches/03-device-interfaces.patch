@@ -1,0 +1,234 @@
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -89,7 +89,7 @@
+     *ppvObject = nullptr;
+
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Resource)) {
++        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Resource) || riid == __uuidof(ID3D12Resource1)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -195,6 +195,7 @@
+ // `Graphics`CommandList is a really confusing name
+ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList> {
+
++  const D3D12_COMMAND_LIST_TYPE type_;
+   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+
+   EncoderType list_current_encoder_type_ = EncoderType::Null;
+@@ -241,9 +242,15 @@
+   CommandListOcclusionQueryState occlusion_query_state_;
+
+ public:
+-  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
++  MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
++      MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice), type_(Type) {}
+
+-  ~MTLD3D12GraphicsCommandListImpl() {}
++  ~MTLD3D12GraphicsCommandListImpl() {
++    if (encoder_count == std::numeric_limits<size_t>::max()) {
++      EndCommandListPass();
++      allocator_->EndRecord(&encoder_count);
++    }
++  }
+
+   void
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
+@@ -293,15 +300,22 @@
+   HRESULT
+   Initialize(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialPipelineState) {
+     auto allocator = static_cast<MTLD3D12CommandAllocatorImpl *>(pAllocator);
++
++    if (!allocator || allocator->type_ != type_ || allocator->device_ != device_)
++      return E_INVALIDARG;
+
++    // A busy allocator must leave the closed list and its last recording intact.
++    HRESULT hr = allocator->StartRecord(&entry);
++    if (FAILED(hr))
++      return hr;
++
+     if (allocator_ != allocator)
+       allocator_ = allocator;
+
+     ResetState(pInitialPipelineState);
+-
+     encoder_count = std::numeric_limits<size_t>::max();
+     visibility_result_count = 0;
+-    return allocator_->StartRecord(&entry);
++    return S_OK;
+   }
+
+   HRESULT
+@@ -328,7 +342,7 @@
+
+   D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE
+   GetType() {
+-    return D3D12_COMMAND_LIST_TYPE_DIRECT;
++    return type_;
+   }
+
+   HRESULT STDMETHODCALLTYPE
+@@ -2060,19 +2074,34 @@
+   }
+ };
+
++HRESULT
++CreateClosedCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandList) {
++  if (!ppCommandList)
++    return S_FALSE;
++  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(pDevice, Type));
++  return cmd_list->QueryInterface(riid, ppCommandList);
++}
++
+ HRESULT STDMETHODCALLTYPE
+ MTLD3D12CommandAllocatorImpl::CreateCommandList(
+     UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, ID3D12PipelineState *pInitialPipelineState, REFIID riid,
+     void **ppCommandList
+ ) {
+-  if (Type != type_)
++  if (Type != type_ || encoder_last)
+     return E_INVALIDARG;
++  if (!ppCommandList)
++    return S_FALSE;
+
+-  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_));
+-  HRESULT hr = cmd_list->Initialize(this, pInitialPipelineState);
++  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(device_, Type));
++  Com<IUnknown> result;
++  HRESULT hr = cmd_list->QueryInterface(riid, reinterpret_cast<void **>(&result));
+   if (FAILED(hr))
+     return hr;
+-  return cmd_list->QueryInterface(riid, ppCommandList);
++  hr = cmd_list->Reset(this, pInitialPipelineState);
++  if (FAILED(hr))
++    return hr;
++  *ppCommandList = result.takeOwnership();
++  return S_OK;
+ }
+
+ }; // namespace dxmt
+\ No newline at end of file
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -159,7 +159,8 @@
+       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, ID3D12CommandAllocator *pCommandAllocator,
+       ID3D12PipelineState *pInitialPipelineState, REFIID riid, void **ppCommandList
+   ) {
+-    if (!pCommandAllocator)
++    InitReturnPtr(ppCommandList);
++    if (!pCommandAllocator || NodeMask > 1)
+       return E_INVALIDARG;
+     auto allocator = static_cast<MTLD3D12CommandAllocator *>(pCommandAllocator);
+     return allocator->CreateCommandList(NodeMask, Type, pInitialPipelineState, riid, ppCommandList);
+@@ -1124,7 +1125,14 @@
+   CreateCommandList1(
+       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid, void **ppCommandList
+   ) {
+-    return E_NOTIMPL;
++    InitReturnPtr(ppCommandList);
++    if (NodeMask > 1 || Flags != D3D12_COMMAND_LIST_FLAG_NONE)
++      return E_INVALIDARG;
++    // ExecuteBundle and video command lists are not implemented.
++    if (Type != D3D12_COMMAND_LIST_TYPE_DIRECT && Type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
++        Type != D3D12_COMMAND_LIST_TYPE_COPY)
++      return E_INVALIDARG;
++    return CreateClosedCommandList(this, Type, riid, ppCommandList);
+   }
+
+   HRESULT STDMETHODCALLTYPE
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -18,6 +18,7 @@
+
+ #pragma once
+ #include "d3d12.h"
++#include "com/com_object.hpp"
+ #include "d3d12_command_encoder.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+ #include "dxgi1_2.h"
+@@ -42,9 +43,9 @@
+
+ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
+ public:
+-  EncoderData *entry;
+-  size_t encoder_count;
+-  size_t visibility_result_count;
++  EncoderData *entry = nullptr;
++  size_t encoder_count = 0;
++  size_t visibility_result_count = 0;
+ };
+
+ class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
+@@ -60,8 +61,14 @@
+   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
+ };
+
+-class MTLD3D12Resource : public ID3D12Resource {
++class MTLD3D12Resource : public ID3D12Resource1 {
+ public:
++  HRESULT STDMETHODCALLTYPE
++  GetProtectedResourceSession(REFIID, void **ppProtectedSession) final {
++    InitReturnPtr(ppProtectedSession);
++    return DXGI_ERROR_NOT_FOUND;
++  }
++
+   Rc<Texture> texture;
+   Rc<Buffer> buffer;
+
+@@ -84,8 +91,14 @@
+   ) = 0;
+ };
+
+-class MTLD3D12Heap : public ID3D12Heap {
++class MTLD3D12Heap : public ID3D12Heap1 {
+ public:
++  HRESULT STDMETHODCALLTYPE
++  GetProtectedResourceSession(REFIID, void **ppProtectedSession) final {
++    InitReturnPtr(ppProtectedSession);
++    return DXGI_ERROR_NOT_FOUND;
++  }
++
+   WMT::Reference<WMT::Heap> heap;
+ };
+
+@@ -211,6 +224,9 @@
+ CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator);
+
+ HRESULT
++CreateClosedCommandList(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandList);
++
++HRESULT
+ CreateDescriptorHeap(
+     MTLD3D12Device *pDevice, const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap
+ );
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -44,12 +44,12 @@
+     *ppvObject = nullptr;
+
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Heap)) {
++        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Heap) || riid == __uuidof(ID3D12Heap1)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+
+-    if (logQueryInterfaceError(__uuidof(ID3D12Resource), riid)) {
++    if (logQueryInterfaceError(__uuidof(ID3D12Heap), riid)) {
+       WARN("D3D12Heap: Unknown interface query ", str::format(riid));
+     }
+
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -246,7 +246,7 @@
+     *ppvObject = nullptr;
+
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+-        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Resource)) {
++        riid == __uuidof(ID3D12Pageable) || riid == __uuidof(ID3D12Resource) || riid == __uuidof(ID3D12Resource1)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }

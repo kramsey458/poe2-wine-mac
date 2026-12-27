@@ -1,0 +1,52 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -69,13 +69,13 @@
+
+ };
+
+-// Expand at most one texture-heavy inner loop. Preserve the original branch
++// Expand at most one texture-heavy loop. Preserve the original branch
+ // on every iteration. Runtime remainder generation can move convergent calls
+ // across conditions and requires a separate proof, so leave it disabled.
+ static bool
+ materialLoop(Loop &loop) {
+   auto *body = loop.getHeader();
+-  if (loop.getNumBlocks() != 1 || loop.getLoopID() || !loop.isLoopSimplifyForm() ||
++  if (loop.getNumBlocks() != 1 || loop.getLoopID() || !loop.isLoopSimplifyForm() || !loop.isSafeToClone() ||
+       body->size() < 96 || body->size() > 640 || !isa<BranchInst>(body->getTerminator()))
+     return false;
+   unsigned samples = 0;
+@@ -113,13 +113,22 @@
+       continue;
+     auto &se = am.getResult<ScalarEvolutionAnalysis>(f);
+     const unsigned limit = se.getSmallConstantMaxTripCount(loop);
+-    if (limit < 8 || limit > 64)
++    if (limit <= 8 || limit > 64)
+       continue;
+
+     auto &dom = am.getResult<DominatorTreeAnalysis>(f);
+     formLCSSARecursively(*loop, dom, &li, &se);
++    // LLVM 15 fully expands when count >= the proven maximum. Losing
++    // the loop boundary changed packed color and discard results in Metal.
++    // Leave the final iteration behind the original backedge even for a
++    // constant trip count. A zero upper bound means "unknown".
++    if (se.getSmallConstantMaxTripCount(loop) != limit) {
++      am.invalidate(f, PreservedAnalyses::none());
++      return;
++    }
++    const unsigned factor = std::min(10u, limit - 1);
+     const unsigned size = loop->getHeader()->size();
+-    const UnrollLoopOptions options{8, true, false, false, false, true};
++    const UnrollLoopOptions options{factor, true, false, false, false, true};
+     auto result = UnrollLoop(loop, options, &li, &se, &dom, &am.getResult<AssumptionAnalysis>(f),
+                              &am.getResult<TargetIRAnalysis>(f), &am.getResult<OptimizationRemarkEmitterAnalysis>(f),
+                              true);
+@@ -130,7 +139,7 @@
+       cleanup.addPass(EarlyCSEPass());
+       cleanup.run(f, am);
+       if (std::getenv("DXMT_LAB_GROUP_LOG"))
+-        std::fprintf(stderr, "LABLOOP %u %u %u\n", size, limit, f.getInstructionCount());
++        std::fprintf(stderr, "LABLOOP %u %u %u %u\n", size, limit, factor, f.getInstructionCount());
+     }
+     return;
+   }

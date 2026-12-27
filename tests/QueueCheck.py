@@ -12,6 +12,8 @@ FIXTURE = r"""
 #include <assert.h>
 
 enum { RESIZE, CLIENT_SURFACE_PRESENTED };
+typedef uint64_t macdrv_event_mask;
+static inline macdrv_event_mask event_mask_for_type(int type) { return (uint64_t)1 << type; }
 typedef struct {
     int type, deliver;
     int window;
@@ -42,11 +44,13 @@ static MacDrvEvent *item(int window, int layer, int ticket)
 @public
     NSMutableArray *events;
     NSLock *eventsLock;
+    BOOL mayExpire;
+    macdrv_event_mask pendingTypes;
     int signals;
 }
 @end
 @implementation WineEventQueue
-- (void) signalEventAvailable { signals++; }
+- (void) signalEventLocked { signals++; }
 QUEUE_METHOD
 @end
 

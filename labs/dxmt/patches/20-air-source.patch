@@ -1,0 +1,312 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -25,11 +25,8 @@
+ #include "llvm/Transforms/Utils/Mem2Reg.h"
+
+ #include "airconv_context.hpp"
++#include <mutex>
+
+-#include "air_msad.h"
+-#include "air_samplepos.h"
+-#include "air_tessellation.h"
+-
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+
+@@ -62,18 +59,16 @@
+
+ };
+
+-static std::atomic_flag llvm_overwrite = false;
+-
+ void
+ runOptimizationPasses(llvm::Module &M) {
+-
+-  if (!llvm_overwrite.test_and_set()) {
++  static std::once_flag llvm_overwrite;
++  std::call_once(llvm_overwrite, [] {
+     auto Map = cl::getRegisteredOptions();
+     auto InfiniteLoopThreshold = Map["instcombine-infinite-loop-threshold"];
+     if (InfiniteLoopThreshold) {
+       reinterpret_cast<cl::opt<unsigned> *>(InfiniteLoopThreshold)->setValue(1000);
+     }
+-  }
++  });
+
+   // Following optimization passes are picked from default LLVM pipelines
+   // An unoptimized shader can make PSO compilation take a very long time
+@@ -155,49 +150,57 @@
+   MPM.run(M, MAM);
+ }
+
+-void
+-removeNamedMetadata(llvm::Module &M, StringRef Name) {
+-  if (auto MD = M.getNamedMetadata(Name)) {
+-    M.eraseNamedMetadata(MD);
++// These DX12 helpers match the upstream MSAD and sample-position MSL.
++// Building directly in the destination LLVM context also preserves typed
++// pointers on hosts without Xcode's offline Metal tools.
++void linkMSAD(Module &M) {
++  for (auto name : {"dxmt.msad.i32", "dxmt.msad.v2i32", "dxmt.msad.v3i32", "dxmt.msad.v4i32"}) {
++    auto *fn = M.getFunction(name);
++    if (!fn || !fn->isDeclaration())
++      continue;
++    fn->setLinkage(GlobalValue::InternalLinkage);
++    fn->addFnAttr(Attribute::AlwaysInline);
++    IRBuilder<> ir(BasicBlock::Create(M.getContext(), "entry", fn));
++    auto *ty = fn->getReturnType();
++    auto k = [ty](uint32_t x) { return ConstantInt::get(ty, x); };
++    Value *acc = fn->getArg(2);
++    for (unsigned shift = 0; shift < 32; shift += 8) {
++      auto get = [&](unsigned index) {
++        return ir.CreateAnd(ir.CreateLShr(fn->getArg(index), k(shift)), k(255));
++      };
++      auto *a = get(0), *b = get(1);
++      auto *diff = ir.CreateSelect(ir.CreateICmpUGE(a, b), ir.CreateSub(a, b), ir.CreateSub(b, a));
++      acc = ir.CreateAdd(acc, ir.CreateSelect(ir.CreateICmpNE(a, k(0)), diff, k(0)));
++    }
++    ir.CreateRet(acc);
+   }
+ }
+
+-template<size_t N>
+-void linkShader(llvm::Module &M, const unsigned char (&bitcode)[N]) {
+-  auto buffer = MemoryBuffer::getMemBufferCopy(StringRef((const char *)bitcode, N));
+-  Expected<std::unique_ptr<Module>> modOrErr = parseBitcodeFile(buffer->getMemBufferRef(), M.getContext());
+-
+-  if (!modOrErr) {
+-    // not expected to see this unless something really bad happened in compile time
+-    errs() << "Failed to parse air bitcode\n";
++void linkSamplePos(Module &M) {
++  auto *fn = M.getFunction("dxmt.sample_pos.i32");
++  if (!fn || !fn->isDeclaration())
+     return;
+-  }
+-
+-  auto module = std::move(modOrErr.get());
+-
+-  removeNamedMetadata(*module, "air.compile_options");
+-  removeNamedMetadata(*module, "air.version");
+-  removeNamedMetadata(*module, "air.language_version");
+-  removeNamedMetadata(*module, "air.source_file_name");
+-  removeNamedMetadata(*module, "llvm.ident");
+-  removeNamedMetadata(*module, "llvm.module.flags");
+-
+-  llvm::Linker::linkModules(M, std::move(module), Linker::LinkOnlyNeeded);
+-};
+-
+-void
+-linkMSAD(llvm::Module &M) {
+-  linkShader(M, air_msad);
++  fn->setLinkage(GlobalValue::InternalLinkage);
++  fn->addFnAttr(Attribute::AlwaysInline);
++  IRBuilder<> ir(BasicBlock::Create(M.getContext(), "entry", fn));
++  auto *ty = ir.getFloatTy();
++  const auto v = [ty](float x, float y) {
++    return ConstantVector::get({ConstantFP::get(ty, x / 16.0f), ConstantFP::get(ty, y / 16.0f)});
++  };
++  auto *index = fn->getArg(1);
++  Value *pos = v(0, 0);
++  auto add = [&](ArrayRef<Constant *> table) {
++    auto n = static_cast<unsigned>(table.size());
++    auto *masked = ir.CreateAnd(index, ir.getInt32(n - 1));
++    Value *entry = table.front();
++    for (unsigned i = 1; i < n; ++i)
++      entry = ir.CreateSelect(ir.CreateICmpEQ(masked, ir.getInt32(i)), table[i], entry);
++    pos = ir.CreateSelect(ir.CreateICmpEQ(fn->getArg(0), ir.getInt32(n)), entry, pos);
++  };
++  add({v(4, 4), v(-4, -4)});
++  add({v(-2, -6), v(6, -2), v(-6, 2), v(2, 6)});
++  add({v(1, -3), v(-1, 3), v(5, 1), v(-3, -5), v(-5, 5), v(-7, -1), v(3, 7), v(7, -7)});
++  ir.CreateRet(pos);
+ }
+
+-void
+-linkSamplePos(llvm::Module &M) {
+-  linkShader(M, air_samplepos);
+-}
+-
+-void
+-linkTessellation(llvm::Module &M) {
+-  linkShader(M, air_tessellation);
+-}
+-
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -12,6 +12,4 @@
+
+ void linkSamplePos(llvm::Module &M);
+
+-void linkTessellation(llvm::Module &M);
+-
+ } // namespace dxmt
+\ No newline at end of file
+--- a/src/airconv/airconv_cli.cpp
++++ b/src/airconv/airconv_cli.cpp
+@@ -379,7 +379,7 @@
+
+   dxmt::linkMSAD(M);
+   dxmt::linkSamplePos(M);
+-  dxmt::linkTessellation(M);
++  // This DX12 lab does not support tessellation.
+
+   std::error_code EC;
+   std::unique_ptr<ToolOutputFile> Out(new ToolOutputFile(
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1,3 +1,4 @@
++#include "llvm/IR/Verifier.h"
+ #include "dxbc_converter.hpp"
+ #include "DXBCParser/BlobContainer.h"
+ #include "DXBCParser/ShaderBinary.h"
+@@ -1323,7 +1324,13 @@
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
+
++  if (verifyModule(*pModule, &errorOut)) {
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+   runOptimizationPasses(*pModule);
++  if (verifyModule(*pModule, &errorOut)) {
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+
+   // Serialize AIR
+   auto compiled = new SM50CompiledBitcodeInternal();
+@@ -1354,50 +1361,10 @@
+   }
+   auto errorObj = std::make_unique<SM50ErrorInternal>();
+   llvm::raw_svector_ostream errorOut(errorObj->buf);
+-  if (ppBitcode == nullptr) {
+-    errorOut << "ppBitcode can not be null\0";
+-    SM50_RETURN_ERROR(errorObj, ppError, 1);
+-  }
+-
+-  LLVMContext context;
+-
+-  context.setOpaquePointers(false);
+-
+-  auto &shader_info =
+-    ((dxmt::dxbc::SM50ShaderInternal *)pHullShader)->shader_info;
+-
+-  auto pModule = std::make_unique<Module>("shader.air", context);
+-  initializeModule(*pModule);
+-
+-  if (auto err = dxmt::dxbc::convert_dxbc_vertex_hull_shader(
+-        (dxbc::SM50ShaderInternal *)pVertexShader, (dxbc::SM50ShaderInternal *)pHullShader, 
+-        FunctionName, context, *pModule, pHullShaderArgs
+-      )) {
+-    errorOut << llvm::toString(std::move(err));
+-    SM50_RETURN_ERROR(errorObj, ppError, 1);
+-  }
+-
+-  if (shader_info.use_msad)
+-    linkMSAD(*pModule);
+-  if (shader_info.use_samplepos)
+-    linkSamplePos(*pModule);
+-  linkTessellation(*pModule);
+-
+-  runOptimizationPasses(*pModule);
+-
+-  // Serialize AIR
+-  auto compiled = new SM50CompiledBitcodeInternal();
+-
+-  raw_svector_ostream OS(compiled->vec);
+-
+-  metallib::MetallibWriter writer;
+-
+-  writer.Write(*pModule, OS);
+-
+-  pModule.reset();
+-
+-  *ppBitcode = (sm50_bitcode_t)compiled;
+-  return 0;
++  if (ppBitcode)
++    *ppBitcode = nullptr;
++  errorOut << "Tessellation is unavailable in the DX12 lab";
++  SM50_RETURN_ERROR(errorObj, ppError, 1);
+ }
+
+ AIRCONV_API int SM50CompileTessellationPipelineDomain(
+@@ -1414,51 +1381,10 @@
+   }
+   auto errorObj = std::make_unique<SM50ErrorInternal>();
+   llvm::raw_svector_ostream errorOut(errorObj->buf);
+-  if (ppBitcode == nullptr) {
+-    errorOut << "ppBitcode can not be null\0";
+-    SM50_RETURN_ERROR(errorObj, ppError, 1);
+-  }
+-
+-  LLVMContext context;
+-
+-  context.setOpaquePointers(false);
+-
+-  auto &shader_info =
+-    ((dxmt::dxbc::SM50ShaderInternal *)pDomainShader)->shader_info;
+-
+-  auto pModule = std::make_unique<Module>("shader.air", context);
+-  initializeModule(*pModule);
+-
+-  if (auto err = dxmt::dxbc::convert_dxbc_tesselator_domain_shader(
+-        (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
+-        (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
+-        pDomainShaderArgs
+-      )) {
+-    errorOut << llvm::toString(std::move(err));
+-    SM50_RETURN_ERROR(errorObj, ppError, 1);
+-  }
+-
+-  if (shader_info.use_msad)
+-    linkMSAD(*pModule);
+-  if (shader_info.use_samplepos)
+-    linkSamplePos(*pModule);
+-  linkTessellation(*pModule);
+-  
+-  runOptimizationPasses(*pModule);
+-
+-  // Serialize AIR
+-  auto compiled = new SM50CompiledBitcodeInternal();
+-
+-  raw_svector_ostream OS(compiled->vec);
+-
+-  metallib::MetallibWriter writer;
+-
+-  writer.Write(*pModule, OS);
+-
+-  pModule.reset();
+-
+-  *ppBitcode = (sm50_bitcode_t)compiled;
+-  return 0;
++  if (ppBitcode)
++    *ppBitcode = nullptr;
++  errorOut << "Tessellation is unavailable in the DX12 lab";
++  SM50_RETURN_ERROR(errorObj, ppError, 1);
+ }
+
+ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -67,20 +67,6 @@
+   include_directories : [ dxmt_include_path, include_directories('.') ],
+ )
+
+-airconv_shaders = [
+-  'shaders/air_msad.metal',
+-  'shaders/air_samplepos.metal',
+-  'shaders/air_tessellation.metal',
+-]
+-
+-airconv_shaders_ir = metalir_generator.process(
+-  airconv_shaders,
+-  extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0'],
+-)
+-airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
+-
+-airconv_src += airconv_shaders_header
+-
+ build_airconv_for_windows = get_option('build_airconv_for_windows')
+
+ if build_airconv_for_windows

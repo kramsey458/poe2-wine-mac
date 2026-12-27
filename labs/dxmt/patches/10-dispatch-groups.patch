@@ -1,0 +1,154 @@
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -373,6 +373,7 @@
+ template <>
+ void
+ SimpleCommandContext<MTLD3D12CommandAllocatorImpl>::dispatch(WMTSize size) {
++  static_cast<ComputeEncoderData *>(ctx.encoder_current)->generated = true;
+   auto &dispatch = ctx.EncodeComputeCommand<wmtcmd_compute_dispatch>();
+   dispatch.type = WMTComputeCommandDispatchThreads;
+   dispatch.size = size;
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+
+ #include "dxmt_texture.hpp"
++#include "util_env.hpp"
+ #include "util_svector.hpp"
+ #include <cstdint>
+
+@@ -136,6 +137,16 @@
+ };
+
+ struct ComputeEncoderData : EncoderData {
++  // Command lists may be submitted repeatedly. The recorder describes
++  // dependencies once. Only the queue selects the encoder at submission.
++  bool dispatched = false, pending_edge = false, independent = false, generated = false;
++  static bool group_dispatches() {
++    static const bool enabled = [] {
++      const auto policy = env::getEnvVar("DXMT_LAB_COMPUTE");
++      return policy == "1" || policy == "abba";
++    }();
++    return enabled;
++  }
+   wmtcmd_compute_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1020,6 +1020,22 @@
+   Dispatch(UINT X, UINT Y, UINT Z) {
+     if (!PreDispatch())
+       return;
++
++    if (type_ == D3D12_COMMAND_LIST_TYPE_DIRECT && ComputeEncoderData::group_dispatches()) {
++      auto *pass = static_cast<ComputeEncoderData *>(allocator_->encoder_current);
++      if (pass->dispatched && pass->pending_edge) {
++        // A single full-scope barrier covers any intervening set of
++        // transition, split, aliasing and UAV barriers. Keep it in both
++        // arms of a paired run so their command streams match.
++        auto &edge = allocator_->EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
++        edge.type = WMTComputeCommandMemoryBarrier;
++        edge.scope = WMTBarrierScope(WMTBarrierScopeBuffers | WMTBarrierScopeTextures);
++      } else if (pass->dispatched) {
++        pass->independent = true;
++      }
++      pass->pending_edge = false;
++      pass->dispatched = true;
++    }
+
+     auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+     cmd_dispatch.type = WMTComputeCommandDispatch;
+@@ -1430,6 +1446,9 @@
+   };
+
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    if (Count && allocator_ && list_current_encoder_type_ == EncoderType::Compute &&
++        ComputeEncoderData::group_dispatches())
++      static_cast<ComputeEncoderData *>(allocator_->encoder_current)->pending_edge = true;
+     // Never remove an encoder boundary on either side of a resource barrier.
+     if (Count && list_current_encoder_type_ == EncoderType::Render) {
+       auto *pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+@@ -1439,8 +1458,7 @@
+     if (Count && allocator_ && !allocator_->encoder_current && allocator_->encoder_last &&
+         allocator_->encoder_last->type == EncoderType::Clear)
+       static_cast<ClearEncoderData *>(allocator_->encoder_last)->barrier_after = true;
+-    // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+-    // optimization hints later)
++    // Other encoder boundaries still use a full fence.
+   };
+
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+@@ -2005,6 +2023,8 @@
+       if (!PreDispatch(sig->UpdateRootArguments))
+         return;
+
++      // Argument expansion is ordered, even in an otherwise direct batch.
++      static_cast<ComputeEncoderData *>(allocator_->encoder_current)->generated = true;
+       auto cmd = allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+       cmd->max_count_buffer = CountBufferAddress;
+       cmd->argument_buffer = ArgBufferAddress;
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -41,7 +41,14 @@
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+
+   D3D12_COMMAND_QUEUE_DESC desc_;
++  const bool compute_abba_ = env::getEnvVar("DXMT_LAB_COMPUTE") == "abba";
++  uint64_t presents_ = 0;
+
++  bool parallel_compute() const {
++    return desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && ComputeEncoderData::group_dispatches() &&
++           (!compute_abba_ || ((presents_ / 240 + 1) & 2));
++  }
++
+   WMT::Reference<WMT::CommandQueue> queue_;
+   WMT::Reference<WMT::Fence> fence_;
+
+@@ -56,7 +63,7 @@
+   struct Timing {
+     const char *kind = "execute";
+     unsigned render = 0, compute = 0, blit = 0, clear = 0;
+-    unsigned folded = 0, repeated = 0;
++    unsigned folded = 0, repeated = 0, parallel = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+     uint64_t start = 0, end = 0;
+     bool failed = false;
+@@ -213,9 +220,14 @@
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+-      for (const auto &s : samples_)
++      unsigned parallel = 0;
++      for (const auto &s : samples_) {
++        parallel += s.parallel;
+         Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",
+                                  s.blit, " ", s.clear, " ", s.start, " ", s.end, " ", unsigned(s.failed)));
++      }
++      if (ComputeEncoderData::group_dispatches())
++        Logger::info(str::format("LABPARALLEL ", parallel));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+     }
+   }
+@@ -447,7 +459,9 @@
+         case EncoderType::Compute: {
+           auto data = static_cast<ComputeEncoderData *>(current);
+           if (timing_) ++scope.inflight.stats.compute;
+-          auto encoder = cmdbuf.computeCommandEncoder(false);
++          const bool concurrent = data->independent && !data->generated && parallel_compute();
++          if (timing_ && !frames_ && concurrent) ++scope.inflight.stats.parallel;
++          auto encoder = cmdbuf.computeCommandEncoder(concurrent);
+           encoder.waitForFence(fence_);
+           encoder.encodeCommands(&data->cmd_head);
+           encoder.updateFence(fence_);
+@@ -575,6 +589,9 @@
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "present";
++    if (compute_abba_ && frames_ && presents_ % 240 == 0)
++      Logger::info(str::format("LABWINDOW ", presents_, " ", unsigned(parallel_compute())));
++    ++presents_;
+     auto &cmdbuf = scope.inflight.cmdbuf;
+
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);

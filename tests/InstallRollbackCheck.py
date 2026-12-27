@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inject installer failures with disposable files. No apps or Wine processes."""
 from contextlib import nullcontext
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -78,7 +79,17 @@ class InstallRollbackCheck(unittest.TestCase):
             install.activate(self.new, self.old)
         self.assertEqual(self.app.read_text(), "new")
         name, digest = self.link.read_text().split()
-        self.assertEqual(install.hashlib.sha256((self.root / name).read_bytes()).hexdigest(), digest)
+        self.assertEqual(hashlib.sha256((self.root / name).read_bytes()).hexdigest(), digest)
+
+    def test_staging_read_error_preserves_previous_release(self):
+        self.link.write_text("prior")
+        with patch.object(install, "digest", side_effect=OSError("I/O failure")):
+            with self.assertRaisesRegex(OSError, "I/O failure"):
+                install.activate(self.new, self.old)
+        self.assertEqual(self.app.read_text(), "old")
+        self.assertEqual(self.link.read_text(), "prior")
+        self.assertEqual(list(self.root.glob("*.zip")), [])
+        self.assertEqual(self.swaps, 0)
 
     def test_old_cache_stays_in_place(self):
         legacy = self.root / "poe-wine-build/engine"

@@ -1,0 +1,464 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 71ee6911..35df9f87 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1341,6 +1341,13 @@ - (BOOL) clippingCursor
+         return clipCursorHandler.clippingCursor;
+     }
+
++    - (CGPoint) gridClippedPoint:(CGPoint)point
++    {
++        if (self.clippingCursor)
++            [clipCursorHandler clipCursorLocation:&point];
++        return point;
++    }
++
+     - (BOOL) isKeyPressed:(uint16_t)keyCode
+     {
+         int bits = sizeof(pressedKeyCodes[0]) * 8;
+@@ -1528,6 +1535,17 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+                 mouseMoveDeltaX = 0;
+                 mouseMoveDeltaY = 0;
+             }
++            else if (retina_on && macdrv_grid_numerator)
++            {
++                /* Keep the pinned cursor's fractional remainder in 1/47 guest
++                   pixel units. Never divide by a rounded floating-point scale. */
++                mouseMoveDeltaX += [anEvent deltaX] * macdrv_grid_numerator;
++                mouseMoveDeltaY += [anEvent deltaY] * macdrv_grid_numerator;
++                x = mouseMoveDeltaX / 47.0;
++                y = mouseMoveDeltaY / 47.0;
++                mouseMoveDeltaX -= x * 47.0;
++                mouseMoveDeltaY -= y * 47.0;
++            }
+             else
+             {
+                 double scale = retina_on ? 2 : 1;
+@@ -2407,6 +2425,12 @@ - (void) unminimizeWindowIfNoneVisible
+
+     - (void) setRetinaMode:(BOOL)mode
+     {
++        if (macdrv_grid_numerator && retina_on != mode)
++        {
++            /* The remainder has different units on the two paths. */
++            mouseMoveDeltaX = mouseMoveDeltaY = 0;
++            forceNextMouseMoveAbsolute = TRUE;
++        }
+         retina_on = mode;
+
+         [clipCursorHandler setRetinaMode:mode];
+@@ -2839,7 +2863,10 @@ int macdrv_get_cursor_position(CGPoint *pos)
+     OnMainThread(^{
+         NSPoint location = [NSEvent mouseLocation];
+         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
+-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
++        CGPoint point = NSPointToCGPoint(location);
++        if (retina_on && macdrv_grid_numerator)
++            point = [[WineApplicationController sharedController] gridClippedPoint:point];
++        *pos = cgpoint_win_from_mac(point);
+     });
+
+     return TRUE;
+@@ -2856,7 +2883,14 @@ int macdrv_set_cursor_position(CGPoint pos)
+     __block int ret;
+
+     OnMainThread(^{
+-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
++        CGPoint point = pos;
++        /* Choose the center and convert with the same main-thread mode. */
++        if (retina_on && macdrv_grid_numerator)
++        {
++            point.x += 0.5;
++            point.y += 0.5;
++        }
++        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(point)];
+     });
+
+     return ret;
+@@ -2892,7 +2926,7 @@ int macdrv_clip_cursor(CGRect r)
+             clipping = FALSE;
+             for (screen in [NSScreen screens])
+             {
+-                if (!NSContainsRect(nsrect, [screen frame]))
++                if (!NSContainsRect(macdrv_screen_test_rect(nsrect), [screen frame]))
+                 {
+                     clipping = TRUE;
+                     break;
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index 1d7ac457..f12a84bd 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -93,6 +93,16 @@ @implementation WarpRecord
+
+ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
+ {
++    if (retina_on && macdrv_retina_scale != 2.0)
++    {
++        /* A single guest pixel is smaller than an AppKit point. */
++        double inset = 0.5 / macdrv_retina_scale;
++        location->x = fmax(CGRectGetMinX(cursorClipRect) + inset,
++                           fmin(location->x, CGRectGetMaxX(cursorClipRect) - inset));
++        location->y = fmax(CGRectGetMinY(cursorClipRect) + inset,
++                           fmin(location->y, CGRectGetMaxY(cursorClipRect) - inset));
++        return;
++    }
+     if (location->x < CGRectGetMinX(cursorClipRect))
+         location->x = CGRectGetMinX(cursorClipRect);
+     if (location->y < CGRectGetMinY(cursorClipRect))
+@@ -106,7 +116,7 @@ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
+
+ static void scale_rect_for_retina_mode(BOOL mode, CGRect *cursorClipRect)
+ {
+-    double scale = mode ? 0.5 : 2.0;
++    double scale = mode ? 1.0 / macdrv_retina_scale : macdrv_retina_scale;
+     cursorClipRect->origin.x *= scale;
+     cursorClipRect->origin.y *= scale;
+     cursorClipRect->size.width *= scale;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 0656e9a8..ed888c73 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -112,7 +112,7 @@ static BOOL frame_intersects_screens(NSRect frame, NSArray* screens)
+ {
+     for (NSScreen* screen in screens)
+     {
+-        if (NSContainsRect(rect, [screen frame]))
++        if (NSContainsRect(macdrv_screen_test_rect(rect), [screen frame]))
+             return screen;
+     }
+     return nil;
+@@ -705,7 +705,7 @@ - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
+         CALayerHost* host = [CALayerHost layer];
+         [host setContextId:contextId];
+         host.magnificationFilter = kCAFilterNearest;
+-        host.contentsScale = retina_on ? 2.0 : 1.0;
++        host.contentsScale = retina_on ? macdrv_retina_scale : 1.0;
+         host.frame = self.layer.bounds;
+         host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+
+@@ -735,14 +735,14 @@ - (void) setCALayerHostState:(CAContextID)contextId hidden:(BOOL)hostHidden zPos
+
+     - (void) setLayerRetinaProperties:(BOOL)mode
+     {
+-        [self layer].contentsScale = mode ? 2.0 : 1.0;
++        [self layer].contentsScale = mode ? macdrv_retina_scale : 1.0;
+         [self layer].minificationFilter = mode ? kCAFilterLinear : kCAFilterNearest;
+         [self layer].magnificationFilter = mode ? kCAFilterLinear : kCAFilterNearest;
+     }
+
+     - (void) setRetinaMode:(BOOL)mode
+     {
+-        double scale = mode ? 0.5 : 2.0;
++        double scale = mode ? 1.0 / macdrv_retina_scale : macdrv_retina_scale;
+         NSRect frame = self.frame;
+         frame.origin.x *= scale;
+         frame.origin.y *= scale;
+@@ -757,7 +757,7 @@ - (void) setRetinaMode:(BOOL)mode
+         [self setLayerRetinaProperties:mode];
+
+         for (CALayerHost* host in [_caLayerHosts allValues])
+-            host.contentsScale = mode ? 2.0 : 1.0;
++            host.contentsScale = mode ? macdrv_retina_scale : 1.0;
+
+         [super setRetinaMode:mode];
+     }
+@@ -1011,7 +1011,7 @@ - (void) dealloc
+
+     - (void) setRetinaMode:(BOOL)mode
+     {
+-        self.layer.contentsScale = mode ? 2.0 : 1.0;
++        self.layer.contentsScale = mode ? macdrv_retina_scale : 1.0;
+         macdrv_metal_invalidate_geometry();
+         [super setRetinaMode:mode];
+     }
+@@ -1042,7 +1042,7 @@ - (CALayer*) makeBackingLayer
+         layer.framebufferOnly = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+-        layer.contentsScale = retina_on ? 2.0 : 1.0;
++        layer.contentsScale = retina_on ? macdrv_retina_scale : 1.0;
+         return layer;
+     }
+
+@@ -2760,12 +2760,12 @@ - (void) updateForGLSubviews
+     - (void) setRetinaMode:(BOOL)mode
+     {
+         NSRect frame;
+-        double scale = mode ? 0.5 : 2.0;
++        double scale = mode ? 1.0 / macdrv_retina_scale : macdrv_retina_scale;
+         NSAffineTransform* transform = [NSAffineTransform transform];
+
+         [transform scaleBy:scale];
+
+-        [[self contentView] layer].mask.contentsScale = mode ? 2.0 : 1.0;
++        [[self contentView] layer].mask.contentsScale = mode ? macdrv_retina_scale : 1.0;
+
+         for (WineBaseView* subview in [self.contentView subviews])
+         {
+@@ -2958,6 +2958,13 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+
+         BOOL space = game_space_enabled();
+         NSRect frame = enteringFullScreen ? nonFullscreenFrame : self.wine_fractionalFrame;
++        if (space && macdrv_grid_numerator && enteringFullScreen && getenv("POE_WINE_TRACE"))
++        {
++            NSSize content = [self contentRectForFrameRect:frame].size;
++            fprintf(stderr, "[POE2] guest-grid frame=%.9fx%.9f content=%.9fx%.9f proposed=%.9fx%.9f\n",
++                    frame.size.width, frame.size.height, content.width, content.height,
++                    proposedSize.width, proposedSize.height);
++        }
+         BOOL fits = space && frame.size.width > 0 && frame.size.height > 0 &&
+                     frame.size.width <= proposedSize.width && frame.size.height <= proposedSize.height;
+         if (fits && enteringFullScreen)
+@@ -4149,7 +4156,7 @@ - (instancetype) initWithHwnd:(void*)newHwnd client:(void*)newClient container:(
+     offscreen_layer.framebufferOnly = YES;
+     offscreen_layer.magnificationFilter = kCAFilterNearest;
+     offscreen_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+-    offscreen_layer.contentsScale = retina_on ? 2.0 : 1.0;
++    offscreen_layer.contentsScale = retina_on ? macdrv_retina_scale : 1.0;
+
+     /* The hosting end takes its size from the layer tree we publish and
+      * ignores the frame it sets locally, so a window which only covers part
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index cfb2b0a2..27d20718 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -450,8 +450,8 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
+
+     if (retina_enabled && is_original)
+     {
+-        width *= 2;
+-        height *= 2;
++        width = macdrv_retina_pixels(width);
++        height = macdrv_retina_pixels(height);
+     }
+
+     io_flags &= kDisplayModeInterlacedFlag | kDisplayModeStretchedFlag | kDisplayModeTelevisionFlag;
+@@ -741,8 +741,8 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
+
+         if (is_original && retina_enabled)
+         {
+-            width *= 2;
+-            height *= 2;
++            width = macdrv_retina_pixels(width);
++            height = macdrv_retina_pixels(height);
+         }
+
+         if (bpp != mode_bpp)
+@@ -882,8 +882,8 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+
+         if (retina_enabled && display_mode_matches_descriptor(mode, desc))
+         {
+-            devmodes[i].dmPelsWidth *= 2;
+-            devmodes[i].dmPelsHeight *= 2;
++            devmodes[i].dmPelsWidth = macdrv_retina_pixels(devmodes[i].dmPelsWidth);
++            devmodes[i].dmPelsHeight = macdrv_retina_pixels(devmodes[i].dmPelsHeight);
+         }
+     }
+     free_display_mode_descriptor(desc);
+@@ -929,8 +929,8 @@ static void display_get_current_mode(struct macdrv_monitor *monitor, DEVMODEW *d
+         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+         if (display_mode_matches_descriptor(display_mode, desc))
+         {
+-            devmode->dmPelsWidth *= 2;
+-            devmode->dmPelsHeight *= 2;
++            devmode->dmPelsWidth = macdrv_retina_pixels(devmode->dmPelsWidth);
++            devmode->dmPelsHeight = macdrv_retina_pixels(devmode->dmPelsHeight);
+         }
+         free_display_mode_descriptor(desc);
+     }
+diff --git a/dlls/winemac.drv/gdi.c b/dlls/winemac.drv/gdi.c
+index 9a501630..a50fb15d 100644
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -71,6 +71,10 @@ static void compute_desktop_rect(void)
+     for (i = 0; i < count; i++)
+         desktop_rect = CGRectUnion(desktop_rect, CGDisplayBounds(displayIDs[i]));
+     desktop_rect = cgrect_win_from_mac(desktop_rect);
++    /* SetDesktopWindow copies these bounds straight to integer server
++       fields. Use the same rounded edges as UpdateDisplayDevices. */
++    if (retina_on && macdrv_grid_numerator && !CGRectIsNull(desktop_rect))
++        desktop_rect = cgrect_from_rect(rect_from_cgrect(desktop_rect));
+ }
+
+
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index abf4a4a8..9fa69d0f 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -105,6 +105,14 @@ static inline RECT rect_from_cgrect(CGRect cgrect)
+     {
+         RECT rect = { CGRectGetMinX(cgrect), CGRectGetMinY(cgrect),
+                       CGRectGetMaxX(cgrect), CGRectGetMaxY(cgrect) };
++        if (retina_on && macdrv_retina_scale != 2.0)
++        {
++            /* Don't truncate a window that went through a fractional
++             * guest -> points -> guest round trip by a whole pixel. */
++            RECT pixel_rect = { __builtin_round(CGRectGetMinX(cgrect)), __builtin_round(CGRectGetMinY(cgrect)),
++                                __builtin_round(CGRectGetMaxX(cgrect)), __builtin_round(CGRectGetMaxY(cgrect)) };
++            return pixel_rect;
++        }
+         return rect;
+     }
+
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 79948b47..ad532544 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -148,14 +148,51 @@
+ extern bool retina_on;       /* Whether Retina mode is currently active (enabled and display is in default mode). */
+ extern bool enable_app_nap;
+
++/* The session sets a single density for all Wine processes. Changing
++ * Windows coordinates is independent of the physical Metal drawable. */
++extern double macdrv_retina_scale;
++extern unsigned int macdrv_grid_numerator;
++
++/* Divide last. For example 1368 / (76 / 47.0) lies just above 846,
++ * so a subsequent AppKit enclosing-rect operation can grow the window. */
++static inline double macdrv_point_units(double pixels)
++{
++    if (macdrv_grid_numerator) return pixels * 47 / macdrv_grid_numerator;
++    return pixels * 0.5;
++}
++
++static inline double macdrv_guest_units(double points)
++{
++    if (macdrv_grid_numerator) return points * macdrv_grid_numerator / 47;
++    return points * 2;
++}
++
++static inline unsigned int macdrv_retina_pixels(unsigned int points)
++{
++    return (unsigned int)(macdrv_guest_units(points) + 0.5);
++}
++
++/* Guest desktop edges are integral, so an exact screen edge can be
++ * displaced by at most half of one guest pixel on the way back.
++ * Only classify whole-screen coverage here. Leave view geometry alone. */
++static inline CGRect macdrv_screen_test_rect(CGRect rect)
++{
++    if (retina_on && macdrv_grid_numerator)
++    {
++        double tol = macdrv_point_units(0.5);
++        return CGRectInset(rect, -tol, -tol);
++    }
++    return rect;
++}
++
+ static inline CGRect cgrect_mac_from_win(CGRect rect)
+ {
+     if (retina_on)
+     {
+-        rect.origin.x /= 2;
+-        rect.origin.y /= 2;
+-        rect.size.width /= 2;
+-        rect.size.height /= 2;
++        rect.origin.x = macdrv_point_units(rect.origin.x);
++        rect.origin.y = macdrv_point_units(rect.origin.y);
++        rect.size.width = macdrv_point_units(rect.size.width);
++        rect.size.height = macdrv_point_units(rect.size.height);
+     }
+
+     return rect;
+@@ -165,10 +202,10 @@ static inline CGRect cgrect_win_from_mac(CGRect rect)
+ {
+     if (retina_on)
+     {
+-        rect.origin.x *= 2;
+-        rect.origin.y *= 2;
+-        rect.size.width *= 2;
+-        rect.size.height *= 2;
++        rect.origin.x = macdrv_guest_units(rect.origin.x);
++        rect.origin.y = macdrv_guest_units(rect.origin.y);
++        rect.size.width = macdrv_guest_units(rect.size.width);
++        rect.size.height = macdrv_guest_units(rect.size.height);
+     }
+
+     return rect;
+@@ -178,8 +215,8 @@ static inline CGSize cgsize_mac_from_win(CGSize size)
+ {
+     if (retina_on)
+     {
+-        size.width /= 2;
+-        size.height /= 2;
++        size.width = macdrv_point_units(size.width);
++        size.height = macdrv_point_units(size.height);
+     }
+
+     return size;
+@@ -189,8 +226,8 @@ static inline CGSize cgsize_win_from_mac(CGSize size)
+ {
+     if (retina_on)
+     {
+-        size.width *= 2;
+-        size.height *= 2;
++        size.width = macdrv_guest_units(size.width);
++        size.height = macdrv_guest_units(size.height);
+     }
+
+     return size;
+@@ -200,8 +237,8 @@ static inline CGPoint cgpoint_mac_from_win(CGPoint point)
+ {
+     if (retina_on)
+     {
+-        point.x /= 2;
+-        point.y /= 2;
++        point.x = macdrv_point_units(point.x);
++        point.y = macdrv_point_units(point.y);
+     }
+
+     return point;
+@@ -211,8 +248,8 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ {
+     if (retina_on)
+     {
+-        point.x *= 2;
+-        point.y *= 2;
++        point.x = macdrv_guest_units(point.x);
++        point.y = macdrv_guest_units(point.y);
+     }
+
+     return point;
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 195b27e8..da901c31 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -25,6 +25,8 @@
+ #endif
+
+ #include "config.h"
++#include <stdlib.h>
++#include <string.h>
+ #include "macdrv.h"
+
+ #include <Security/AuthSession.h>
+@@ -54,6 +56,8 @@ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
++double macdrv_retina_scale = 2.0;
++unsigned int macdrv_grid_numerator;
+ bool enable_app_nap = false;
+
+ pthread_key_t macdrv_thread_data_key = 0;
+@@ -383,6 +387,20 @@ static void setup_options(void)
+     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
+         retina_enabled = IS_OPTION_TRUE(buffer[0]);
+
++    if (retina_enabled)
++    {
++        const char *density = getenv("POE_WINE_PIXEL_GRID");
++        if (density && density[0] >= '6' && density[0] <= '9' &&
++            density[1] >= '0' && density[1] <= '9' && !strcmp(density + 2, "/47"))
++        {
++            unsigned int n = (density[0] - '0') * 10 + density[1] - '0';
++            if (n >= 68 && n <= 90)
++            {
++                macdrv_grid_numerator = n;
++                macdrv_retina_scale = n / 47.0;
++            }
++        }
++    }
+     retina_on = retina_enabled;
+
+     if (appkey) NtClose(appkey);

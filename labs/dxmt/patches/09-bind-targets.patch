@@ -1,0 +1,341 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -94,6 +94,8 @@
+ };
+
+ struct RenderEncoderData : EncoderData {
++  unsigned repeated_bindings = 0;
++  bool has_barrier = false;
+   std::array<RenderEncoderColorAttachmentData, 8> colors{{}};
+   RenderEncoderDepthAttachmentData depth{};
+   RenderEncoderStencilAttachmentData stencil{};
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -292,10 +292,47 @@
+   WMTIndexType index_type;
+   uint64_t index_offset;
+
+-  UINT num_rtvs;
+-  D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
+-  D3D12_CPU_DESCRIPTOR_HANDLE dsv;
++  // RTV and DSV descriptors are consumed on the CPU. Their slots can be
++  // overwritten (or the entire heap freed) before the first draw.
++  struct Target {
++    TextureViewRef view;
++    UINT width = 0, height = 0, layers = 0, plane = 0, flags = 0, aspects = 0;
++    bool operator==(const Target &b) const {
++      return view.ptr() == b.view.ptr() && width == b.width && height == b.height &&
++             layers == b.layers && plane == b.plane && flags == b.flags && aspects == b.aspects;
++    }
++  };
++  struct Targets {
++    UINT count = 0;
++    std::array<Target, 8> colors{};
++    Target depth{};
++    bool operator==(const Targets &b) const {
++      return count == b.count && depth == b.depth &&
++             std::equal(colors.begin(), colors.begin() + count, b.colors.begin());
++    }
++  } targets_;
+
++  bool Snapshot(Target &out, D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_DESCRIPTOR_HEAP_TYPE type) {
++    if (!handle.ptr) return true;
++    auto [heap, index] = GetRenderTargetHeap(device_, handle);
++    if (!heap) return false;
++    auto desc = heap->GetDesc();
++    if (desc.Type != type || index >= desc.NumDescriptors) return false;
++    auto target = heap->GetRenderTarget(index);
++    if (!target.Texture) return true;
++    auto &view = target.Texture->view(target.View);
++    if (!view.texture || target.RenderTargetArrayLength > UINT16_MAX) return false;
++    out.view = view;
++    out.width = target.Width;
++    out.height = target.Height;
++    out.layers = target.RenderTargetArrayLength;
++    out.plane = target.DepthPlane;
++    out.flags = target.Flags;
++    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
++      out.aspects = DepthStencilPlanarFlags(target.Texture->pixelFormat(target.View));
++    return true;
++  }
++
+   D3D12_PRIMITIVE_TOPOLOGY topology_;
+
+   UINT num_viewports;
+@@ -344,9 +381,7 @@
+         pso_compute_ = static_cast<MTLD3D12ComputePipelineState *>(pInitialPipelineState);
+     }
+
+-    num_rtvs = {};
+-    memset(rtvs, 0, sizeof(rtvs));
+-    dsv = {};
++    targets_ = {};
+
+     topology_ = {};
+
+@@ -441,6 +476,7 @@
+     // in the allocator's CPU heap until Reset. Empty lists have no passes.
+     entry = entry->next;
+     CombineClears(entry);
++    targets_ = {};
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
+     if (!cmdlist_valid_)
+@@ -465,6 +501,7 @@
+
+   void
+   EndCommandListPass() {
++    if (!allocator_) return;
+     assert((list_current_encoder_type_ == EncoderType::Null) ^ !!allocator_->encoder_current);
+     assert(!allocator_->encoder_current || allocator_->encoder_current->type == list_current_encoder_type_);
+
+@@ -520,58 +557,49 @@
+
+   DrawCallStatus
+   PreDraw(bool SkipResourceBinding = false) {
++    if (!pso_graphics_) return DrawCallStatus::Invalid;
+     if (list_current_encoder_type_ != EncoderType::Render) {
+
+       auto render = StartCommandListPass<RenderEncoderData>();
+-      render->render_target_count = num_rtvs;
++      render->render_target_count = targets_.count;
+
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+
+       unsigned effective_rtvs = 0;
+-      for (unsigned i = 0; i < num_rtvs; i++) {
+-        if (!rtvs[i].ptr)
+-          continue;
+-        effective_rtvs++;
+-        auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
+-        auto AttachmentDesc = Heap->GetRenderTarget(Index);
+-        if (!AttachmentDesc.Texture)
+-          continue;
++      auto include = [&](const Target &t) {
++        ++effective_rtvs;
++        render_target_width = std::min(render_target_width, t.width);
++        render_target_height = std::min(render_target_height, t.height);
++        render_target_array_length = std::max(render_target_array_length, t.layers);
++      };
++      for (unsigned i = 0; i < targets_.count; i++) {
++        const auto &target = targets_.colors[i];
++        if (!target.view) continue;
+         auto &rt = render->colors[i];
+-        rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+-        rt.depth_plane = AttachmentDesc.DepthPlane;
++        rt.attachment = target.view;
++        rt.depth_plane = target.plane;
+         rt.load_action = WMTLoadActionLoad;
+         rt.store_action = WMTStoreActionStore;
+-        render_target_width = std::min(render_target_width, AttachmentDesc.Width);
+-        render_target_height = std::min(render_target_height, AttachmentDesc.Height);
+-        render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
++        include(target);
+       }
+-      while (dsv.ptr) {
+-        effective_rtvs++;
+-        auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
+-        auto AttachmentDesc = Heap->GetRenderTarget(Index);
+-        if (!AttachmentDesc.Texture)
+-          continue;
+-        auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+-        if (dsv_planar_flags & 1) {
++      if (const auto &target = targets_.depth; target.view) {
++        if (target.aspects & 1) {
+           auto &rt = render->depth;
+-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++          rt.attachment = target.view;
+           rt.depth_plane = 0; // DSV cannot be 3D
+           rt.load_action = WMTLoadActionLoad;
+           rt.store_action = WMTStoreActionStore;
+         }
+-        if (dsv_planar_flags & 2) {
++        if (target.aspects & 2) {
+           auto &rt = render->stencil;
+-          rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++          rt.attachment = target.view;
+           rt.depth_plane = 0; // DSV cannot be 3D
+           rt.load_action = WMTLoadActionLoad;
+           rt.store_action = WMTStoreActionStore;
+         }
+-        render->dsv_planar_flags = dsv_planar_flags;
+-        render->dsv_readonly_flags = AttachmentDesc.Flags;
+-        render_target_width = std::min(render_target_width, AttachmentDesc.Width);
+-        render_target_height = std::min(render_target_height, AttachmentDesc.Height);
+-        render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+-        break;
++        render->dsv_planar_flags = target.aspects;
++        render->dsv_readonly_flags = target.flags;
++        include(target);
+       }
+       render->render_target_width = render_target_width;
+       render->render_target_height = render_target_height;
+@@ -586,9 +614,6 @@
+       dirty_state_.set(DirtyState::Topology);
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+-
+-    if (!pso_graphics_)
+-      return DrawCallStatus::Invalid;
+
+     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+@@ -1336,6 +1361,7 @@
+   RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) {
+     if (NumViewports > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+       return;
++    if (num_viewports != NumViewports) dirty_state_.set(DirtyState::ScissorRect);
+     num_viewports = NumViewports;
+     for (auto i = 0u; i < NumViewports; i++) {
+       viewports[i] = pViewports[i];
+@@ -1404,6 +1430,12 @@
+   };
+
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    // Never remove an encoder boundary on either side of a resource barrier.
++    if (Count && list_current_encoder_type_ == EncoderType::Render) {
++      auto *pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      pass->has_barrier = true;
++      if (pass->repeated_bindings) EndCommandListPass();
++    }
+     if (Count && allocator_ && !allocator_->encoder_current && allocator_->encoder_last &&
+         allocator_->encoder_last->type == EncoderType::Clear)
+       static_cast<ClearEncoderData *>(allocator_->encoder_last)->barrier_after = true;
+@@ -1603,15 +1635,37 @@
+       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
+       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
+   ) {
+-    EndCommandListPass();
+-
+-    num_rtvs = NumRTV;
++    if (!allocator_ || encoder_count != std::numeric_limits<size_t>::max()) return;
++    Targets next;
++    if (NumRTV > next.colors.size() || (NumRTV && (!RTVs || (SingleDescriptor && !RTVs[0].ptr)))) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    next.count = NumRTV;
+     for (unsigned i = 0; i < NumRTV; i++) {
+       auto RTV = SingleDescriptor ? D3D12_CPU_DESCRIPTOR_HANDLE{RTVs[0].ptr + i * 32 /* kRTVDSVHeapIncrementalSize */}
+                                   : RTVs[i];
+-      rtvs[i] = RTV;
++      if (!Snapshot(next.colors[i], RTV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
++        cmdlist_valid_ = false;
++        return;
++      }
+     }
+-    dsv = DSV ? *DSV : D3D12_CPU_DESCRIPTOR_HANDLE();
++    if (DSV && !Snapshot(next.depth, *DSV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
++      cmdlist_valid_ = false;
++      return;
++    }
++    static const bool reuse = env::getEnvVar("DXMT_LAB_NO_REBIND") != "1";
++    if (reuse && list_current_encoder_type_ == EncoderType::Render && (NumRTV || next.depth.view) &&
++        targets_ == next) {
++      auto *pass = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      if (!pass->has_barrier && !pass->use_visibility_result && !pass->default_raster_sample_count &&
++          pass->cmd_prepass_tail->type == WMTComputeCommandNop) {
++        ++pass->repeated_bindings;
++        return;
++      }
++    }
++    EndCommandListPass();
++    targets_ = std::move(next);
+   };
+
+   void STDMETHODCALLTYPE
+@@ -1626,7 +1680,7 @@
+     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+     if (!CheckedFlags)
+       return;
+-    if (Rects) {
++    if (RectCount && Rects) {
+       EndCommandListPass();
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
+       for (unsigned i = 0; i < RectCount; i++) {
+@@ -1662,7 +1716,7 @@
+     auto AttachmentDesc = Heap->GetRenderTarget(Index);
+     if (!AttachmentDesc.Texture)
+       return;
+-    if (Rects) {
++    if (RectCount && Rects) {
+       EndCommandListPass();
+       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
+       for (unsigned i = 0; i < RectCount; i++) {
+@@ -1930,6 +1984,12 @@
+       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
+   ) {
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
++    if (!sig || !MaxCommandCount) return;
++    // Indirect arguments can require a compute prepass, which runs before
++    // all the draws in its encoder. Retain that ordering boundary.
++    if (list_current_encoder_type_ == EncoderType::Render &&
++        static_cast<RenderEncoderData *>(allocator_->encoder_current)->repeated_bindings)
++      EndCommandListPass();
+     auto arg_buffer = static_cast<MTLD3D12Resource *>(pArgBuffer);
+     if (!arg_buffer || !arg_buffer->buffer)
+       return;
+@@ -1941,6 +2001,7 @@
+       CountBufferAddress = count_buffer->buffer->current()->gpuAddress() + CountBufferOffset;
+     }
+     if (sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
++      if (!pso_compute_ || (sig->UpdateRootArguments && !rootsig_compute_)) return;
+       if (!PreDispatch(sig->UpdateRootArguments))
+         return;
+
+@@ -1962,8 +2023,10 @@
+     uint32_t cp_count;
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
++    if (!pso_graphics_) return;
+     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
+                           pso_graphics_->is_geometry || pso_graphics_->is_tess;
++    if (encode_binding && !rootsig_graphics_) return;
+     DrawCallStatus status = PreDraw(encode_binding);
+     if (status == DrawCallStatus::Invalid)
+       return;
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -56,7 +56,7 @@
+   struct Timing {
+     const char *kind = "execute";
+     unsigned render = 0, compute = 0, blit = 0, clear = 0;
+-    unsigned folded = 0;
++    unsigned folded = 0, repeated = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+     uint64_t start = 0, end = 0;
+     bool failed = false;
+@@ -72,7 +72,7 @@
+     unsigned frames = 0, buffers = 0, invalid = 0, render = 0, compute = 0, blit = 0, clear = 0;
+     uint64_t busy = 0, present = 0, last = 0, first = 0;
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+-    unsigned folded = 0;
++    unsigned folded = 0, repeated = 0;
+
+     void add(const Timing &s) {
+       const bool displayed = !std::strcmp(s.kind, "present");
+@@ -82,6 +82,7 @@
+       blit += s.blit;
+       clear += s.clear;
+       folded += s.folded;
++      repeated += s.repeated;
+       clear_pixels += s.clear_pixels;
+       folded_pixels += s.folded_pixels;
+       if (s.failed || !s.start || s.end < s.start || (first && s.start < first)) {
+@@ -97,7 +98,7 @@
+       if (!displayed || ++frames < 60) return;
+       Logger::info(str::format("LABFRAME ", frames, " ", buffers, " ", render, " ", compute, " ", blit,
+                                " ", clear, " ", busy, " ", present, " ", first, " ", last, " ", invalid,
+-                               " ", folded, " ", clear_pixels, " ", folded_pixels));
++                               " ", folded, " ", clear_pixels, " ", folded_pixels, " ", repeated));
+       *this = {};
+     }
+   };
+@@ -367,6 +368,7 @@
+         }
+         case EncoderType::Render: {
+           auto data = static_cast<RenderEncoderData *>(current);
++          if (frames_) scope.inflight.stats.repeated += data->repeated_bindings;
+           WMTRenderPassInfo render_pass_info;
+           WMT::InitializeRenderPassInfo(render_pass_info);
+           {

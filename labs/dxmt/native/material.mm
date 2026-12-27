@@ -1,0 +1,328 @@
+// Translate the same DXIL twice with one renderer feature changed.
+// Supply the descriptor layout used by the Windows bridge from native Metal.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "airconv_public.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+#include <cstring>
+constexpr unsigned W = 3016, H = 1702, T = 1024;
+static id<MTLDevice> gpu;
+static id<MTLCommandQueue> q;
+static id<MTLFunction> vertex;
+static id<MTLTexture> outRT[2], samples[3];
+static id<MTLBuffer> coeff, rows, params, srvs, samps;
+static id<MTLSamplerState> linearRepeat;
+static const MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
+struct Record {
+  uint64_t ptr, len, reserved, zero;
+};
+template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N]) {
+  auto buf = [gpu newBufferWithLength:sizeof(table) + 32 options:MTLResourceStorageModeShared];
+  if (!buf || !buf.gpuAddress)
+    return nil;
+  auto *dest = (Record *)buf.contents;
+  memcpy(dest, table, sizeof(table));
+  memset(dest + N, 0, 32);
+  for (unsigned k = 0; k < N; k++)
+    dest[k].zero = buf.gpuAddress + sizeof(table);
+  return buf;
+}
+struct Root {
+  float grid[4];
+  uint32_t mode[4];
+  uint64_t srvs, samps, cbv;
+};
+static_assert(sizeof(Root) == 56);
+static_assert(sizeof(Record) == 32);
+static void check(bool ok, const char *what, NSError *e = nil) {
+  if (!ok) {
+    fprintf(stderr, "failed %s %s\n", what, e ? e.localizedDescription.UTF8String : "");
+    exit(2);
+  }
+}
+static void converted(int rc, sm50_error_t e) {
+  if (!rc)
+    return;
+  char msg[2048] = {};
+  if (e)
+    SM50GetErrorMessage(e, msg, sizeof(msg));
+  fprintf(stderr, "failed conversion %d %.2000s\n", rc, msg);
+  exit(3);
+}
+static NSData *readShader(NSString *base, NSString *ext) {
+  NSData *b = [NSData dataWithContentsOfFile:[base stringByAppendingPathExtension:ext]];
+  check(b.length >= 44 && b.length <= 1 << 20 && memcmp(b.bytes, "DXBC", 4) == 0, "shader file");
+  return b;
+}
+static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
+                                           NSData **capture = nullptr, bool quads = false) {
+  const char *name = "ps_material";
+  auto bin = readShader(base, @"bin"), rs = readShader(base, @"sig");
+  sm50_shader_t s = nullptr;
+  sm50_error_t err = nullptr;
+  MTL_SHADER_REFLECTION ref{};
+  int rc = SM50Initialize(bin.bytes, bin.length, &s, &ref, &err);
+  converted(rc, err);
+  SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, SM50_SHADER_METAL_310, {}};
+  common.flags = SM50_SHADER_FLAG((grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
+                                  (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
+                                  (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+  SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common,
+                                       SM50_SHADER_PSO_PIXEL_SHADER,
+                                       ~0u,
+                                       false,
+                                       false,
+                                       0,
+                                       {uint32_t(formats[0]), uint32_t(formats[1])}};
+  if (words) {
+    ps.pixel_formats[0] = MTLPixelFormatRGBA32Uint;
+    ps.pixel_formats[1] = 0;
+  }
+  SM50_SHADER_ROOT_SIGNATURE_DATA sig{&ps, SM50_SHADER_ROOT_SIGNATURE, rs.bytes, rs.length};
+  sm50_bitcode_t obj = nullptr;
+  rc = SM50Compile(s, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&sig, name, &obj, &err);
+  converted(rc, err);
+  SM50_COMPILED_BITCODE bits{};
+  SM50GetCompiledBitcode(obj, &bits);
+  check(bits.Size > 64 && bits.Data, "AIR bytes");
+  if (capture)
+    *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
+  auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  printf("strategy %s, %llu bytes\n", quads ? "quads" : loops ? "expanded" : grouped ? "groups" : "base",
+         (unsigned long long)bits.Size);
+  SM50DestroyBitcode(obj);
+  SM50Destroy(s);
+  NSError *e = nil;
+  auto lib = [gpu newLibraryWithData:data error:&e];
+  check(lib != nil, "AIR library", e);
+  auto d = [MTLRenderPipelineDescriptor new];
+  if ([base isEqualToString:@"depth"])
+    d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+  d.vertexFunction = vertex;
+  d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+  check(d.fragmentFunction != nil, "fragment");
+  d.supportIndirectCommandBuffers = YES;
+  for (int i = 0; i < 2; i++)
+    d.colorAttachments[i].pixelFormat = MTLPixelFormat(ps.pixel_formats[i]);
+  auto p = [gpu newRenderPipelineStateWithDescriptor:d error:&e];
+  check(p != nil, "PSO", e);
+  return p;
+}
+static uint32_t next32() {
+  static uint32_t v = 48313;
+  v ^= v << 13;
+  v ^= v >> 17;
+  v ^= v << 5;
+  return v;
+}
+static id<MTLBuffer> populate(unsigned count) {
+  std::vector<float> values(count);
+  for (auto &x : values)
+    x = (next32() >> 8) * 0x1p-24f;
+  auto b = [gpu newBufferWithBytes:values.data()
+                            length:values.size() * 4
+                           options:MTLResourceStorageModeShared];
+  check(b && b.gpuAddress, "buffer");
+  return b;
+}
+static void setup() {
+  gpu = MTLCreateSystemDefaultDevice();
+  q = [gpu newCommandQueue];
+  check(gpu && q, "gpu");
+  NSError *err = nil;
+  auto v = [gpu
+      newLibraryWithSource:
+          @"#include <metal_stdlib>\nusing namespace metal;\n"
+           "vertex float4 vs(uint i [[vertex_id]]) { return float4(i==1?3.f:-1.f,i==2?3.f:-1.f,.5f,1.f); }"
+                   options:nil
+                     error:&err];
+  check(v != nil, "vertex", err);
+  vertex = [v newFunctionWithName:@"vs"];
+  for (int i = 0; i < 2; i++) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[i]
+                                                                width:W
+                                                               height:H
+                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    outRT[i] = [gpu newTextureWithDescriptor:d];
+    check(outRT[i] != nil, "rt");
+  }
+  auto sd = [MTLSamplerDescriptor new];
+  sd.supportArgumentBuffers = YES;
+  sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+  sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeRepeat;
+  linearRepeat = [gpu newSamplerStateWithDescriptor:sd];
+  check(linearRepeat != nil, "sampler");
+  Record sampler{linearRepeat.gpuResourceID._impl, linearRepeat.gpuResourceID._impl, 0, 0};
+  samps = [gpu newBufferWithBytes:&sampler length:sizeof(sampler) options:MTLResourceStorageModeShared];
+  Record records[5]{};
+  for (int i = 0; i < 3; i++) {
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                width:T
+                                                               height:T
+                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    samples[i] = [gpu newTextureWithDescriptor:d];
+    check(samples[i] != nil, "sample");
+    std::vector<uint32_t> tex(T * T);
+    for (auto &c : tex)
+      c = next32();
+    [samples[i] replaceRegion:MTLRegionMake2D(0, 0, T, T)
+                  mipmapLevel:0
+                    withBytes:tex.data()
+                  bytesPerRow:4 * T];
+    records[i].ptr = samples[i].gpuResourceID._impl;
+  }
+  coeff = populate(1024 * 4);
+  rows = populate(1024 * 3);
+  params = populate(128 * 4);
+  records[3] = {coeff.gpuAddress, coeff.length, 0, 0};
+  records[4] = {rows.gpuAddress, rows.length, 0, 0};
+  srvs = makeTable(records);
+  check(srvs && samps, "descriptor tables");
+}
+static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3) {
+  @autoreleasepool {
+    auto cb = [q commandBuffer];
+    auto desc = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (int i = 0; i < 2; i++) {
+      auto c = desc.colorAttachments[i];
+      c.texture = outRT[i];
+      c.loadAction = MTLLoadActionClear;
+      c.storeAction = MTLStoreActionStore;
+      c.clearColor = MTLClearColorMake(0, 0, 0, 0);
+    }
+    float thresholds[][3] = {{0, 0, 0}, {.26f, .42f, .42f}, {.64f, .455f, .445f}};
+    auto th = thresholds[mode];
+    float rate = mode == 2 ? .18f : 1.f;
+    Root root{{rate / W, rate / H, th[0], .5f},
+              {seed, 11u, 0, 0},
+              srvs.gpuAddress,
+              samps.gpuAddress,
+              params.gpuAddress};
+    memcpy(root.mode + 2, th + 1, 8);
+    id<MTLResource> inputs[] = {srvs, samps, coeff, rows, params, samples[0], samples[1], samples[2]};
+    for (int i = 0; i < steps; i++) {
+      auto enc = [cb renderCommandEncoderWithDescriptor:desc];
+      [enc setRenderPipelineState:p];
+      [enc useResources:inputs count:8 usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+      [enc setFragmentBytes:&root length:sizeof(root) atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    check(cb.status == MTLCommandBufferStatusCompleted && cb.GPUEndTime > cb.GPUStartTime, "gpu draw",
+          cb.error);
+    return (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / steps;
+  }
+}
+static unsigned compare(int mode, int variant) {
+  static std::vector<uint32_t> ref[2];
+  unsigned errors = 0;
+  for (int i = 0; i < 2; i++) {
+    std::vector<uint32_t> data(W * H);
+    [outRT[i] getBytes:data.data() bytesPerRow:4 * W fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    unsigned touched = 0, bad = 0, coverage = 0, worst = 0;
+    uint64_t sum = 0;
+    for (unsigned j = 0; j < W * H; j++) {
+      touched += data[j] != 0;
+      sum += data[j];
+      if (variant && ref[i][j] != data[j]) {
+        bad++;
+        coverage += (data[j] == 0) != (ref[i][j] == 0);
+        unsigned shift = 0;
+        for (unsigned c = 0; c < (i ? 4u : 3u); c++) {
+          unsigned bits = i ? 8 : (c < 2 ? 11 : 10), mask = (1u << bits) - 1;
+          int l = (ref[i][j] >> shift) & mask, r = (data[j] >> shift) & mask;
+          worst = std::max(worst, unsigned(abs(l - r)));
+          shift += bits;
+        }
+      }
+    }
+    printf("mask=%d v=%d rt=%d touched=%u sum=%016llx errors=%u max-step=%u coverage=%u\n", mode, variant,
+           i, touched, (unsigned long long)sum, bad, worst, coverage);
+    if (!variant)
+      ref[i].swap(data);
+    check(touched > 0, "blank frame");
+    errors += bad;
+  }
+  return errors;
+}
+static double median(std::vector<double> &v) {
+  std::sort(v.begin(), v.end());
+  return .5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]);
+}
+#include "views.hpp"
+#include "edges.hpp"
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    setbuf(stdout, nullptr);
+    check(argc == 2 || (argc == 3 && !strcmp(argv[2], "--time")), "expected fixture [--time]");
+    setup();
+    NSString *name = [NSString stringWithUTF8String:argv[1]];
+    printf("device=%s fixture=%s\n", gpu.name.UTF8String, argv[1]);
+    if ([name isEqualToString:@"bounds"] || [name isEqualToString:@"sparse"])
+      return verifyViews(name);
+    if ([@[@"edges", @"wave", @"depth", @"early"] containsObject:name])
+      return verifyEdges(name);
+    check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
+              @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even",
+              @"quad", @"quad-strict", @"quad-records", @"quad-loop" ]
+              containsObject:name], "unknown fixture");
+    bool loops = [name hasPrefix:@"loop"];
+    bool quads = [name hasPrefix:@"quad"];
+    bool fixed = [name isEqualToString:@"loop-fixed"];
+    bool even = [name isEqualToString:@"loop-even"];
+    bool skipped = [name isEqualToString:@"loop-eight"] || fixed || even;
+    unsigned start = [name isEqualToString:@"loop-eight"] ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
+    NSData *baseline = nil, *candidate = nil;
+    id<MTLRenderPipelineState> p[] = {pipeline(name, loops || quads, false, false, &baseline),
+                                      pipeline(name, true, false, loops, &candidate, quads)};
+    if (skipped)
+      check([baseline isEqualToData:candidate], "skipped loop changed AIR");
+    unsigned errors = 0;
+    for (unsigned i = 0; i < (loops && !fixed ? 8u : 1u); i++) {
+      unsigned seed = loops ? (even ? 2 * i : i) : 3;
+      if (loops)
+        printf("%s=%u\n", [name isEqualToString:@"loop-varying"] ? "phase" : "iterations",
+               [name isEqualToString:@"loop-varying"] ? i : fixed ? 12 : seed + start);
+      for (int m = 0; m < 3; m++)
+        for (int r : {0, 1}) {
+          measure(p[r], m, 1, seed);
+          errors += compare(m, r);
+        }
+    }
+    check(errors == 0, "image mismatch");
+    if (argc != 3)
+      return 0;
+    for (int m = 0; m < 3; m++) {
+      std::vector<double> data[2], deltas;
+      // Two warmups, then 12 blocks alternating ABBA and BAAB. Each
+      // measurement covers three GPU draws and excludes CPU readback.
+      for (int rep = -2; rep < 12; rep++) {
+        double interval = 0;
+        for (int k : {0, 1, 1, 0}) {
+          int v = k ^ (rep & 1);
+          auto us = measure(p[v], m, 3);
+          if (rep >= 0)
+            data[v].push_back(us);
+          interval += (v ? -1 : 1) * us * .5;
+        }
+        if (rep >= 0)
+          deltas.push_back(interval);
+      }
+      double med = median(deltas);
+      printf("mask=%d baseline=%.2f candidate=%.2f saved=%.2f [%.2f,%.2f] us\n", m, median(data[0]),
+             median(data[1]), med, deltas[3], deltas[9]);
+    }
+  }
+  return 0;
+}

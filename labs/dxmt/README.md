@@ -1,0 +1,187 @@
+# DX12 to Metal lab
+
+This is an independent source experiment on Apple silicon. The driver takes Direct3D 12 command lists, translates shaders to Apple IR with LLVM, and submits Metal command buffers. The lab uses a separate Wine directory. It neither changes the launcher nor requires a game, account, evaluation kit or CrossOver bottle for the offline probes.
+
+For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
+
+## Input pacing in 0.15.0
+
+When a game runs ahead of the GPU, the controls it reads can be several frames old by the time the picture appears. This experiment gives the game a chance to read them later. It delays the return from `Present` **after** submitting the current frame. It does not change the picture or read any input. The ordinary launcher never enables it.
+
+Use the [grid build](Grid.md#build-and-check) with the source bridge. Request two drawables with `POE_WINE_TWO=1` and set `DXMT_LAB_INPUT_PACING=1` for the DX12 client alongside `DXMT_LAB_EDGE=1`. Unset the pacing variable and relaunch to go back. It only runs on a reconstructed swapchain with immediate presentation, no waitable frame-latency object and no special flags except optional tearing.
+
+The existing completion worker signals a per-swapchain timer. After five consistent GPU intervals the presenter can wait once for the previous completion and add at most one requested millisecond. The total planned wait stays under 6.7 ms. The OS can oversleep. The predictor backs off after a late wake or a long CPU frame. A missing timestamp or skipped frame resets its history. Ordinary non-waitable swapchains also skip an unused semaphore operation.
+
+### What we measured
+
+On one M5 Pro in a stationary Clearfell scene, an earlier prototype alternated modes every 300 frames. Each result below uses 960 frames after discarding the first 60 of each block. We measured **previous Present return to next display**. The game may read controls at another time, so this is only a proxy for input delay.
+
+| Map | Average interval in ms | Displayed FPS | 99th percentile display gap in ms |
+| --- | --- | --- | --- |
+| Closed | 36.32 → 31.88 | 84.47 → 84.13 | 23.06 → 25.00 |
+| Open | 37.70 → 32.30 | 77.84 → 77.24 | 25.00 → 25.00 |
+
+The longer gaps with the map closed are why this stays optional. The prototype allowed up to two milliseconds of extra padding. The source here limits that to one. These measurements do not establish a hardware input-to-display gain or performance in combat.
+
+## Reproduce the source build
+
+Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.
+
+1. Build Wine with `python3 -I engine/build.py wine-build` or reuse a verified build with its matching `target` directory. The lab needs the Wine build tools as well as the engine.
+2. Obtain [llvm-project-15.0.7.src.tar.xz](https://github.com/llvm/llvm-project/releases/tag/llvmorg-15.0.7) and optionally [dxc_2026_11_26.zip](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Keep the original archives. The tools verify the expected SHA-256 digests.
+3. Run the following commands. The 34 LLVM libraries target x86_64 to match the Wine process. LLVM-MinGW from the Wine build compiles the Windows DLLs.
+
+```sh
+git clone --no-checkout https://github.com/3Shain/dxmt.git dxmt-upstream
+git -C dxmt-upstream checkout --detach f9bff574266e135291e00099de2268738b1f72ce
+git -C dxmt-upstream submodule update --init include/native/directx
+python3 -I labs/dxmt/llvm.py --archive llvm-project-15.0.7.src.tar.xz --output llvm-local
+export PATH="$PWD/wine-build/llvm/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET=26.0
+python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix \
+  --wine-build wine-build/target --output dxmt-out
+```
+
+The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
+
+## Test the shader translator directly on Apple silicon
+
+For a quick edit cycle, the native lab compiles the same pinned translator for arm64, translates original HLSL fixtures and draws offscreen with Metal. It uses local source and a native build of Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler). The reference run used DXC v1.10.2611 at `b6a4228f970e6900a4caaf54e8ba95bf0d22f939`. Use the DXMT checkout and LLVM archive above. Keep the two LLVM prefixes separate.
+
+```sh
+python3 -I labs/dxmt/llvm.py --arch arm64 --archive llvm-project-15.0.7.src.tar.xz --output llvm-arm
+python3 -I labs/dxmt/native.py --upstream dxmt-upstream --llvm llvm-arm/prefix \
+  --dxc /path/to/native/bin/dxc --output metal-out --time
+```
+
+Omit `--time` for a pixel check. After a build, run `cd metal-out` and `./material layer --time` to reuse the executable and DXIL. Rebuild in a new output directory for source edits. The native path requires no Wine prefix, game files, debugger, screen recording or network. It leaves the installed renderer alone.
+
+* `bounds` checks 48 integer draws against an independent CPU reference. The old path can wrap an invalid index to element zero. The check permits only that specific mismatch in the reference and none in the candidate.
+* `layer` and `strict` compare both packed color targets under three discard masks. The latter uses DXC's strict math option. `stress` uses a dynamic loop and mixed data types. Every candidate pixel must match before timing that material.
+* Times use GPU command-buffer intervals for three draws per submission. Each mask gets two warmup blocks and twelve measured blocks alternating ABBA and BAAB. The logs show each median and the median paired saving in microseconds, followed by the fourth and tenth ordered savings. Negative values mean a slower candidate. This measures shader and render-target work only. A real frame includes CPU work, other passes and presentation.
+
+## Stop shading discarded pixel groups in 0.10.0
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_QUAD_EXIT=1` in the isolated lab process. The early exit defaults to off. Neighboring pixels use each other to compute gradients for texture sampling. When a DXIL pixel shader reaches a discard together, the translator checks the four pixels of each 2 × 2 group before they take different branches. Every original discard still runs. The group can skip the rest of the shader only if all four pixels take that discard.
+
+The pass targets single-sample color draws on Apple GPU family 9 and newer. It skips shaders with unordered access views, early depth tests, depth or stencil outputs, wider group operations or unknown side effects. Starting at the first branch, it follows up to eight consecutive discard conditions. It stops at any other branch or loop. A site must have at least 256 instructions or four texture operations left. Each lane reads the three other votes directly so an earlier discard cannot interrupt the exchange.
+
+The native `edges` case cycles through all 4,096 combinations of three four-bit masks. It compares 320,936 pixels including small triangles and odd scissor edges and checks surviving horizontal and vertical gradients against a CPU calculation. The `wave`, `early` and `depth` cases require identical compiled bytes with the switch on and off. The same check covers a regular shader when grouped reads are off.
+
+On one M5 Pro with grouped reads in both variants, `quad-records` saved a median 0.73 ms at full coverage and 0.28 ms at medium coverage. It cost 0.11 ms with heavy discard. The simpler `quad` material saved 0.25 ms at full coverage. The numbers cover individual synthetic draws. A scene can contain many different materials and coverage patterns.
+
+## Share structured record addresses in 0.9.0
+
+The grouped reader now handles scalar and nonadjacent fields. Adjacent fields can share a bounds check and base address even when loaded in separate instructions. The translator keeps the requested word order, skips unused lanes and starts a fresh group when a load would run past the eight-word zero row. This keeps large invalid indices from wrapping back to the start of a view. Failed heap allocations return an error before the driver writes the zero row.
+
+Run the native suite to check sparse reads against a CPU reference, including out-of-range indices and explicit null views. The `records` fixtures also exercise 32-byte and 48-byte materials, including a field crossing a group boundary. The original reader returned 60,690 unexpected pixels on the sparse probe. The new path matched all 1,925,616 reference pixels. On an M5 Pro the full-coverage material saved 0.78 ms per draw under normal math. The strict-math version showed no clear gain.
+
+## Expand bounded pixel loops in 0.9.2
+
+Set `DXMT_LAB_PIXEL_LOOPS=1` in the lab process with a matching source build. Both this switch and grouped reads default to off. The translator considers one loop in a DXIL pixel shader with no unordered access views. It requires a single block, a known upper bound of 9 to 64 iterations, at least two 2D samples with an explicit level, and no writes, atomics or derivative-dependent sampling in the loop. It skips loops with existing metadata. The size limits are 640 instructions for the loop body and 8,000 for the input function.
+
+The compiler exposes up to ten iterations to Metal at once and always keeps the factor below the proven maximum. LLVM 15 can remove the loop completely when those numbers match. Full expansion changed packed colors on the M5 Pro at bounds of eight, nine and eleven. Leave the switch off in older builds. Partial expansion keeps conditional exits where needed and never generates a separate remainder loop. Larger functions cost more to compile and can increase register pressure, especially when few pixels reach the end.
+
+The native `loop` and `loop-strict` fixtures use grouped reads in both passes and vary only loop expansion. The harness checks every iteration count from 4 to 11 on three discard masks and two packed targets. `loop-eight` requires byte-identical compiler output, `loop-nine` exercises the first legal factor, and `loop-varying` changes the trip count across pixels. Timing uses seven iterations. On one M5 Pro, full coverage saved a median 0.87 ms per draw, or 0.44 ms in strict math. The heavy-discard strict case lost 0.09 ms. These are synthetic GPU timings. Measuring application frame time requires a separate run.
+
+Fixed counts and counts known to be multiples of an integer greater than one can make LLVM remove intermediate exits. The compiler skips both before changing the function. The native `loop-fixed` and `loop-even` cases require byte-identical compiler output with expansion enabled or disabled.
+
+## Share structured-buffer bounds checks in 0.7.0
+
+Set `DXMT_LAB_BUFFER_GROUPS=1` in a lab process with a matching source-built bridge. A pixel shader can now check a whole field once before reading two, three or four consecutive words. It checks the element index before multiplying by stride so a large index cannot wrap back into the first row. Keeping the original scalar reads preserved the output of a shader that showed small rounding differences with explicit vector loads.
+
+The driver reserves 32 bytes of zeros at the end of each shader-visible resource heap. Its address travels in a spare descriptor word. Copying a descriptor points it at the destination heap's row. An empty view or an index beyond the last complete structure selects that row. The translator requires a flag from the new driver. Both halves default to the original path.
+
+This applies to DXIL pixel shaders reading structured SRVs in descriptor tables. Status queries, dynamic field offsets, root descriptors, raw buffers and UAVs keep their existing translation. The underlying driver still uses 32-bit view sizes and offsets.
+
+On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
+
+## Texture-aware vertex scheduling in 0.13.0
+
+On a direct queue with `DXMT_LAB_LEAD=1`, set `DXMT_LAB_TEXTURE_LEAD=1` to let a vertex shader read independent textures while earlier draws finish shading pixels. Set it to `abba` to alternate off, on, on, off in blocks of 240 presents. The default is off. Pixels still wait for every earlier attachment write.
+
+The shader converter identifies up to 16 texture descriptors per vertex shader. Each draw records table positions and checks the root layout against the shader's compiled slot. Each submission resolves the current descriptors against all color, depth and stencil writes since the last possible buffer writer. All views of one allocation conflict. All textures placed on one heap conflict with each other. Missing information, exhausted tracking capacity or a single dependent draw keeps the whole group behind the ordinary fence. A resolve ends the overlap chain. An aliasing, UAV or split barrier ends the open render pass.
+
+With `DXMT_LAB_HEAP_LEAD=1`, eligible mixed heaps also track every 64 KiB page touched by buffer placements. A texture output can keep the chain open if its entire Metal allocation is clear of those pages. Releasing a buffer never clears its history. Shared heaps and unknown or invalid placements stay conservative. The bridge reports 32-bit placement sizes, so mixed heaps rounded to 4 GiB or more cannot use this shortcut.
+
+With `DXMT_LAB_FRAMES=1`, each `LABTEXTUREWINDOW` reports the ending present ticket, current policy and count of texture-dependent vertex stages started early in the last 60 presents. With `DXMT_LAB_TIMING=1` instead, `LABTEXTURES` reports the count for the short probe. See [the four replay probes](RUN.md).
+
+At a stationary Clearfell checkpoint on M5 Pro at 3016 × 1702 with both helpers, the final build displayed 70.11 FPS with this switch off and 72.52 with it on. The difference was 0.47 ms per frame across seven complete ABBA cycles, 2,520 display intervals per policy. One of eight cycles had a block with 179 intervals. Including the incomplete cycle gave 70.04 and 72.30 FPS. An earlier prototype on the same map gave 67.09 and 67.70 FPS over six cycles. Treat the size of the gain as scene and run dependent.
+
+Both arms used concurrent compute, joined draws, native color, wide filter grids, grouped buffer reads, vertex overlap and heap tracking. The queue encoded 124 render passes per frame. Early buffer-only starts rose from 60 to 96 and early texture starts from zero to two. The comparison uses Metal display timestamps for tickets 4,800–12,480. Some command-buffer timings were invalid and none were used to estimate FPS.
+
+To reproduce, use a single session with `DXMT_LAB_PRESENT=1`, `DXMT_LAB_FRAMES=1` and `DXMT_LAB_TEXTURE_LEAD=abba`. Select a range wholly in the same gameplay scene. The reader skips 60 settling intervals per 240-present block. It reports a paired result for complete cycles and a second result counting partial display intervals when a marker count falls short.
+
+```sh
+python3 labs/dxmt/present.py "$log" --start 4800 --cycles 8
+```
+
+## Geometry across placed textures in 0.11.0
+
+With vertex overlap enabled, add `DXMT_LAB_HEAP_LEAD=1` to extend it to local default heaps that have only ever held textures. Use `abba` to alternate in 240-present blocks. The default is off. The fragment stage still waits for the previous render target writes.
+
+Each eligible heap has a lifetime flag. Placing a buffer anywhere in the heap sets the flag permanently, even if the buffer is released immediately. Each submission checks all attachment flags again before choosing a vertex wait. Shared heaps, missing flags and placement on a heap that has held buffers keep the conservative wait.
+
+The `lead-heaps` probe places three targets together, records a batch and runs it twice. Between runs it creates and releases a buffer in unused space on the same heap. Only the first batch may start its 15 buffer-dependent draws early. The probe checks that total alongside 48 independent starts, 24 clears and 8,810,064 output pixels.
+
+## Overlap vertex and fragment work in 0.6.0
+
+With the source-built bridge, set `DXMT_LAB_LEAD=1` in a lab process on Apple GPU family 9 or newer. The direct queue can start geometry while an earlier pass finishes shading. It still waits for the previous fragment signal before shading the new pixels. The option defaults to off. The value `abba` alternates it in 240-present blocks.
+
+The translator classifies every draw in a render encoder before selecting the wait. A non-indexed draw that uses only generated vertex IDs can start independently. A draw with buffer inputs must wait for the last possible buffer writer. The queue keeps that signal separate only while it can prove the intervening writes target dedicated textures. A vertex texture read, an unclassified pipeline, a writable shader resource, an indirect prepass or a visibility query keeps the normal wait. If two streams share GPU tiles, the most restrictive draw determines the wait for the entire encoder. The proof ends at the submission boundary.
+
+A prototype in Clearfell on an M5 Pro at 3016 × 1702 moved 37 of 124 render encoders per frame onto the earlier path. Metal displayed 63.07 FPS with the original waits and 65.46 FPS with the new waits, a difference of 0.58 ms per frame. The same launch kept render-pass sharing, concurrent compute and small tiles on. A separate shader experiment ran equally often on each side. We measured 16 blocks from presents 3,840 through 7,680, excluding the first 60 of each 240 and requiring 180 consecutive displayed intervals. An earlier 16-block window showed a 0.44 ms difference. These are display timings from one scene. The queue reported invalid GPU timestamps in these bins, so we excluded GPU durations. A later interruption was outside both windows.
+
+## Medium filters in 0.12.0
+
+`DXMT_LAB_DISTRIBUTE=wide` extends the small-filter policy to grids with up to 96 default tiles on Apple GPU family 9 or newer. For a 377 × 212 pass this gives the GPU 336 work units instead of 84. The image still contains 79,924 pixels. Depth, multisampling, array targets and other ineligible passes retain the driver default.
+
+To measure only the extension, use `wide-abba`. Every 240 presents the queue selects the original limit or the wider limit in an A, B, B, A sequence. The small filters stay enabled on both arms. The original `1` and `abba` choices keep the 32-tile limit. An unset variable keeps automatic Metal tiles for every pass.
+
+In one stationary Clearfell run at 3016 × 1702 on an M5 Pro, the median fragment time of one 377 × 212 filter fell from 0.359 to 0.232 ms. Whole-frame performance moved less. The original grid displayed 70.68 FPS and the extended grid displayed 70.90 FPS. The comparison used eight 180-frame intervals per policy, skipping the first 60 frames of each 240-frame block after 3,840 warmup frames. These are prototype observations from one view. The wider grid remains optional.
+
+## Small filters in 0.5.0
+
+In a lab process with the source-built bridge, set `DXMT_LAB_DISTRIBUTE=1` to split some small render targets into 16 × 16 Metal tiles on Apple GPU family 9 and newer. This changes how the GPU divides the existing pixels among cores. It leaves the image size, shader math, samples and effects intact.
+
+The policy counts how many 32 × 32 tiles cover a target. It chooses smaller tiles for a two-dimensional grid with at most 32 tiles and at least two along each axis. A 188 × 106 filter then has 84 work units instead of 24. It requires a direct queue, one single-sample color target, known shader outputs, and no depth, stencil, array, resolve, query or indirect prepass. Larger passes use the Metal default. The policy defaults to off. Use `abba` in place of `1` to alternate the policy in 240-present blocks.
+
+On an M5 Pro in Clearfell at 3016 × 1702, the instrumented build displayed 60.55 FPS with the default tile size and 62.87 with this policy. That saved 0.61 ms per displayed frame. The two arms alternated in the same launch for 16 blocks after 3,840 presents. All blocks had 180 consecutive display intervals after excluding the first 60. Both used concurrent dispatch, render-pass sharing and native color layouts. A separate compiler experiment was balanced across both arms and had no measurable effect. These figures describe this scene and cannot be added to figures from other sessions.
+
+## Keep adjacent draws on the GPU tiles in 0.4.0
+
+Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive draws share a Metal render encoder. Across command lists in the same submission, the queue checks that the views, sizes, load and store actions, and attachment transitions agree. It replays both streams without rewriting either list. This can avoid writing the image out to memory and immediately fetching it again.
+
+The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
+
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
+
+## Concurrent dispatch in 0.3.0
+
+Set `DXMT_LAB_COMPUTE=1` in an isolated test process to let the GPU schedule independent dispatches together on a direct queue. A resource barrier ends the group. Each such boundary orders both buffers and textures. The queue keeps its original inter-encoder fences. Generated and indirect commands keep the entire encoder serial. The default remains serial.
+
+`DXMT_LAB_COMPUTE=abba` alternates serial and parallel policies in 240-present blocks on the same queue, in A B B A order. Both arms include the same explicit barriers. With `DXMT_LAB_FRAMES=1`, each `LABWINDOW` record gives the number of previous presents and the selected policy (0 serial, 1 parallel). This is a queue policy. It does not imply that every encoder can run concurrently.
+
+In one stationary 3016 × 1702 Clearfell session, the instrumented development build displayed 59.17 FPS serial and 62.59 FPS parallel. The sample covered four complete cycles starting after 2,880 presents. We measured the last 180 display intervals per block using Metal presentation timestamps. All 16 blocks had complete display counts. The first 60 intervals of each block excluded the policy change and GPU counter sampling. These figures describe this scene only. They do not measure combat performance or a different renderer.
+
+## Render pass changes in 0.2.0
+
+When a full clear immediately precedes a draw to the same attachment, the driver can ask Metal to clear the tiles at the start of the draw. This avoids a separate encoder, store and reload. It checks views, depth and stencil aspects, size, barriers and prepasses when closing each command list. It preserves the original recorded objects for allocator cleanup and repeated execution.
+
+The driver now captures render target and depth views at bind time. Reusing a descriptor slot can no longer redirect an earlier binding. Rebinding an identical set can continue a compatible pass. For an isolated driver comparison, set `DXMT_LAB_NO_FOLD=1` or `DXMT_LAB_NO_REBIND=1` in the test process before device creation. The standard runner uses both optimizations and checks the encoder counts.
+
+## What the measurements mean
+
+- The draw probe compares every pixel of a 3016 × 1702 target. The pass probe separates full clears, repeated bindings, disjoint strips and a single draw. The compute probes compare four channels per pixel across three threadgroup shapes.
+- The switch probe checks a shader that has multiple edges from one block into a join. The compiler must retain one incoming value per edge. The runner rejects this case on the original v0.81 bridge.
+- `DXMT_LAB_TIMING=1` records up to 4,096 command buffers per queue during short probes. The transcript includes encoder counts and GPU timestamps. The runner rejects missing or incomplete batches.
+- `DXMT_LAB_FRAMES=1` reports totals per 60 presents on the presenting queue. `LABFRAME` fields are presents, buffers, render encoders, compute encoders, blit encoders, standalone clears, GPU interval union in ns, present buffer time in ns, first start, last end, invalid samples, merged clears, total clear pixels, merged clear pixels and repeated bindings. Version 0.5.0 appends the cumulative present count, concurrent policy, actual concurrent encoder count, small-tile policy and actual small-tile pass count. Version 0.6.0 appends the vertex scheduling policy and the counts of independent and buffer-only starts. With short buffer timing enabled, `LABLEAD` reports the same two counts per queue. `LABWINDOW` now runs on the same completion thread. Standalone clears also count as render encoders. Pixel counts describe attachment areas. They cannot predict physical memory traffic. Discard invalid GPU timing bins. Never sum times across overlapping queues.
+- `DXMT_LAB_PRESENT=1` reports when Metal actually displays or drops a drawable. This is independent of command completion. The probe does not capture any images.
+
+## Scope
+
+The lab includes a reusable command allocator, queue ordering fixes, a subset of newer device and resource interfaces, and shader translation changes. Unsupported features such as tessellation and protected resource sessions remain unavailable. A passing synthetic result does not establish game compatibility or a gameplay frame rate.
+
+In separate local runs at the Clearfell checkpoint with 3016 × 1702 output, the driver went from 218 render encoders to 136 per frame. It merged 82 of 88 clear passes and saw no repeated bindings. The display measured 47.45 then 50.04 FPS over 569 and 500 intervals with the map closed. With the map open it measured 41.62 then 51.74 FPS over 249 and 465 intervals. The second difference is especially sensitive to changes in system load. These observations do not isolate the speedup from the patch or establish a win over the Apple renderer. The launcher default is unchanged.
+
+Keep game binaries, shader caches, login information and personal profiles out of this repository.

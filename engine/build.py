@@ -98,14 +98,14 @@ def game_host(install, target, env):
     subprocess.run(["/usr/bin/codesign", "--sign", "-", app], env=env, check=True)
 
 
-def build(work, cache, mirror, jobs, win64_only=False, offline=False):
+def build(work, cache, mirror, jobs, win64_only=False, offline=False, *, lab_grid=False):
     src, deps, native = work / "wine", work / "deps", work / "native"
     install, target = work / "engine", work / "target"
     work.mkdir(mode=0o700)
     for path in (target, deps / "lib", deps / "include", work / "support"):
         path.mkdir(parents=True)
     print("Assembling the Wine sources…", flush=True)
-    assemble(src, cache, mirror, offline)
+    assemble(src, cache, mirror, offline, lab_grid=lab_grid)
     print("Checking dependency downloads…", flush=True)
     archives = downloads(cache, win64_only, offline)
 
@@ -183,7 +183,7 @@ def build(work, cache, mirror, jobs, win64_only=False, offline=False):
     run(target, "wine", "make", f"-j{jobs}", "-s", "install-lib")
     bundle(install, deps, support)
     game_host(install, target, env)
-    record(install, src)
+    record(install, src, lab_grid=lab_grid)
     print("Engine", install)
 
 
@@ -193,6 +193,7 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, default=Path.home() / "Library/Caches/PoE Wine/Sources")
     parser.add_argument("--mirror", type=Path, help="Prior build's wine directory or a combined source mirror")
     parser.add_argument("--offline", action="store_true", help="Use only --mirror and the verified local cache")
+    parser.add_argument("--lab-grid", action="store_true", help="Build the isolated DXMT display grid experiment")
     parser.add_argument("--win64-only", action="store_true", help="Smaller build for an installed 64-bit client")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 12))
     args = parser.parse_args()
@@ -203,4 +204,4 @@ if __name__ == "__main__":
     directory = args.work.resolve()
     require(all(c.isalnum() or c in "/._-" for c in str(directory)), "Use a simple path without spaces")
     build(directory, args.cache.resolve(), args.mirror.resolve().as_uri() if args.mirror else None,
-          args.jobs, args.win64_only, args.offline)
+          args.jobs, args.win64_only, args.offline, lab_grid=args.lab_grid)

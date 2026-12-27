@@ -1,0 +1,187 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -251,6 +251,7 @@
+   SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO = 1 << 0,
+   SM50_SHADER_FLAG_DEFUSE_FMA = 1 << 1,
+   SM50_SHADER_FLAG_SRV_ZERO_ROW = 1 << 2,
++  SM50_SHADER_FLAG_PIXEL_LOOPS = 1 << 3,
+ };
+
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -6,7 +6,7 @@
+
+ void initializeModule(llvm::Module &M);
+
+-void runOptimizationPasses(llvm::Module &M);
++void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
+
+ void linkMSAD(llvm::Module &M);
+
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -23,6 +23,16 @@
+ #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
+ #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
+ #include "llvm/Transforms/Utils/Mem2Reg.h"
++#include "llvm/Analysis/AssumptionCache.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/OptimizationRemarkEmitter.h"
++#include "llvm/Analysis/ScalarEvolution.h"
++#include "llvm/Analysis/TargetTransformInfo.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/Transforms/Utils/LoopUtils.h"
++#include "llvm/Transforms/Utils/UnrollLoop.h"
++#include <cstdio>
++#include <cstdlib>
+
+ #include "airconv_context.hpp"
+ #include <mutex>
+@@ -59,8 +69,75 @@
+
+ };
+
++// Expand at most one texture-heavy inner loop. Preserve the original branch
++// on every iteration. Runtime remainder generation can move convergent calls
++// across conditions and requires a separate proof, so leave it disabled.
++static bool
++materialLoop(Loop &loop) {
++  auto *body = loop.getHeader();
++  if (loop.getNumBlocks() != 1 || loop.getLoopID() || !loop.isLoopSimplifyForm() ||
++      body->size() < 96 || body->size() > 640 || !isa<BranchInst>(body->getTerminator()))
++    return false;
++  unsigned samples = 0;
++  for (auto &i : *body) {
++    if (auto *op = dyn_cast<CallBase>(&i)) {
++      auto *fn = op->getCalledFunction();
++      if (!fn || op->cannotDuplicate() || !isa<CallInst>(i))
++        return false;
++      if (fn->getName() == "air.sample_texture_2d.v4f32" && op->arg_size() == 9 && op->onlyReadsMemory()) {
++        auto *explicitLOD = dyn_cast<ConstantInt>(op->getArgOperand(5));
++        if (!explicitLOD || !explicitLOD->isOne())
++          return false;
++        ++samples;
++      } else if (!op->doesNotAccessMemory() || op->isConvergent() || !op->doesNotThrow() ||
++                 !op->hasFnAttr(Attribute::WillReturn)) {
++        return false;
++      }
++    } else if (auto *load = dyn_cast<LoadInst>(&i)) {
++      if (!load->isSimple())
++        return false;
++    } else if (i.mayReadOrWriteMemory() || i.mayHaveSideEffects() || isa<AllocaInst>(i)) {
++      return false;
++    }
++  }
++  return samples >= 2;
++}
++
++static void
++expandPixelLoop(Function &f, FunctionAnalysisManager &am) {
++  if (f.isDeclaration() || f.hasOptNone() || f.hasLocalLinkage() || f.getInstructionCount() > 8000)
++    return;
++  auto &li = am.getResult<LoopAnalysis>(f);
++  for (Loop *loop : li) {
++    if (!materialLoop(*loop))
++      continue;
++    auto &se = am.getResult<ScalarEvolutionAnalysis>(f);
++    const unsigned limit = se.getSmallConstantMaxTripCount(loop);
++    if (limit < 8 || limit > 64)
++      continue;
++
++    auto &dom = am.getResult<DominatorTreeAnalysis>(f);
++    formLCSSARecursively(*loop, dom, &li, &se);
++    const unsigned size = loop->getHeader()->size();
++    const UnrollLoopOptions options{8, true, false, false, false, true};
++    auto result = UnrollLoop(loop, options, &li, &se, &dom, &am.getResult<AssumptionAnalysis>(f),
++                             &am.getResult<TargetIRAnalysis>(f), &am.getResult<OptimizationRemarkEmitterAnalysis>(f),
++                             true);
++    am.invalidate(f, PreservedAnalyses::none());
++    if (result != LoopUnrollResult::Unmodified) {
++      FunctionPassManager cleanup;
++      cleanup.addPass(SimplifyCFGPass());
++      cleanup.addPass(EarlyCSEPass());
++      cleanup.run(f, am);
++      if (std::getenv("DXMT_LAB_GROUP_LOG"))
++        std::fprintf(stderr, "LABLOOP %u %u %u\n", size, limit, f.getInstructionCount());
++    }
++    return;
++  }
++}
++
+ void
+-runOptimizationPasses(llvm::Module &M) {
++runOptimizationPasses(llvm::Module &M, bool pixelLoops) {
+   static std::once_flag llvm_overwrite;
+   std::call_once(llvm_overwrite, [] {
+     auto Map = cl::getRegisteredOptions();
+@@ -148,6 +225,9 @@
+
+   // Optimize the IR!
+   MPM.run(M, MAM);
++  if (pixelLoops)
++    for (auto &fn : M)
++      expandPixelLoop(fn, FAM);
+ }
+
+ // These DX12 helpers match the upstream MSAD and sample-position MSL.
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1340,7 +1340,13 @@
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+-  runOptimizationPasses(*pModule);
++  auto *shader = (SM50ShaderInternal *)pShader;
++  SM50_SHADER_COMMON_DATA *common = nullptr;
++  const bool loops = shader->dxil && shader_info.uavMap.empty() &&
++                     shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER &&
++                     args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
++                     (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS);
++  runOptimizationPasses(*pModule, loops);
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -28,6 +28,13 @@
+ #include "DXBCParser/DXBCUtils.h"
+
+ namespace dxmt {
++
++static SM50_SHADER_FLAG
++labGraphicsFlags() {
++  static const bool expand = env::getEnvVar("DXMT_LAB_PIXEL_LOOPS") == "1";
++  return SM50_SHADER_FLAG((UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
++                          (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0));
++}
+
+ constexpr WMTCompareFunction kCompareFunctionMap[] = {
+     WMTCompareFunctionNever, // padding 0
+@@ -498,7 +505,7 @@
+     WMT::Reference<WMT::Function> vs_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
++    common.flags = labGraphicsFlags();
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -744,7 +751,7 @@
+     WMT::Reference<WMT::Function> vsgs_func_strip, vsgs_func_nonstrip, gs_func_strip, gs_func_nonstrip, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
++    common.flags = labGraphicsFlags();
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -975,7 +982,7 @@
+     WMT::Reference<WMT::Function> vshs_func, ds_func, ps_func;
+
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : SM50_SHADER_FLAG{};
++    common.flags = labGraphicsFlags();
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;

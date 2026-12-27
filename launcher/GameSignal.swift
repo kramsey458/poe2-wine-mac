@@ -79,7 +79,8 @@ struct GameSignal {
         // Drain a bounded burst per poll. A patch can write several chunks
         // between a bootstrapper exiting and its successor being discovered.
         for _ in 0..<8 where offset < end {
-            guard let data = try log.read(upToCount: Int(min(512 * 1024, end - offset))),
+            // read autoreleases its buffer. Without a pool all eight chunks stay until the poll returns.
+            guard let data = try autoreleasepool(invoking: { try log.read(upToCount: Int(min(512 * 1024, end - offset))) }),
                   !data.isEmpty else { break }
             ingest(data)
             if ready && enteredArea { break }
@@ -88,32 +89,53 @@ struct GameSignal {
 
     private mutating func ingest(_ data: Data) {
         offset += UInt64(data.count)
-        anchor = (anchor + data).suffix(128)
-        let block = partial + data
-        let complete = block.lastIndex(of: 10).map { block.index(after: $0) } ?? block.startIndex
-        partial = block[complete...].suffix(512)
-        for row in block[..<complete].split(separator: 10) {
-            if !reportsDLSS && row.range(of: Data("[STREAMLINE][DLSS] Enabled: true".utf8)) != nil {
-                reportsDLSS = true
+        // Copy only the tails. A slice would keep the whole chunk alive between polls.
+        anchor = Data((anchor + data.suffix(128)).suffix(128))
+        guard let last = data.lastIndex(of: 10), let first = data.firstIndex(of: 10) else {
+            partial = Data((partial + data.suffix(512)).suffix(512))
+            return
+        }
+        // Only the first line can continue the previous read.
+        scan(partial + data[...first])
+        if first < last { scan(data[data.index(after: first)...last]) }
+        partial = Data(data[data.index(after: last)...].suffix(512))
+    }
+
+    /// Search complete lines as one block, so ordinary lines cost no slice or
+    /// allocation. No marker contains a newline, so each match is inside one line.
+    private mutating func scan(_ lines: Data) {
+        if !reportsDLSS && lines.range(of: Data("[STREAMLINE][DLSS] Enabled: true".utf8)) != nil {
+            reportsDLSS = true
+        }
+        if !dx12 && lines.range(of: Data("[D3D12] ResizeBuffers(".utf8)) != nil { dx12 = true }
+
+        // Compile the expression at most once for a block, and only when it has a cache line.
+        lazy var metric = /\[LMDB\] Database '(Shaders|Pipelines)' Size = ([0-9]{1,12}(?:\.[0-9]{1,3})? [KMGT]?B)\s/
+        let lmdb = Data("LMDB".utf8)
+        var next = lines.startIndex
+        while let marker = lines.range(of: lmdb, in: next..<lines.endIndex) {
+            let start = lines[next..<marker.lowerBound].lastIndex(of: 10).map { lines.index(after: $0) } ?? next
+            let end = lines[marker.upperBound...].firstIndex(of: 10) ?? lines.endIndex
+            next = end
+            // Keep only the two numeric metrics. Error text can include a full account path.
+            let text = String(decoding: lines[start..<end].suffix(1024), as: UTF8.self)
+            if text.contains("Failed to open LMDB environment") { failed = true }
+            if let match = text.firstMatch(of: metric) {
+                if match.1 == "Shaders" { shaders = String(match.2) }
+                else { pipelines = String(match.2) }
             }
-            if row.range(of: Data("LMDB".utf8)) != nil {
-                // Keep only the two numeric metrics. Error text can include a full account path.
-                let text = String(decoding: row.suffix(1024), as: UTF8.self)
-                if text.contains("Failed to open LMDB environment") { failed = true }
-                if let match = text.firstMatch(of: /\[LMDB\] Database '(Shaders|Pipelines)' Size = ([0-9]{1,12}(?:\.[0-9]{1,3})? [KMGT]?B)\s/) {
-                    if match.1 == "Shaders" { shaders = String(match.2) }
-                    else { pipelines = String(match.2) }
-                }
-            }
-            if !dx12 && row.range(of: Data("[D3D12] ResizeBuffers(".utf8)) != nil { dx12 = true }
-            if let marker = row.range(of: Data("[SCENE] Set Source [".utf8)),
-               let end = row[marker.upperBound...].firstIndex(of: 93) {
-                // The client also emits [(unknown)] during the opening movie
-                // and [(null)] while leaving character selection.
-                scene = true
-                let name = row[marker.upperBound..<end]
-                if !name.isEmpty && name.first != 40 { enteredArea = true }
-            }
+        }
+
+        next = lines.startIndex
+        while !enteredArea, let marker = lines.range(of: Data("[SCENE] Set Source [".utf8), in: next..<lines.endIndex) {
+            // Only the first marker of a line counts.
+            next = lines[marker.upperBound...].firstIndex(of: 10) ?? lines.endIndex
+            guard let end = lines[marker.upperBound..<next].firstIndex(of: 93) else { continue }
+            // The client also emits [(unknown)] during the opening movie
+            // and [(null)] while leaving character selection.
+            scene = true
+            let name = lines[marker.upperBound..<end]
+            if !name.isEmpty && name.first != 40 { enteredArea = true }
         }
     }
 }

@@ -1,0 +1,39 @@
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1192,6 +1192,8 @@
+     pRefl->UAVSlotMask = binding_uav_mask;
+     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
+     pRefl->NumArguments = sm50_shader->args_reflection.size();
++    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
++      pRefl->VertexOutputsOnly = shader_info->uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
+     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER) {
+       pRefl->ThreadgroupSize[0] = sm50_shader->threadgroup_size[0];
+       pRefl->ThreadgroupSize[1] = sm50_shader->threadgroup_size[1];
+@@ -1253,6 +1255,7 @@
+     if (sm50_shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
+       pRefl->PixelShader.ValidRenderTargets = sm50_shader->pso_valid_output_reg_mask;
+       pRefl->PixelShader.HasCoverageOutput = sm50_shader->ps_has_coverage_output;
++      pRefl->PixelShader.OutputsOnly = shader_info->uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
+     }
+     pRefl->NumOutputElement = sm50_shader->max_output_register;
+     pRefl->ArgumentTableQwords = binding_table.Size();
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1217,6 +1217,9 @@
+     pRefl->ArgumentBufferBindIndex = ~0u;
+     pRefl->NumOutputElement = shader->max_output_register;
+     switch (shader->shader_type) {
++    case microsoft::D3D10_SB_VERTEX_SHADER:
++      pRefl->VertexOutputsOnly = shader->shader_info.uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
++      break;
+     case microsoft::D3D11_SB_COMPUTE_SHADER:
+       pRefl->ThreadgroupSize[0] = shader->threadgroup_size[0];
+       pRefl->ThreadgroupSize[1] = shader->threadgroup_size[1];
+@@ -1225,6 +1228,7 @@
+     case microsoft::D3D10_SB_PIXEL_SHADER:
+       pRefl->PixelShader.ValidRenderTargets = shader->pso_valid_output_reg_mask;
+       pRefl->PixelShader.HasCoverageOutput = shader->ps_has_coverage_output;
++      pRefl->PixelShader.OutputsOnly = shader->shader_info.uavMap.empty() ? SM50_OUTPUTS_ONLY : 0;
+       break;
+     case microsoft::D3D10_SB_GEOMETRY_SHADER:
+       pRefl->GeometryShader.GSPassThrough = ~0u;

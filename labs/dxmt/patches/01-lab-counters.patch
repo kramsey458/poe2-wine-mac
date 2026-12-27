@@ -1,0 +1,155 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -24,6 +24,8 @@
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include <atomic>
++#include <memory>
++#include <vector>
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+
+@@ -48,7 +50,20 @@
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+
++  // Diagnostics for the offscreen lab. The completion worker already waits
++  // for each buffer. Don't serialize encoding or log in the measured loop.
++  struct Timing {
++    const char *kind = "execute";
++    unsigned render = 0, compute = 0, blit = 0, clear = 0;
++    uint64_t start = 0, end = 0;
++    bool failed = false;
++  };
++  static constexpr unsigned sample_limit = 4096;
++  const bool timing_ = env::getEnvVar("DXMT_LAB_TIMING") == "1";
++  std::vector<Timing> samples_;
++
+   struct InflightCommandBuffer {
++    Timing stats{};
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+     HANDLE semaphore{};
+@@ -64,6 +79,7 @@
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
++    if (timing_) samples_.reserve(sample_limit);
+     uint64_t internal_seq = 1;
+     for (;;) {
+       inflight_cmdbuf_seq_.wait(internal_seq, std::memory_order_acquire);
+@@ -76,6 +92,13 @@
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+
++      if (timing_ && samples_.size() < sample_limit) {
++        auto &stats = inflight.stats;
++        stats.start = MTLCommandBuffer_property(inflight.cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
++        stats.end = inflight.cmdbuf.gpuEndTime();
++        stats.failed = inflight.cmdbuf.status() != WMTCommandBufferStatusCompleted;
++        samples_.push_back(stats);
++      }
+       if (inflight.semaphore)
+         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+
+@@ -128,6 +151,13 @@
+     inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
+     inflight_cmdbuf_seq_.notify_one();
+     inflight_cmdbuf_wait_thread_.join();
++    if (timing_) {
++      unsigned n = 0;
++      for (const auto &s : samples_)
++        Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",
++                                 s.blit, " ", s.clear, " ", s.start, " ", s.end, " ", unsigned(s.failed)));
++      Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
++    }
+   }
+
+   HRESULT
+@@ -227,6 +257,7 @@
+         case EncoderType::Null:
+           break;
+         case EncoderType::Clear: {
++          if (timing_) ++scope.inflight.stats.clear;
+           auto data = static_cast<ClearEncoderData *>(current);
+           {
+             WMTRenderPassInfo info;
+@@ -256,6 +287,7 @@
+               info.colors[0].depth_plane = data->depth_plane;
+             }
+             info.render_target_array_length = data->array_length;
++            if (timing_) ++scope.inflight.stats.render;
+             auto encoder = cmdbuf.renderCommandEncoder(info);
+             encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
+@@ -316,12 +348,14 @@
+               render_pass_info.visibility_buffer = visibility_buffer;
+           }
+           if (data->cmd_prepass_tail->type != WMTComputeCommandNop) {
++            if (timing_) ++scope.inflight.stats.compute;
+             auto encoder = cmdbuf.computeCommandEncoder(false);
+             encoder.waitForFence(fence_);
+             encoder.encodeCommands(&data->cmd_prepass_head);
+             encoder.updateFence(fence_);
+             encoder.endEncoding();
+           }
++          if (timing_) ++scope.inflight.stats.render;
+           auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+           encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           encoder.encodeCommands(&data->cmd_head);
+@@ -331,6 +365,7 @@
+         }
+         case EncoderType::Blit: {
+           auto data = static_cast<BlitEncoderData *>(current);
++          if (timing_) ++scope.inflight.stats.blit;
+           auto encoder = cmdbuf.blitCommandEncoder();
+           encoder.waitForFence(fence_);
+           encoder.encodeCommands(&data->cmd_head);
+@@ -340,6 +375,7 @@
+         }
+         case EncoderType::Compute: {
+           auto data = static_cast<ComputeEncoderData *>(current);
++          if (timing_) ++scope.inflight.stats.compute;
+           auto encoder = cmdbuf.computeCommandEncoder(false);
+           encoder.waitForFence(fence_);
+           encoder.encodeCommands(&data->cmd_head);
+@@ -357,6 +393,7 @@
+           info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+           info.colors[0].resolve_texture = data->dst.texture();
+
++          if (timing_) ++scope.inflight.stats.render;
+           auto encoder = cmdbuf.renderCommandEncoder(info);
+           encoder.waitForFence(fence_, WMTRenderStageFragment);
+           encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+@@ -367,6 +404,7 @@
+         }
+         case EncoderType::OcclusionQueryResolve: {
+           auto data = static_cast<OcclusionQueryResolveEncoderData *>(current);
++          if (timing_) ++scope.inflight.stats.compute;
+           auto encoder = cmdbuf.computeCommandEncoder(false);
+           encoder.waitForFence(fence_);
+
+@@ -420,6 +458,7 @@
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
++    scope.inflight.stats.kind = "signal";
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
+     return S_OK;
+@@ -428,6 +467,7 @@
+   HRESULT STDMETHODCALLTYPE
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
++    scope.inflight.stats.kind = "wait";
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+     return S_OK;
+@@ -463,6 +503,7 @@
+   HRESULT
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
+     auto scope = StartCommitting();
++    scope.inflight.stats.kind = "present";
+     auto &cmdbuf = scope.inflight.cmdbuf;
+
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
