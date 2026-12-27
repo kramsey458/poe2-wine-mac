@@ -84,3 +84,9 @@ python3 -IB labs/dxmt/PlayCheck.py
 ```
 
 These tests use synthetic files and mock all external commands, display calls, client imports and signature checks. They exercise receipt matching, release isolation, changed modules, interrupted staging, an invalid display, both grid choices and a clean simulated game environment. They do not run Wine or any Windows client.
+
+## Repeated texture sizes and mip levels
+
+For a source build that includes patch 46, add `--textures verify` to `check` or `play` to keep the original allocation path and compare repeated layout answers. Only `play` exercises the renderer. After a normal exit, check the local log for all three `LABLAYOUT site` rows and a `LABMIPS` row. Skip reuse if any site is missing, if there are no hits, or if any `mismatch` is nonzero. Hits describe repeated requests, not a frame rate improvement.
+
+Use `--textures reuse` to try a 128-entry size and alignment table on the current device and compact tracking for eligible read-only shader inputs. A miss still asks Metal. Placed resources still check the heap bounds, and uploads and copies keep their barriers. The table contains no textures or game data. It disappears with the device. Omit the option to return to the original path. Neither setting changes image resolution, mip selection or filtering.

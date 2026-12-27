@@ -41,8 +41,9 @@ FILTERS = {
 }
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
-SOURCE_CASES = ("dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = ("textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
+    "textures": "textures.cpp",
     "allocators": "clear-programs.cpp",
     "companion": "companion.c",
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
@@ -619,6 +620,52 @@ def stop_server(work, identity, env):
         raise ValueError("Scratch wineserver required forced shutdown")
 
 
+def run_textures(work, identity, env, exe):
+    """Use one binary and compare only allocation queries. Exercise mips separately."""
+    import statistics
+
+    expected = "RESULT: PASS: textures shapes=4 subresources=63 bytes=3044704"
+    samples = ([], [])
+    for i, code in enumerate("v0110100110010110v"):
+        mode = {"v": "verify", "0": "off", "1": "reuse"}[code]
+        check_prefix(work, identity, env)
+        opts = dict(env)
+        opts.pop("DXMT_LAB_TIMING", None)
+        for key in ("DXMT_LAB_LAYOUT", "DXMT_LAB_MIP_TRACKERS"):
+            opts.pop(key, None)
+            if mode != "off":
+                opts[key] = mode
+        log = work / f"textures-{i:02d}-{mode}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+        text = log.read_text(errors="replace")
+        require(text.splitlines().count(expected) == text.count("RESULT:") == 1 and
+                not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Invalid texture readback in {log}")
+        sizes = re.findall(r"^SIZE requests=4096 ticks=([1-9][0-9]*) hz=([1-9][0-9]*)$", text, re.M)
+        require(len(sizes) == text.count("SIZE requests=") == 1, f"Invalid allocation timing in {log}")
+        ticks, hz = map(int, sizes[0])
+        if mode == "off":
+            require("LABLAYOUT" not in text and "LABMIPS" not in text, "Texture control must be off")
+        else:
+            mips = re.findall(r"\bLABMIPS calls=4 eligible=3 placed=2 dynamic=(\d+) bytes=(\d+)$", text, re.M)
+            require(len(mips) == text.count("LABMIPS") == 1 and
+                    tuple(map(int, mips[0])) == ((0, 0) if mode == "reuse" else (3, 47872)),
+                    f"Unexpected tracker allocations in {log}")
+        if mode == "verify":
+            rows = re.findall(r"\bLABLAYOUT site=(\d+) calls=(\d+) hits=(\d+) ns=\d+ hitNs=\d+ "
+                              r"peakHitNs=\d+ mismatch=0$", text, re.M)
+            require(len(rows) == text.count("LABLAYOUT") == 3 and
+                    [tuple(map(int, row)) for row in rows] == [(0, 4100, 3072), (1, 8, 8), (2, 1029, 1028)],
+                    f"Incomplete or divergent layout verification in {log}")
+            continue
+        if mode == "reuse":
+            require(text.count("LABLAYOUT") == 1 and re.search(r"\bLABLAYOUT reuse=4108$", text, re.M),
+                    f"Unexpected texture reuse count in {log}")
+        samples[int(code)].append(ticks * 1e6 / hz)
+    off, reuse = map(statistics.median, samples)
+    return ("PASS textures 63 subresources, 3044704 bytes per process, 0 layout mismatches, "
+            f"4096 queries off/reuse median us={off:.2f}/{reuse:.2f}")
+
+
 def run_dss(work, identity, env, exe):
     """Interleave runs of one executable. Time only depth state creation."""
     import statistics
@@ -798,6 +845,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case == "textures":
+                results[case] = run_textures(work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
             if case == "dss":
                 results[case] = run_dss(work, identity, env, programs[case])
                 print(results[case], flush=True)

@@ -117,6 +117,23 @@ class Recipe(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             play.environment(Path("trial"), "tester", scaled, shaders=mode)
 
+    def test_texture_options_are_explicit_and_game_only(self):
+        names = ("DXMT_LAB_LAYOUT", "DXMT_LAB_MIP_TRACKERS")
+        with patch.dict(os.environ, {k: "reuse" for k in names}):
+            for mode in ("off", "reuse", "verify"):
+                base = play.environment(Path("trial"), "tester", True, game=True)
+                for name in names:
+                    self.assertNotIn(name, base)
+                active = play.environment(Path("trial"), "tester", True, game=True, textures=mode)
+                if mode != "off":
+                    for name in names:
+                        self.assertEqual(active.pop(name), mode)
+                    with self.assertRaises(ValueError):
+                        play.environment(Path("trial"), "tester", True, textures=mode)
+                self.assertEqual(active, base)
+            with self.assertRaises(ValueError):
+                play.environment(Path("trial"), "tester", True, game=True, textures="parallel")
+
     def test_stable_filter_is_only_for_scaled_gameplay(self):
         name = "DXMT_LAB_STABLE"
         with patch.dict(os.environ, {name: "1"}):
