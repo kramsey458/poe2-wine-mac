@@ -55,6 +55,8 @@ Drawing, sampling and unordered access give the same bits either way. The except
 - DX12 [never allows](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) a cast between float and other formats, even for a fully typed resource. The driver refuses such a view on these targets and logs an error.
 - Placed, shared, multisampled, array and mipmapped targets keep the original layout. So does every other format.
 
+The driver compiles the one shader this needs while it creates the device, so no submission waits for it. If that fails, it logs one error and every target keeps the original layout.
+
 A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
 
 `DXMT_LAB_COLOR_LOG=1` reports once per 60 presents how often render passes attached each kind of target. A `LABCOLOR` line starts with the number of presents, then gives a count and an area in pixels for `native` (compressible), `placed`, `typeless`, `castable` (may legally be viewed as integers) and `other`. The remaining values are running totals: raw copies of packed targets (`copies`), those that needed the raw words (`exact`), integer views of castable targets (`casts`), discarded resources (`discards`) and whether a queue ever waited ahead (`ahead`). Use this to check what a game allocates before choosing a layout. See the [offline checks](RUN.md#compressed-hdr-targets).

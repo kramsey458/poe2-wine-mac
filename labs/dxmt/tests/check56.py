@@ -19,7 +19,7 @@ def main():
     d3d = parser.parse_args().source.resolve(strict=True) / "d3d12"
     encode = "  static constexpr uint32_t Encode("
     helpers = encode + between((d3d / "d3d12_device.hpp").read_text(), encode, "  PackedColor(MTLD3D12Device *device")
-    shader = between((d3d / "d3d12_command_queue.cpp").read_text(), 'static constexpr char source[] = R"(', ')";')
+    shader = between((d3d / "d3d12_texture.cpp").read_text(), 'static constexpr char source[] = R"(', ')";')
     with tempfile.TemporaryDirectory(prefix="packed-check-") as name:
         folder = Path(name)
         (folder / "packed.inc").write_text("struct PackedColor {\n" + helpers + "};\n"

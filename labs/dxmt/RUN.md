@@ -234,12 +234,19 @@ channel, and a third of them contain NaNs. The probe covers
 - scissored draws, UAV writes, blending, clears and a multisample resolve over previously copied words
 - both UAV clears with rectangles, subnormal values, infinity and NaN payloads
 - replayed lists, a read recorded before the first upload, and draws split across lists with depth and stencil
+- copies between a depth plane and a packed target, which DX12 forbids but the driver performs in two steps
 - a copy queue that uploads after the reader was submitted, and a cast that DX12 forbids
 
 The original layout already loses NaN payloads in pixels that a pass loads
 and stores without drawing. There the reference only requires a NaN. With
-the option on, the probe also checks the exact bits. The runner requires 30
-packed copies on the main queue, 28 of which need the raw words.
+the option on, the probe also checks the exact bits. The runner requires 35
+packed copies on the main queue, 33 of which need the raw words.
+
+`--case packed-setup` checks that no submission waits for the merge shader. It
+renames the shader inside the private copy of `d3d12.dll`, so Metal must compile
+it again, then times device creation and the first two raw copies. It also breaks
+the shader on purpose. The driver must then report one error, keep the original
+layout and return the same pixels.
 
 `--case packed-bench` measures 2432 × 1368 passes in 16 alternating processes.
 The pass structure is synthetic, so the result does not predict frame rate.

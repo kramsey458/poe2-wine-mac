@@ -45,9 +45,9 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-PACKED_CASES = ("packed-color", "packed-bench")
+PACKED_CASES = ("packed-color", "packed-setup", "packed-bench")
 # Per queue. Copies seen, copies that needed the exact words, whether a wait ran ahead.
-PACKED_COPIES = ((30, 28, 1), (1, 1, 1))
+PACKED_COPIES = ((35, 33, 1), (1, 1, 1))
 SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
@@ -1000,6 +1000,64 @@ def run_packed(case, work, identity, env, exe, report):
     return f"PASS packed-color arms={len(arms)} pixels={pixels} hash={value}"
 
 
+def run_packed_setup(work, identity, env, exe):
+    """The merge shader may neither delay a submission nor, if it fails, cost any bits."""
+    import secrets
+    import statistics
+
+    # Only the private copies change. A new function name of equal length defeats
+    # Metal's shader cache, whichever driver build is under test.
+    dlls = [regular(work / path / "d3d12.dll")
+            for path in ("Wine/lib/wine/x86_64-windows", "Prefix/drive_c/windows/system32")]
+    original, name, body = dlls[0].read_bytes(), b"cs_packed_words", b"= target.read(pos).rgb;"
+    require(dlls[1].read_bytes() == original and original.count(name) == 2 and original.count(body) == 1,
+            "Unexpected merge shader in d3d12.dll")
+
+    def probe(label, data, mode, enabled=True):
+        check_prefix(work, identity, env)
+        for path in dlls:
+            path.write_bytes(data)
+        opts = {k: v for k, v in env.items() if k not in ("DXMT_LAB_PACKED_COLOR", "DXMT_LAB_COLOR_LOG")}
+        if enabled:
+            opts["DXMT_LAB_PACKED_COLOR"] = "1"
+        log = work / f"packed-setup-{label}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name, mode], work / "Prefix/drive_c", opts, log, 60)
+        text = log.read_text(errors="replace")
+        require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed packed setup probe in {log}")
+        return text, log
+
+    def times(label, data):
+        text, log = probe(label, data, "--setup")
+        row = re.findall(r"^PASS packed-setup device=([\d.]+) first=([\d.]+) second=([\d.]+)\r?$", text, re.M)
+        require(len(row) == 1, f"Missing setup times in {log}")
+        return tuple(map(float, row[0]))
+
+    def pixels(label, data, enabled):
+        text, log = probe(label, data, "--fallback", enabled)
+        row = re.findall(r"^PASS packed-color pixels=(\d+) hash=([0-9a-f]{16})\r?$", text, re.M)
+        require(len(row) == 1, f"Missing packed color verdict in {log}")
+        return text, row[0]
+
+    try:
+        fresh = [original.replace(name, b"cs_" + secrets.token_hex(6).encode()) for _ in range(3)]
+        cold = [times(f"cold-{i}", data) for i, data in enumerate(fresh)]
+        warm = times("warm", fresh[-1])
+        device, first, second = (statistics.median(column) for column in zip(*cold))
+        compile_ms = device + first - warm[0] - warm[1]
+        require(compile_ms > 5, f"INCONCLUSIVE: Metal did not compile the shader again: {cold} {warm}")
+        require(first - warm[1] < compile_ms / 4, f"A submission waited for the merge shader: {cold} {warm}")
+        text, broken = pixels("broken", original.replace(body, b"= target.reaX(pos).rgb;"), True)
+        counts = re.findall(r"\bLABPACKED (\d+) (\d+) [01]\r?$", text, re.M)
+        require(text.count("keep the viewable layout") == 1 and counts == [("0", "0")] * 2,
+                f"Expected one failed compile and no packed target, got {counts}")
+        require(pixels("off", original, False)[1] == broken, "A failed compile changes the output")
+    finally:
+        for path in dlls:
+            path.write_bytes(original)
+    return (f"PASS packed-setup cold/warm ms device={device:.1f}/{warm[0]:.1f} "
+            f"first copy={first:.2f}/{warm[1]:.2f} second copy={second:.2f}/{warm[2]:.2f} hash={broken[1]}")
+
+
 def run_textures(work, identity, env, exe):
     """Use one binary and compare only allocation queries. Exercise mips separately."""
     import statistics
@@ -1243,7 +1301,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 print(results[case], flush=True)
                 continue
             if case in PACKED_CASES:
-                results[case] = run_packed(case, work, identity, env, programs[case], report)
+                results[case] = (run_packed_setup(work, identity, env, programs[case]) if case == "packed-setup"
+                                 else run_packed(case, work, identity, env, programs[case], report))
                 print(results[case], flush=True)
                 continue
             if case == "textures":

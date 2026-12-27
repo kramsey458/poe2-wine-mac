@@ -359,7 +359,8 @@ static bool in(const D3D12_RECT &r, UINT x, UINT y) {
     return LONG(x) >= r.left && LONG(x) < r.right && LONG(y) >= r.top && LONG(y) < r.bottom;
 }
 
-static void functional() {
+// Without its merge pipeline the driver keeps the viewable layout for this device.
+static void functional(bool fallback) {
     Rig g;
     auto down = [&](UINT words = pixels) { return g.buffer(D3D12_HEAP_TYPE_READBACK, words * 4ull); };
     UINT next = 0;
@@ -442,7 +443,7 @@ static void functional() {
         g.same("draw-scissor", drawn, first);
         g.same("copy-over-draw", copied, second);
         // The kept words do better than the original driver.
-        if (const char *on = std::getenv("DXMT_LAB_PACKED_COLOR"); on && !std::strcmp(on, "1"))
+        if (const char *on = std::getenv("DXMT_LAB_PACKED_COLOR"); !fallback && on && !std::strcmp(on, "1"))
             for (UINT i = 0; i < pixels; ++i)
                 require(drawn[i] == first(i % w, i / w).first && copied[i] == second(i % w, i / w).first, "kept payloads");
         g.same("uav-over-copy", g.read(again.Get()), [=](UINT x, UINT y) {
@@ -631,6 +632,34 @@ static void functional() {
         });
     }
 
+    // D3D12 forbids copies between a depth plane and a color format, yet they
+    // work here. The driver records two commands for each, through a buffer.
+    {
+        auto t = g.texture(Rig::TargetUAV, DST), s = g.texture(Rig::Target, DST), old = g.upload(15), up = g.upload(16),
+             out = down(), back = down();
+        auto from = g.image(g.depth.Get()), to = g.image(t.Get()), raw = g.image(s.Get()), plane = g.linear(back.Get(), DXGI_FORMAT_R32_TYPELESS);
+        auto l = g.begin();
+        g.put(l, t.Get(), old.Get());
+        l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);   // the depth that split-lists left behind
+        g.change(l, t.Get(), DST, SRC);
+        g.get(l, out.Get(), t.Get());
+        g.put(l, s.Get(), up.Get());
+        g.change(l, s.Get(), DST, SRC);
+        g.change(l, g.depth.Get(), SRC, DST);
+        l->CopyTextureRegion(&from, 0, 0, 0, &raw, nullptr);
+        g.change(l, g.depth.Get(), DST, SRC);
+        l->CopyTextureRegion(&plane, 0, 0, 0, &from, nullptr);
+        g.finish(l);
+        g.same("depth-to-color", g.read(out.Get()), [](UINT x, UINT y) {
+            const bool right = x >= 200 && y >= 30, behind = x >= 100 && x < 450 && y >= 20 && y < 110;
+            const float z = right ? 0.25f : behind ? 0.375f : x < 300 ? 0.5f : 1;
+            UINT bits;
+            std::memcpy(&bits, &z, 4);
+            return std::pair{bits, true};
+        });
+        g.same("color-to-depth", g.read(back.Get()), [](UINT x, UINT y) { return std::pair{word(y * w + x, 16), true}; });
+    }
+
     // Wait before signal. The reading queue is submitted while the raw write
     // has not even been recorded. Keep this last, since it is sticky.
     {
@@ -674,6 +703,44 @@ static void functional() {
         g.same("invalid-cast", g.read(out.Get()), [](UINT x, UINT y) { return std::pair{word(y * w + x, 13), true}; });
     }
     std::printf("PASS packed-color pixels=%llu hash=%016llx\n", g.checked, g.hash);
+}
+
+// No submission may wait for the merge shader. The runner makes its source
+// unique, so that Metal has to compile it. Copy a payload in, then read it.
+static void setup() {
+    LARGE_INTEGER unit, t[8];
+    QueryPerformanceFrequency(&unit);
+    auto stamp = [&](int i) { QueryPerformanceCounter(&t[i]); };
+    auto ms = [&](int i) { return 1e3 * double(t[i + 1].QuadPart - t[i].QuadPart) / double(unit.QuadPart); };
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<ID3D12Device> device;
+    OK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    OK(factory->EnumAdapters1(0, &adapter));
+    stamp(0);
+    OK(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+    stamp(1);
+    Rig g;
+    auto t0 = g.texture(Rig::TargetUAV, DST), up = g.upload(1), out = g.buffer(D3D12_HEAP_TYPE_READBACK, pixels * 4);
+    auto writer = g.begin(), reader = g.begin(), again = g.begin();
+    g.put(writer, t0.Get(), up.Get());
+    g.finish(writer);
+    for (auto *l : {&reader, &again}) {
+        g.change(*l, t0.Get(), DST, SRC);
+        g.get(*l, out.Get(), t0.Get());
+        g.change(*l, t0.Get(), SRC, DST);
+        OK((*l)->Close());
+    }
+    stamp(2);
+    g.run({reader.list.Get()});
+    stamp(3);
+    g.wait();
+    stamp(4);
+    g.run({again.list.Get()});
+    stamp(5);
+    g.wait();
+    g.same("setup", g.read(out.Get()), [](UINT x, UINT y) { return std::pair{word(y * w + x, 1), true}; });
+    std::printf("PASS packed-setup device=%.3f first=%.3f second=%.3f\n", ms(0), ms(2), ms(4));
 }
 
 // Offscreen cost at a game-like size. The driver reports the GPU interval of
@@ -769,6 +836,8 @@ float4 post(float4 p : SV_Position) : SV_Target {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && std::string(argv[1]) == "--bench") bench(150);
-    else functional();
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "--bench") bench(150);
+    else if (mode == "--setup") setup();
+    else functional(mode == "--fallback");
 }
