@@ -204,6 +204,9 @@ class Refresh(unittest.TestCase):
     def test_refresh_offsets_then_restore(self):
         self.refresh_previous("145f7ca495967653ced606996ad930e66cfef482c1d000d1694ddc734ac9b3c3")
 
+    def test_refresh_024_then_restore(self):
+        self.refresh_previous("4eb1f56f129e3a06a1eac18735014813686f4c007f0647b20713ef992e7a5d64")
+
     def refresh_previous(self, inputs):
         previous = dict(OLD, inputs=inputs)
         key = u.sha(p.encode(previous))

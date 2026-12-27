@@ -161,7 +161,8 @@ class Recipe(unittest.TestCase):
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
-                         "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch"} <= names)
+                         "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
+                         "52-heap-payloads.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

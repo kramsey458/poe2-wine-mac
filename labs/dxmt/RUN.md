@@ -98,6 +98,16 @@ The default uses offsets only after a full binding in the same encoder and only 
 
 For a CPU check, run `python3 -IB labs/dxmt/tests/check51.py /path/to/patched/src`. It tests the actual packet writer with synthetic handles, including a change in the upper 32 bits, zero offsets, mesh transitions, encoder boundaries and both diagnostic controls.
 
+## Descriptor heaps
+
+Add `--case heaps --case heaps-tracked` to the grid command. For a comparison, use this runner on a separate build through patch 51, then on a build with [patch 52](patches/52-heap-payloads.patch). The tracked case enables vertex texture tracking and grouped buffer reads. Only one large heap is live at a time.
+
+[The probe](tests/heaps.cpp) times allocation, first fill, overwrite with different descriptors, a third pass by the opposite method, and final release. Direct fills alternate constant buffers with null shader resource views. Copy fills read a staging table. Sparse passes visit 256 slots spread across four regions. Dense passes visit every slot. The order varies across six rounds. The report keeps the first round separately and gives the median and maximum of the remaining five for each operation and for each full sequence.
+
+After timing, each size gets two GPU checks with the last slot of the large heap in use. A typed buffer clear and a compute dispatch write into guarded ranges. The test checks all 256 words across the two readbacks. It exercises both staging and visible placement, independently of the timed fills.
+
+For CPU checks under AddressSanitizer and UndefinedBehaviorSanitizer, run `python3 -IB labs/dxmt/tests/check52.py /path/to/patched/src` from the repository root. It extracts the heap and clear methods and supplies synthetic Metal resources. It checks adjacent writes, copied descriptors, grouped reads, both clear methods and failures during allocation or view lookup.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

@@ -44,8 +44,10 @@ ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate
 BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings-inline": 3}
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
-SOURCE_CASES = (*BIND_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+HEAP_CASES = ("heaps", "heaps-tracked")
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
+    **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
     "views": "views.cpp",
     "viewthreads": "viewthreads.cpp",
@@ -177,7 +179,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5") else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -841,6 +843,65 @@ def evaluate_viewthreads(text, workers):
     return overlap
 
 
+def evaluate_heaps(text, size):
+    from statistics import median
+
+    def fields(line):
+        values = line.split()[1:]
+        require(all(re.fullmatch(r"0|[1-9][0-9]{0,18}", x) for x in values), "Malformed heap measurement")
+        numbers = list(map(int, values))
+        require(all(v < 1 << 63 for v in numbers), "Heap sample overflow")
+        return numbers
+
+    proof = [fields(s) for s in text.splitlines() if s.startswith("HEAPOK ")]
+    rows = [fields(s) for s in text.splitlines() if s.startswith("HEAPROW ")]
+    require(size in (65536, 1000000) and len(rows) == 48 and len(proof) == 1 and len(proof[0]) == 5,
+            "Missing heap measurements or readback proof")
+    n, hz, *shape = proof[0]
+    require(n == size and hz > 0 and shape == [48, 2, 256], "Wrong heap size or readback count")
+    groups = {}
+    for i, row in enumerate(rows):
+        mode = i % 8
+        visible, dense, copy = mode & 1, (mode >> 1) & 1, mode >> 2
+        require(len(row) == 11 and row[:6] == [n, i // 8, visible, dense, copy, n if dense else 256],
+                "Wrong heap sample order or work count")
+        key = "-".join(("visible" if visible else "staging", "dense" if dense else "sparse",
+                        "copy" if copy else "direct"))
+        values = row[6:]
+        require(0 < sum(values) <= 90 * hz, "Invalid heap clock")
+        groups.setdefault(key, []).append(values + [sum(values[:2]), sum(values)])
+
+    def us(ticks):
+        return round(ticks * 1e6 / hz, 2)
+
+    metrics = ("create", "first", "rewrite", "opposite", "release", "createAndFirst", "total")
+    result = {}
+    for key, samples in groups.items():
+        result[key] = {name: dict(roundZeroUs=us(column[0]), medianUs=us(median(column[1:])),
+                                  maxUs=us(max(column[1:])))
+                       for name, column in zip(metrics, zip(*samples))}
+    return dict(size=n, hz=hz, checkedWords=256, measuredRounds=5, groups=result)
+
+
+def run_heaps(case, work, identity, env, exe):
+    results = []
+    opts = dict(env)
+    opts.pop("DXMT_LAB_TIMING", None)
+    opts.pop("DXMT_LAB_HITCHES", None)
+    if case == "heaps-tracked":
+        opts.update(DXMT_LAB_TEXTURE_LEAD="1", DXMT_LAB_BUFFER_GROUPS="1")
+    for n in (65536, 1000000):
+        check_prefix(work, identity, env)
+        log = work / f"{case}-{n}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name, str(n)], work / "Prefix/drive_c", opts, log, 90)
+        result = evaluate_heaps(log.read_text(errors="replace"), n)
+        results.append(result)
+        for key, metrics in result["groups"].items():
+            values = [metrics[name]["medianUs"] for name in ("create", "first", "rewrite", "opposite", "release", "total")]
+            print(case, n, key, "median us (create first rewrite opposite release total)", *values, flush=True)
+    return results
+
+
 def run_views(case, work, identity, env, exe):
     from statistics import median
 
@@ -1104,6 +1165,9 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case in HEAP_CASES:
+                results[case] = run_heaps(case, work, identity, env, programs[case])
+                continue
             if case in BIND_CASES:
                 results[case] = run_bindings(case, work, identity, env, programs[case], report)
                 print(results[case], flush=True)
