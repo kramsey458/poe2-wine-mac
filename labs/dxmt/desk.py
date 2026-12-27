@@ -165,7 +165,8 @@ def selected_filter(path):
     return selected_setting(path, FILTERS, "Unknown picture filter. Choose F to reset it.")
 
 
-def verify_or_play(item, start=False, timing="standard", shaders="off", image_filter="original"):
+def verify_or_play(item, start=False, timing="standard", shaders="off", image_filter="original", passes=False,
+                   early_handoff=False):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
     need(timing in TIMING, "Choose a listed frame timing.")
@@ -176,6 +177,10 @@ def verify_or_play(item, start=False, timing="standard", shaders="off", image_fi
         extra += ["--shaders", shaders]
     if image_filter != "original":
         extra += ["--filter", image_filter]
+    if passes:
+        extra += ["--passes"]
+    if early_handoff:
+        extra += ["--early-handoff"]
     call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"], *extra)
 
 
@@ -299,7 +304,7 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "check", "timing", "shaders", "filter"):
+        if args.action in ("start", "capture", "check", "timing", "shaders", "filter"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
@@ -325,8 +330,11 @@ def perform(folder, args):
                 durable(folder)
                 print("Saved picture filter for this renderer and profile.", args.mode.capitalize())
                 return
-            return verify_or_play(slots[0], args.action == "start", selected_timing(pref),
-                                  selected_shaders(shader_pref), selected_filter(filter_pref))
+            # A capture lasts for one launch and is never saved as a preference.
+            capture = args.action == "capture"
+            return verify_or_play(slots[0], capture or args.action == "start", selected_timing(pref),
+                                  selected_shaders(shader_pref), selected_filter(filter_pref), capture,
+                                  capture and args.early_handoff)
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -481,6 +489,9 @@ def main():
     refresh.add_argument("--inputs", type=Path, required=True)
     for name in ("check", "start", "previous", "restore", "original", "recover"):
         actions.add_parser(name)
+    capture = actions.add_parser("capture", allow_abbrev=False,
+                                 help="Start once and record numeric GPU pass costs. See Capture.md")
+    capture.add_argument("--early-handoff", action="store_true", help="Also pass play.py --early-handoff for this launch")
     image = actions.add_parser("filter", allow_abbrev=False, help="Set the grid 76 picture filter")
     image.add_argument("mode", choices=FILTERS)
     shaders = actions.add_parser("shaders", allow_abbrev=False, help="Set the current profile's shader mode")

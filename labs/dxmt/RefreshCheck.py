@@ -207,6 +207,9 @@ class Refresh(unittest.TestCase):
     def test_refresh_024_then_restore(self):
         self.refresh_previous("4eb1f56f129e3a06a1eac18735014813686f4c007f0647b20713ef992e7a5d64")
 
+    def test_refresh_before_pass_capture_then_restore(self):
+        self.refresh_previous("917029294b4dc51dfce3595f0818bafa45e75e7c942c747da258b84a8d3b386f")
+
     def refresh_previous(self, inputs):
         previous = dict(OLD, inputs=inputs)
         key = u.sha(p.encode(previous))

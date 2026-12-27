@@ -311,3 +311,9 @@ For the CPU test run `python3 -IB labs/dxmt/tests/check50.py /path/to/patched/sr
 For a CPU measurement with real Metal texture handles on an Apple silicon Mac, run `python3 -IB labs/dxmt/tests/check47.py /path/to/patched/src` from the repository root. The default is the x86-64 process used by this Wine build. Add `--arch arm64` for the native control. The check compares both sides of the patch on fresh Metal descriptors. It binds depth and stencil, varies the color mask, and deliberately changes one native default to exercise the fallback.
 
 Each timing measures descriptor creation, population and release. It excludes command encoding and GPU execution. The output shows the original and revised medians in nanoseconds across 12 paired runs, with each pair in alternating order. For Windows-side output checks use the source-built Wine probes above with `--case clears --case tiles --case color-copy --case lead-heaps --case lead-overlap`.
+
+## Pass recorder
+
+With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src` on an Apple silicon Mac. It calls the patched Metal bridge directly with an invented scene of 125 passes and compares every recorded number with what the scene asked for. It also covers lost display callbacks, full storage, a stopped writer, a command buffer that never runs and a killed process. Add `--arch arm64` for the native control, `--measure 6` for the cost of recording, or `--calls` for the cost of single recorder calls. `--measure` opens a small window that takes no input.
+
+`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. See [Record what a fight costs](Capture.md).

@@ -43,6 +43,10 @@ A direct draw that stays on the same Metal buffer can now update just the offset
 
 A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-payloads.patch) avoids initializing a full CPU record for each empty slot. This helps programs that reserve large tables before they fill them. See the [offscreen timings and tradeoffs](../../docs/Performance.md#allocating-large-descriptor-heaps).
 
+## Finding what slows a fight down
+
+[Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a fight](Capture.md).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

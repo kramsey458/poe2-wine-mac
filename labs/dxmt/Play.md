@@ -111,6 +111,10 @@ The split covers only the observed queue. It cannot establish that the GPU was i
 
 With `--lag-change`, a positive change means the picture waited longer after GPU completion than the previous visible frame did. Both endpoints come from the same interval, even when the log skips ordinary frames. The reader omits this comparison when it cannot trust the sequence. Physical input delay requires a separate measurement.
 
+## Which passes grow in combat
+
+Add `--passes` to one `play` command to record every frame interval and a sample of GPU pass costs in the profile's `Logs` folder. It lasts for that launch only. [Record what a fight costs](Capture.md) has the full steps and explains the report.
+
 ## Offline checks
 
 ```sh

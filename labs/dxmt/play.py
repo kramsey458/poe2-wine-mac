@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -204,7 +206,10 @@ def display_ok():
 
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
-                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False):
+                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
+                passes=None):
+    require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
+            "Pass capture requires a game launch and a local file.")
     require(isinstance(ready_batches, bool) and (game or not ready_batches),
             "Completion batches require a game launch.")
     require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
@@ -243,6 +248,9 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["POE_WINE_READ_TICKETS"] = "1"
         if hitches:
             env["DXMT_LAB_HITCHES"] = "1"
+        if passes:
+            # Every displayed frame and its passes share one present ticket.
+            env.update(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES=str(passes))
         if scaled:
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
@@ -360,6 +368,15 @@ def locked(root):
         yield
 
 
+def capture_file(root):
+    # A new name for each launch. The recorder refuses to replace a file.
+    logs = directory(root / "Logs")
+    require(shutil.disk_usage(logs).free >= 4 << 30, "Free at least 4 GiB for a pass capture.")
+    path = logs / time.strftime("Passes-%Y%m%d-%H%M%S.bin")
+    require(not os.path.lexists(path), "Wait a second before recording again.")
+    return path
+
+
 def launch(args, account):
     root = probe.local(args.profile)
     with locked(root):
@@ -380,18 +397,20 @@ def launch(args, account):
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
+        passes = capture_file(root) if getattr(args, "passes", False) else None
         require(not ready_batches or data["wine"]["tree"] == receipt.LAB_GRID_TREE,
                 "Completion batches require a new grid Wine build and a separate profile.")
         require(not read_tickets or data["wine"]["tree"] in receipt.TICKET_TREES,
                 "Read tickets require a new grid Wine build and a separate profile.")
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
-                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches)
+                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches, passes=passes)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
                   f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
-                  f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. No launch.")
+                  f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. "
+                  f"Pass capture {'on' if passes else 'off'}. No launch.")
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -404,6 +423,8 @@ def launch(args, account):
             child = subprocess.run([env["WINELOADER"], exe], cwd=game, env=env,
                                    stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait_idle(root, env, None)  # Include a patcher handoff under this prefix.
+        if passes:
+            print("Pass capture", passes if passes.is_file() else "was not written. See Logs/Game.log.", flush=True)
         require(child.returncode == 0, "Client exited with an error. Inspect the private Logs/Game.log.")
 
 
@@ -429,6 +450,8 @@ def main():
                            help="Skip empty read notifications on the new grid engine")
             p.add_argument("--hitches", action="store_true",
                            help="Record sparse frame timing counters in the private game log")
+            p.add_argument("--passes", action="store_true",
+                           help="Record every frame interval and sampled GPU pass costs for this launch")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
                            help="Optional grid 76 picture filter")
             p.add_argument("--shaders", choices=SHADERS, default="off",

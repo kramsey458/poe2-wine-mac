@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+"""Explain which render passes grow between a quiet scene and a fight.
+
+Reads the numeric file written by DXMT_LAB_PASSES, or the older LABPASS text.
+GPU time that several passes share is divided equally between them, so the
+passes of a frame add up to the time in which any of them ran.
+"""
+import argparse
+from collections import Counter, defaultdict, namedtuple
+import json
+import math
+import mmap
+from pathlib import Path
+import re
+import statistics
+import struct
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+FILE = struct.Struct("<8s10I3Q")
+HEAD = struct.Struct("<2I12Q18I")
+BUFFER = struct.Struct("<4Q2I")
+ROW = struct.Struct("<4B2H4B2I10H6IQ2I4Q")
+PSO = struct.Struct("<2H5I")
+COPY = struct.Struct("<5H2BIQ")
+MAGIC, VERSION, FRAME = b"LABPASS2", 1, 0x46534150
+HINTS = re.compile(rb"LABHINTS presents=(\d+) discards=(\d+) aliases=(\d+)")
+KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR = [1 << i for i in range(10)]
+RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
+WHOLE, COPY_SOURCE, COPY_TARGET, SOURCE_PLACED, TARGET_PLACED = [1 << i for i in range(5)]
+PACKED = 92 # R11G11B10_FLOAT
+HELD_MS = 4.5
+KINDS = ("render", "compute", "blit")
+NAMES = {10: "R8", 20: "R16", 25: "R16F", 30: "RG8", 53: "R32", 55: "R32F", 60: "RG16", 65: "RG16F", 70: "RGBA8",
+         71: "RGBA8s", 80: "BGRA8", 81: "BGRA8s", 90: "RGB10A2", 92: "RG11B10F", 93: "RGB9E5", 105: "RG32F",
+         110: "RGBA16", 115: "RGBA16F", 125: "RGBA32F", 250: "D16", 252: "D32F", 253: "S8", 255: "D24S8", 260: "D32FS8"}
+HEAD_NAMES = ("magic bytes ticket begin request shown first last busy others encode commit vertices lost renders computes "
+              "blits draws indirect dispatches instances buffers rows psos missed_rows missed_psos untimed flags "
+              "copies missed_copies waits early")
+Head = namedtuple("Head", HEAD_NAMES)
+Pass = namedtuple("Pass", "kind queue buffer width height samples layers flags load store formats draws indirect switches "
+                          "blended depth_writes instances vertices shaders pipelines times placed", defaults=(0,))
+Copy = namedtuple("Copy", "row width height source target flags level count pixels")
+
+
+def mix(h):
+    mask = (1 << 64) - 1
+    h = (h ^ h >> 33) * 0xff51afd7ed558ccd & mask
+    h = (h ^ h >> 33) * 0xc4ceb9fe1a85ec53 & mask
+    return h ^ h >> 33
+
+
+class Frame:
+    """One present. Pass details are decoded only when someone asks."""
+
+    def __init__(self, head, source=None, offset=0, rows=None, psos=None):
+        self.head, self.source, self.offset, self._rows, self._psos = head, source, offset, rows, psos
+
+    @property
+    def kept(self):
+        return bool(self.head.flags & KEPT)
+
+    def buffers(self):
+        return [] if self.source is None else [
+            BUFFER.unpack_from(self.source, self.offset + HEAD.size + i * BUFFER.size) for i in range(self.head.buffers)]
+
+    def rows(self):
+        if self._rows is not None:
+            return self._rows
+        at, out = self.offset + HEAD.size + self.head.buffers * BUFFER.size, []
+        for i in range(self.head.rows):
+            r = ROW.unpack_from(self.source, at + i * ROW.size)
+            out.append(Pass(r[0], r[1], r[2], r[4], r[5], r[6], r[7], r[8], r[10], r[11], r[12:22], r[22], r[23], r[24],
+                            r[25], r[26], r[27], r[28], r[29], r[30], r[31:35], r[9]))
+        return out
+
+    def psos(self):
+        """(row, state, pixel or compute shader, pipeline, draws, instances, vertices)"""
+        if self._psos is not None:
+            return self._psos
+        at = self.offset + HEAD.size + self.head.buffers * BUFFER.size + self.head.rows * ROW.size
+        return [PSO.unpack_from(self.source, at + i * PSO.size) for i in range(self.head.psos)]
+
+    def copies(self):
+        """Copies with a render target on either side."""
+        if self.source is None:
+            return []
+        h = self.head
+        at = self.offset + HEAD.size + h.buffers * BUFFER.size + h.rows * ROW.size + h.psos * PSO.size
+        return [Copy(*COPY.unpack_from(self.source, at + i * COPY.size)) for i in range(h.copies)]
+
+
+class Capture:
+    def __init__(self, frames, every, slow_us, block=0, legacy=False, torn=0, limit=0, opened=0, wall=0):
+        self.frames, self.every, self.slow_us, self.block = frames, every, slow_us, block
+        self.legacy, self.torn, self.limit, self.opened, self.wall = legacy, torn, limit, opened, wall
+
+    def clock(self, at):
+        """Local time of day for a recorder time, if the file knows it."""
+        return time.strftime("%H:%M:%S", time.localtime(self.wall + (at - self.opened) / 1e9)) if self.wall else None
+
+
+def read_binary(data):
+    size = len(data)
+    if size < FILE.size:
+        raise ValueError("The capture is shorter than its header.")
+    magic, version, head, buffer, row, pso, copy, every, slow, block, _, limit, opened, wall = FILE.unpack_from(data)
+    if magic != MAGIC or version != VERSION or (head, buffer, row, pso, copy) != (HEAD.size, BUFFER.size, ROW.size, PSO.size, COPY.size):
+        raise ValueError("Not a pass capture of this version.")
+    if not every or every > 100000:
+        raise ValueError("Invalid sampling rule.")
+    frames, at, prior = [], FILE.size, 0
+    while at + HEAD.size <= size:
+        h = Head(*HEAD.unpack_from(data, at))
+        want = HEAD.size + h.buffers * BUFFER.size + h.rows * ROW.size + h.psos * PSO.size + h.copies * COPY.size
+        if h.magic != FRAME or h.bytes != want or h.ticket <= prior or h.buffers > 128 or h.rows > 1024 or h.psos > 4096 or h.copies > 256:
+            raise ValueError(f"Damaged frame record at byte {at}.")
+        if at + want > size:
+            break  # The process ended during this write.
+        frames.append(Frame(h, data, at))
+        at, prior = at + want, h.ticket
+    return Capture(frames, every, slow, block, torn=size - at, limit=limit, opened=opened, wall=wall)
+
+
+def read_text(data):
+    """LABPASS, LABCOMPUTE and LABPSO rows of the older sampled traces."""
+    groups, shaders = defaultdict(dict), {}
+    bad = 0
+    for line in bytes(data).splitlines():
+        f = line.split()
+        if not f or f[0] not in (b"LABPASS", b"LABCOMPUTE", b"LABPSO"):
+            continue
+        try:
+            if f[0] == b"LABPSO":
+                shaders[tuple(map(int, f[1:4]))] = [int(v, 16) for v in f[4:]]
+                continue
+            v = list(map(int, f[1:]))
+        except ValueError:
+            bad += 1
+            continue
+        if f[0] == b"LABPASS" and len(v) == 19:
+            frame, serial, ordinal, w, h, colors, depth, fmt, load, store, _, _, _, draws, changes = v[:15]
+            formats = ((fmt,) if colors else (0,)) + (0,) * 7 + (depth, 0)
+            row = Pass(0, 0, serial, w, h, 1, colors, 0, load, store, formats, draws, 0, changes, 0, 0, 0, 0, 0, 0, tuple(v[15:]))
+            groups[frame].setdefault(("r", serial, ordinal), row)
+        elif f[0] == b"LABCOMPUTE" and len(v) == 11:
+            frame, serial, ordinal, _, draws, changes, indirect, _, threads, start, end = v
+            groups[frame].setdefault(("c", serial, ordinal), Pass(
+                1, 0, serial, 0, 0, 0, 0, 0, 0, 0, (0,) * 10, draws, indirect, changes, 0, 0, 0, threads, 0, 0, (0, 0, start, end)))
+        else:
+            bad += 1
+    frames = []
+    for number in sorted(groups):
+        rows, psos = [], []
+        for (tag, serial, ordinal), row in sorted(groups[number].items(), key=lambda x: x[1].times[2]):
+            counts = Counter(shaders.get((number, serial, ordinal), ()) if tag == "r" else ())
+            ids = sum(mix(i + 1) & 0xffffffff for i in counts) & 0xffffffff
+            psos += [(len(rows), 0, i, i, n, 0, 0) for i, n in counts.items()]
+            rows.append(row._replace(shaders=ids, pipelines=len(counts)))
+        spans = [s for r in rows for s in stages(r)]
+        first, last = min(s[0] for s in spans), max(s[1] for s in spans)
+        head = Head(FRAME, 0, number, first, first, 0, first, last, union(spans), 0, 0, 0, 0, 0,
+                    sum(r.kind == 0 for r in rows), sum(r.kind == 1 for r in rows), 0,
+                    sum(r.draws for r in rows if not r.kind), sum(r.indirect for r in rows if not r.kind),
+                    sum(r.draws for r in rows if r.kind), 0, 0, len(rows), len(psos), 0, 0, 0, KEPT | NO_DISPLAY, 0, 0, 0, 0)
+        frames.append(Frame(head, rows=rows, psos=psos))
+    if not frames:
+        raise ValueError("No pass records found.")
+    return Capture(frames, 1, 0, legacy=True, torn=bad)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        try:
+            data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        except ValueError:
+            raise ValueError("The capture is empty.")
+    return read_binary(data) if data[:8] == MAGIC else read_text(data[:])
+
+
+def stages(row):
+    a, b, c, d = row.times
+    return [(s, e) for s, e in ((a, b), (c, d)) if s and e > s]
+
+
+def union(spans):
+    total = end = 0
+    for s, e in sorted(spans):
+        if e > end:
+            total += e - max(s, end)
+            end = e
+    return total
+
+
+def shares(rows, queue=None):
+    """Nanoseconds of GPU time per pass. Simultaneous stages split each moment equally."""
+    events = []
+    for i, r in enumerate(rows):
+        if queue is None or r.queue == queue:
+            for s, e in stages(r):
+                events += [(s, 1, i), (e, 0, i)]
+    events.sort()
+    out, active, prior = [0.0] * len(rows), [], 0
+    for at, begins, i in events:
+        if active and at > prior:
+            part = (at - prior) / len(active)
+            for k in active:
+                out[k] += part
+        prior = at
+        active.append(i) if begins else active.remove(i)
+    return out
+
+
+def shape(row):
+    """What identifies a pass apart from its size and shaders."""
+    return (row.kind, row.samples, row.layers if row.layers > 1 else 0, row.formats, row.load, row.store,
+            row.flags & (RESOLVE | SMALL_TILES))
+
+
+class Signatures:
+    """Names passes by what they are, never by their position.
+
+    Two sizes count as one pass if they never share a frame and have the same
+    proportions: a changed render resolution. Compute and screen passes also
+    carry their shaders, unless that exact set is rare.
+    """
+
+    def __init__(self, frames):
+        frames, often = list(frames), Counter()
+        for rows in frames:
+            often.update({(shape(r), r.shaders) for r in rows if self.single(r)})
+        self.common = {k for k, n in often.items() if 4 * n >= len(frames)}
+        seen, together = defaultdict(set), defaultdict(set)
+        for rows in frames:
+            here = defaultdict(set)
+            for r in rows:
+                if r.kind == 0:
+                    here[self.base(r)].add((r.width, r.height))
+            for key, sizes in here.items():
+                seen[key] |= sizes
+                for a in sizes:
+                    together[key, a] |= sizes - {a}
+
+        def ratio(a, b):
+            return round(50 * math.log(b[0] / a[0]))
+
+        def alike(key, a, b): # a is the larger one
+            return (b not in together[key, a] and 4 * b[0] * b[1] >= a[0] * a[1] and
+                    abs(b[0] * a[1] - a[0] * b[1]) <= max(b[0] * a[1] / 100, 1.5 * max(a + b)))
+        # A new resolution moves most passes by one ratio. Steps inside a
+        # downsampling chain have other ratios and must not be paired up.
+        ordered = {k: sorted(v, key=lambda s: (-s[0] * s[1], s)) for k, v in seen.items()}
+        votes = defaultdict(set)
+        for key, sizes in ordered.items():
+            for i, a in enumerate(sizes):
+                for b in sizes[i + 1:]:
+                    if alike(key, a, b):
+                        votes[ratio(a, b)].add(key)
+        near = {r: len(set().union(*(votes.get(r + d, ()) for d in (-1, 0, 1)))) for r in votes}
+        near[0] = len(ordered)
+        least = max((n for r, n in near.items() if r), default=0) / 2
+        self.name = {}
+        for key, sizes in ordered.items():
+            groups = []
+            for size in sizes:
+                fits = [(near.get(ratio(g[0], size), 0), -i, g) for i, g in enumerate(groups) if all(alike(key, a, size) for a in g)]
+                votes_, _, group = max(fits, default=(0, 0, None))
+                if group and votes_ >= least:
+                    group.append(size)
+                else:
+                    groups.append([size])
+            for g in groups:
+                self.name.update({(key, size): g[0] for size in g})
+
+    @staticmethod
+    def single(row):
+        return row.shaders and (row.kind == 1 or (row.kind == 0 and row.draws <= 2 and not row.formats[8]))
+
+    def base(self, row):
+        s = shape(row)
+        return s + (row.shaders if self.single(row) and (s, row.shaders) in self.common else 0,)
+
+    def key(self, row):
+        s = self.base(row)
+        return s + (self.name.get((s, (row.width, row.height)), (row.width, row.height)) if row.kind == 0 else (0, 0),)
+
+
+def label(key):
+    kind, samples, layers, formats, load, store, flags, shader, size = key
+    if kind:
+        return KINDS[kind] + (f" #{shader:08x}" if shader else "")
+    colors = "+".join(NAMES.get(f, str(f)) for f in formats[:8] if f)
+    depth = NAMES.get(formats[8] or formats[9], str(formats[8] or formats[9])) if formats[8] or formats[9] else ""
+    actions = "".join("dlc?"[load >> 2 * i & 3] for i in range(10) if formats[i])
+    text = f"{size[0]}x{size[1]} {'/'.join(x for x in (colors, depth) if x)} {actions}"
+    return (text + (f" x{samples}" if samples > 1 else "") + (f" layers{layers}" if layers else "") +
+            (" resolve" if flags & RESOLVE else "") + (f" #{shader:08x}" if shader else ""))
+
+
+Totals = namedtuple("Totals", "passes pixels draws time")
+
+
+def tally(frame, names):
+    """Pass groups of one frame, on the queue that presents."""
+    rows = frame.rows()
+    main = Counter(r.queue for r in rows).most_common(1)[0][0] if rows else 0
+    out = defaultdict(lambda: [0, 0, 0, 0.0])
+    for r, t in zip(rows, shares(rows, main)):
+        if r.queue == main:
+            v = out[names.key(r)]
+            v[0] += 1
+            v[1] += max(r.width * r.height * max(r.samples, 1), 1)
+            v[2] += max(r.draws, 1)
+            v[3] += t / 1e6
+    return {k: Totals(*v) for k, v in out.items()}
+
+
+def split(a, b):
+    """Exact split of b.time - a.time into passes, pixels a pass, draws a pass and cost per drawn pixel."""
+    if not a.time or not b.time or not a.passes or not b.passes:
+        return (b.time - a.time, 0.0, 0.0, 0.0)
+
+    def factors(v):
+        return (v.passes, v.pixels / v.passes, v.draws / v.passes, v.time * v.passes / (v.pixels * v.draws))
+    ratio = math.log(b.time / a.time)
+    scale = (b.time - a.time) / ratio if abs(ratio) > 1e-12 else a.time
+    return tuple(scale * math.log(y / x) for x, y in zip(factors(a), factors(b)))
+
+
+def blocks(values, parts=8):
+    n = min(parts, len(values))
+    return [statistics.fmean(values[i * len(values) // n:(i + 1) * len(values) // n]) for i in range(n)]
+
+
+def spread(values):
+    """Standard error of the mean from consecutive blocks, since neighbouring frames are alike."""
+    b = blocks(values)
+    return statistics.stdev(b) / math.sqrt(len(b)) if len(b) > 1 else math.inf
+
+
+def compare(before, after):
+    """Growth per pass group between two lists of frames, largest first."""
+    rows = {id(f): f.rows() for f in before + after}
+    names = Signatures(rows.values())
+    del rows
+    sides = [[tally(f, names) for f in frames] for frames in (before, after)]
+    zero, out = Totals(0, 0, 0, 0.0), []
+    for key in {k for side in sides for t in side for k in t}:
+        mean, series = [], []
+        for side in sides:
+            picked = [t.get(key, zero) for t in side]
+            mean.append(Totals(*(sum(v[i] for v in picked) / len(side) for i in range(4))))
+            series.append([v.time for v in picked])
+        a, b = mean
+        passes, pixels, draws, cost = split(a, b)
+        out.append(dict(key=key, name=label(key), before=a._asdict(), after=b._asdict(), growth_ms=b.time - a.time,
+                        error_ms=math.hypot(*(spread(s) for s in series)), more_passes_ms=passes, more_pixels_ms=pixels,
+                        more_draws_ms=draws, cost_per_draw_ms=cost))
+    out.sort(key=lambda r: -r["growth_ms"])
+    return out
+
+
+def pipelines(before, after):
+    """Mean draws a frame by pixel or compute shader. Counts only: Metal cannot time a draw on this GPU."""
+    sides = []
+    for frames in (before, after):
+        total = defaultdict(lambda: [0, 0, 0])
+        for f in frames:
+            rows = f.rows()
+            for row, state, shader, _, draws, _, vertices in f.psos():
+                v = total[KINDS[rows[row].kind], shader]
+                v[0] += draws / len(frames)
+                v[1] += vertices / len(frames)
+                v[2] |= state & 0xff
+        sides.append(total)
+    a, b = sides
+    order = sorted(set(a) | set(b), key=lambda k: a[k][0] - b[k][0])
+    return [dict(kind=k[0], shader=f"{k[1]:08x}", before=a[k][0], after=b[k][0], vertices_before=a[k][1],
+                 vertices_after=b[k][1], blended=bool(a[k][2] or b[k][2])) for k in order]
+
+
+def targets(frames):
+    """Attachment uses a frame by format, and how many of them live in a heap (a placed resource)."""
+    out = defaultdict(lambda: [0, 0, 0])
+    for f in frames:
+        for r in f.rows():
+            for i, fmt in enumerate(r.formats[:9]):
+                if fmt:
+                    v = out[fmt]
+                    v[0] += 1
+                    v[1] += bool(r.placed >> i & 1 if i < 8 else r.flags & DEPTH_PLACED)
+                    v[2] += r.width * r.height
+    n = len(frames)
+    return [dict(format=NAMES.get(k, str(k)), uses=v[0] / n, placed=v[1] / n, committed=(v[0] - v[1]) / n, megapixels=v[2] / n / 1e6)
+            for k, v in sorted(out.items(), key=lambda x: (x[0] != PACKED, -x[1][2]))]
+
+
+def copies(frames):
+    """Copies a frame that touch a render target. Those with R11G11B10_FLOAT come first."""
+    out = defaultdict(lambda: [0, 0, set()])
+    for f in frames:
+        for c in f.copies():
+            v = out[c.source, c.target, c.width, c.height, c.flags]
+            v[0] += c.count
+            v[1] += c.pixels
+            v[2].add(f.head.ticket)
+    side = lambda fmt, target, placed: "buffer" if not fmt else NAMES.get(fmt, str(fmt)) + (
+        "" if not target else " placed" if placed else " committed")
+    return [dict(source=side(k[0], k[4] & COPY_SOURCE, k[4] & SOURCE_PLACED), target=side(k[1], k[4] & COPY_TARGET, k[4] & TARGET_PLACED),
+                 other="buffer" if not k[0] or not k[1] else "same format" if k[0] == k[1] else "other format",
+                 width=k[2], height=k[3], whole=bool(k[4] & WHOLE), packed=PACKED in k[:2], per_frame=v[0] / len(frames),
+                 megapixels=v[1] / len(frames) / 1e6, share_of_frames=len(v[2]) / len(frames))
+            for k, v in sorted(out.items(), key=lambda x: (PACKED not in x[0][:2], -x[1][1]))]
+
+
+def hints(path):
+    """[(presents, discards, aliasing barriers)] so far, from the last launch in the log."""
+    out = []
+    with open(path, "rb") as f:
+        for line in f:
+            m = HINTS.search(line)
+            if m:
+                row = tuple(map(int, m.groups()))
+                if out and row[0] <= out[-1][0]:
+                    out = []
+                out.append(row)
+    return out
+
+
+def hint_rate(rows, frames):
+    """Calls a present over the logged steps inside a range. One step is 60 presents."""
+    low, high = frames[0].head.ticket, frames[-1].head.ticket
+    inside = [r for r in [(0, 0, 0)] + rows if low - 60 <= r[0] <= high + 60]
+    if len(inside) < 2:
+        return None
+    a, b = inside[0], inside[-1]
+    return dict(presents=b[0] - a[0], discards=(b[1] - a[1]) / (b[0] - a[0]), aliases=(b[2] - a[2]) / (b[0] - a[0]))
+
+
+def quantile(ordered, q):
+    return ordered[max(0, math.ceil(q * len(ordered)) - 1)] if ordered else None
+
+
+def intervals(frames):
+    """Display intervals between consecutive tickets that both have a known display result."""
+    gaps, prior, whole = [], None, True
+    ticket = None
+    for f in frames:
+        h = f.head
+        if ticket is not None and h.ticket != ticket + 1:
+            whole = False
+        ticket = h.ticket
+        if h.flags & DROPPED:
+            continue  # Reported as never displayed. The next interval really is that long.
+        if not h.shown:
+            whole = False
+            continue
+        if prior is not None and whole and h.shown > prior:
+            gaps.append((h.shown - prior, h.ticket))
+        prior, whole = h.shown, True
+    shown = [f.head.shown for f in frames if f.head.shown]
+    span = max(shown) - min(shown) if len(shown) > 1 else 0
+    ordered, seen = sorted(g for g, _ in gaps), sum(g for g, _ in gaps)
+    ms = {k: (quantile(ordered, q) or 0) / 1e6 for k, q in (("median", .5), ("p95", .95), ("p99", .99), ("max", 1))}
+    return dict(count=len(gaps), **{k + "_ms": v for k, v in ms.items()},
+                **{f"over_{k}_ms": sum(g > k * 1000000 for g in ordered) for k in (25, 50, 100)},
+                excess_over_20_ms_per_minute=sum(max(0, g - 20000000) for g in ordered) / 1e6 / (seen / 6e10) if seen else None,
+                observed_s=seen / 1e9, span_s=span / 1e9, coverage=seen / span if span else 0.0)
+
+
+def delivery(frames):
+    """From the end of a frame's GPU work until it is on the display, in ms.
+
+    HELD_MS separates the two modes of tests/handoff.mm: there nearly every frame
+    that macOS held for its compositor took longer, and the others did not. Pacing
+    to the display also exceeds it, so one recording alone proves nothing.
+    """
+    v = sorted((f.head.shown - f.head.last) / 1e6 for f in frames if f.head.shown and f.head.last)
+    return dict(frames=len(v), **{f"p{q}_ms": quantile(v, q / 100) for q in (10, 50, 90)},
+                held_share=sum(x > HELD_MS for x in v) / len(v) if v else None)
+
+
+def losses(capture):
+    f = capture.frames
+    first, last = f[0].head.ticket, f[-1].head.ticket
+    count = Counter()
+    for x in f:
+        for name, bit in (("no_store", NO_STORE), ("overflow", OVERFLOW), ("over_limit", LIMIT), ("no_display_result", NO_DISPLAY),
+                          ("not_displayed", DROPPED), ("unfinished", UNFINISHED), ("gpu_error", GPU_ERROR), ("paused", PAUSED)):
+            count[name] += bool(x.head.flags & bit)
+    due = [x for x in f if x.head.ticket % capture.every == 0 and not x.head.flags & PAUSED]
+    span = last - first + 1
+    return dict(presents=span, written=len(f), missing=0 if capture.legacy else span - len(f), counted_lost=f[-1].head.lost,
+                frames_with_passes=sum(x.kept for x in f), slow=sum(bool(x.head.flags & SLOW) for x in f),
+                sampled_due=len(due), sampled_kept=sum(x.kept for x in due),
+                missed_passes=sum(x.head.missed_rows for x in f), untimed_passes=sum(x.head.untimed for x in f),
+                passes=sum(x.head.rows for x in f), missed_copies=sum(x.head.missed_copies for x in f), torn_bytes=capture.torn, **count)
+
+
+def busy_check(frames):
+    """Share of the command buffer time in which some recorded pass ran."""
+    out = []
+    for f in frames:
+        rows = f.rows()
+        main = Counter(r.queue for r in rows).most_common(1)[0][0]
+        if f.head.busy:
+            out.append(union([s for r in rows if r.queue == main for s in stages(r)]) / f.head.busy)
+    return statistics.median(out) if out else None
+
+
+def pick(capture, text):
+    """'20:60' is seconds after the first present, 't500:t900' tickets, '21:05:10-21:06:40' local time."""
+    if "-" in text:
+        if not capture.wall:
+            raise ValueError("This capture has no local time.")
+        low, high = ((t.tm_hour * 60 + t.tm_min) * 60 + t.tm_sec for t in (time.strptime(v, "%H:%M:%S") for v in text.split("-", 1)))
+        day = lambda f: ((t := time.localtime(capture.wall + (f.head.request - capture.opened) / 1e9)).tm_hour * 60 + t.tm_min) * 60 + t.tm_sec
+        return [f for f in capture.frames if (low <= day(f) < high if low < high else not high <= day(f) < low)]
+    a, _, b = text.partition(":")
+    ticket = a.startswith("t") or b.startswith("t")
+    low, high = [float(v.lstrip("t")) if v else d for v, d in ((a, 0), (b, math.inf))]
+    start = capture.frames[0].head.request
+    if not low < high:
+        raise ValueError(f"Invalid range {text}.")
+    return [f for f in capture.frames if low <= (f.head.ticket if ticket else (f.head.request - start) / 1e9) < high]
+
+
+def divide(capture):
+    """Quietest and busiest seconds of actual scenes. A stated range is better."""
+    usable = [f for f in capture.frames if f.head.busy and f.head.draws]
+    typical = statistics.median(f.head.draws for f in usable) if usable else 0
+    seconds = defaultdict(list)
+    for f in usable:
+        if f.head.draws * 2 >= typical:
+            seconds[f.head.request // 1000000000].append(f)
+    order = sorted((statistics.median(f.head.busy for f in v), k) for k, v in seconds.items() if len(v) >= 5)
+    if len(order) < 8:
+        raise ValueError("Too short to separate quiet from busy. Give --quiet and --combat.")
+    n = max(2, len(order) * 3 // 10)
+    chosen = [sorted(k for _, k in part) for part in (order[:n], order[-n:])]
+    return [[f for k in part for f in seconds[k]] for part in chosen]
+
+
+def sampled(capture, frames, cap):
+    """Frames taken by count alone. Frames kept for being slow would bias a mean."""
+    out = [f for f in frames if f.kept and f.head.ticket % capture.every == 0 and not f.head.flags & (OVERFLOW | GPU_ERROR)]
+    return out if len(out) <= cap else [out[i * len(out) // cap] for i in range(cap)]
+
+
+def heaviest(capture, reference, count):
+    ranked = sorted((f for f in capture.frames if f.head.busy), key=lambda f: -f.head.busy)[:count]
+    base = reference and [f.rows() for f in reference]
+    detailed = [f for f in ranked if f.kept]
+    names = Signatures((base or []) + [f.rows() for f in detailed])
+    usual = defaultdict(float)
+    for f in reference or ():
+        for k, v in tally(f, names).items():
+            usual[k] += v.time / len(reference)
+    shown = {b.head.ticket: a.head.shown for a, b in zip(capture.frames, capture.frames[1:])
+             if b.head.ticket == a.head.ticket + 1}
+    out, start = [], capture.frames[0].head.request
+    for f in ranked:
+        h = f.head
+        extra = sorted(((v.time - usual[k], label(k)) for k, v in tally(f, names).items()), reverse=True)[:3] if f.kept else []
+        out.append(dict(ticket=h.ticket, at_s=(h.request - start) / 1e9, gpu_ms=h.busy / 1e6, other_queues_ms=h.others / 1e6,
+                        interval_ms=(h.shown - shown[h.ticket]) / 1e6 if h.shown and shown.get(h.ticket) else None,
+                        after_gpu_ms=(h.shown - h.last) / 1e6 if h.shown and h.last else None,
+                        encode_ms=h.encode / 1e6, passes=h.renders + h.computes, draws=h.draws, detailed=f.kept,
+                        above_reference=[dict(ms=m, name=n) for m, n in extra]))
+    return out
+
+
+def self_check(capture):
+    """In place comparison when the recorder paused itself in alternating blocks."""
+    if not capture.block:
+        return None
+    out = {}
+    for name, paused in (("recording", False), ("paused", True)):
+        part, prior = defaultdict(list), None
+        for f in capture.frames:
+            h, whole = f.head, prior is not None and f.head.ticket == prior.head.ticket + 1
+            if whole and bool(h.flags & PAUSED) == paused and bool(prior.head.flags & PAUSED) == paused:
+                part["gpu_ms"].append(h.busy / 1e6)
+                part["encode_ms"].append(h.encode / 1e6)
+                if h.shown and prior.head.shown:
+                    part["interval_ms"].append((h.shown - prior.head.shown) / 1e6)
+            prior = f
+        out[name] = {k: statistics.median(v) for k, v in part.items()}
+        out[name]["frames"] = len(part["gpu_ms"])
+    return out
+
+
+def cross_check(capture, path):
+    """Compare tickets and display times with the LABHITCH rows of the same run."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))  # python3 -I leaves this folder out
+    import hitches
+    mine = {f.head.ticket: f.head for f in capture.frames}
+    both = differ = only = prior = 0
+    with open(path, "rb") as f:
+        for line in f:
+            m = hitches.ROW.search(line)
+            if not m:
+                continue
+            row = dict(zip(hitches.FIELDS, map(int, m.groups())))
+            if row["n"] <= prior:
+                both = differ = only = 0  # The log keeps earlier launches.
+            prior = row["n"]
+            h = mine.get(row["n"])
+            if h is None or not h.shown:
+                only += 1
+                continue
+            both += 1
+            differ += (abs(h.shown / 1000 - row["show"]) > 2 or
+                       (not row["flags"] & hitches.PARTIAL and abs(h.last / 1000 - row["end"]) > 2))
+    return dict(matched=both, different=differ, only_in_log=only)
+
+
+def legacy_text(capture, out):
+    """Write kept frames as LABPASS rows for the older ledger scripts."""
+    for f in capture.frames:
+        rows, order = f.rows() if f.kept else [], Counter()
+        shaders = defaultdict(list)
+        for row, _, shader, *_ in f.psos() if rows else ():
+            shaders[row].append(shader)
+        for i, r in enumerate(rows):
+            head = (f.head.ticket, r.buffer, order[r.kind, r.buffer])
+            order[r.kind, r.buffer] += 1
+            if r.kind == 1:
+                print("LABCOMPUTE", *head, i, r.draws, r.switches, r.indirect, 0, r.vertices, *r.times[2:], file=out)
+            elif not r.kind:
+                primary = next((k for k in range(10) if r.formats[k]), 0)
+                print("LABPASS", *head, r.width, r.height, sum(map(bool, r.formats[:8])), r.formats[8], r.formats[primary],
+                      r.load >> 2 * primary & 3, r.store >> 3 * primary & 7, 0, 0, 0, r.draws, r.switches, *r.times, file=out)
+                if shaders[i]:
+                    print("LABPSO", *head, *(f"{s:08x}" for s in shaders[i]), file=out)
+
+
+def analyse(capture, quiet=None, combat=None, other=None, log=None, top=20, count=60, cap=1500):
+    if not capture.frames:
+        raise ValueError("The capture has no frames.")
+    later = other or capture
+    result = dict(losses=losses(capture), intervals=intervals(capture.frames) if not capture.legacy else None,
+                  self_check=self_check(capture), rule=dict(every=capture.every, slow_us=capture.slow_us))
+    if log:
+        result["log"] = cross_check(capture, log)
+    silent = hints(log) if log else []
+    if other or quiet or combat:
+        if not other and not (quiet and combat):
+            raise ValueError("Give both --quiet and --combat.")
+        before = pick(capture, quiet) if quiet else capture.frames
+        after = pick(later, combat) if combat else later.frames
+    else:
+        before, after = divide(capture)
+    sides = []
+    for c, frames in ((capture, before), (later, after)):
+        used = sampled(c, frames, cap)
+        if len(used) < 5:
+            raise ValueError("Fewer than five sampled frames in a range.")
+        sides.append(used)
+    named = {}
+    for name, c, frames, used in (("quiet", capture, before, sides[0]), ("combat", later, after, sides[1])):
+        start = c.frames[0].head.request
+        named[name] = dict(presents=len(frames), sampled=len(used), gpu_ms=statistics.fmean(f.head.busy for f in used) / 1e6,
+                           encode_ms=statistics.fmean(f.head.encode for f in used) / 1e6,
+                           passes=statistics.fmean(f.head.renders + f.head.computes for f in used),
+                           draws=statistics.fmean(f.head.draws for f in used), attributed=busy_check(used),
+                           from_s=(frames[0].head.request - start) / 1e9, to_s=(frames[-1].head.request - start) / 1e9,
+                           clock=c.clock(frames[0].head.request) and [c.clock(x.head.request) for x in (frames[0], frames[-1])],
+                           intervals=intervals(frames) if not c.legacy else None)
+        if not c.legacy:  # older rows say nothing about these
+            named[name].update(delivery=delivery(frames), targets=targets(used), copies=copies(used), waits=sum(f.head.waits for f in frames) / len(frames),
+                               early_waits=sum(f.head.early for f in frames),
+                               hints=hint_rate(silent, frames) if c is capture else None)
+    growth = compare(*sides)
+    result.update(named, growth=growth, growth_ms=sum(g["growth_ms"] for g in growth),
+                  shaders=pipelines(*sides)[:top], heaviest=heaviest(later, sides[0], count))
+    return result
+
+
+def number(v, digits=2):
+    return "-" if v is None else f"{v:.{digits}f}"
+
+
+def show(r, top, out):
+    def say(*a):
+        print(*a, file=out)
+    loss = r["losses"]
+    say(f"Presents {loss['presents']}, written {loss['written']}, missing {loss['missing']}, "
+        f"with passes {loss['frames_with_passes']} (slow {loss['slow']}). Sampled {loss['sampled_kept']} of {loss['sampled_due']} due.")
+    bad = {k: loss[k] for k in ("no_store", "overflow", "over_limit", "no_display_result", "unfinished", "gpu_error",
+                                "missed_passes", "missed_copies", "untimed_passes", "torn_bytes") if loss[k]}
+    say("Losses:", ", ".join(f"{k} {v}" for k, v in bad.items()) or "none")
+    if "log" in r:
+        say("Against the interval log: matched {matched}, different {different}, only in the log {only_in_log}".format(**r["log"]))
+
+    def times(name, v):
+        if v and v["count"]:
+            say(f"{name} intervals ms: median {v['median_ms']:.2f}, p95 {v['p95_ms']:.2f}, p99 {v['p99_ms']:.2f}, max {v['max_ms']:.1f}. "
+                f"Over 25/50/100: {v['over_25_ms']}/{v['over_50_ms']}/{v['over_100_ms']} of {v['count']}. "
+                f"Past 20 ms: {v['excess_over_20_ms_per_minute']:.0f} ms a minute. Observed {v['coverage']:.1%} of {v['span_s']:.0f} s.")
+    times("All", r["intervals"])
+    for name in ("quiet", "combat"):
+        s = r[name]
+        say(f"\n{name.capitalize()}: {s['from_s']:.0f}-{s['to_s']:.0f} s{' (' + '-'.join(s['clock']) + ')' if s['clock'] else ''}, {s['presents']} presents, {s['sampled']} sampled. GPU {s['gpu_ms']:.2f} ms, "
+            f"passes {s['passes']:.0f}, draws {s['draws']:.0f}, encode {s['encode_ms']:.2f} ms. "
+            f"Passes cover {number(s['attributed'] and 100 * s['attributed'], 1)}% of GPU time.")
+        times(name.capitalize(), s["intervals"])
+        if "copies" not in s:
+            continue
+        d = s["delivery"]
+        if d["frames"]:
+            say(f"  GPU end to display ms: p10 {d['p10_ms']:.2f}, p50 {d['p50_ms']:.2f}, p90 {d['p90_ms']:.2f}. "
+                f"{d['held_share']:.0%} of {d['frames']} frames past {HELD_MS} ms, which can mean macOS composited them.")
+        packed = [c for c in s["copies"] if c["packed"]]
+        for c in packed[:8] + [c for c in s["copies"] if not c["packed"]][:4]:
+            say(f"  copy {c['source']} to {c['target']} ({c['other']}) {c['width']}x{c['height']}{' whole' if c['whole'] else ''}: "
+                f"{c['per_frame']:.2f} a frame, {c['megapixels']:.2f} MP, in {c['share_of_frames']:.0%} of frames")
+        if not packed:
+            say("  no copy touches an R11G11B10_FLOAT target")
+        say("  targets a frame:", ", ".join(f"{v['format']} {v['uses']:.1f} ({v['placed']:.1f} placed, {v['megapixels']:.1f} MP)" for v in s["targets"][:8]))
+        h = s["hints"]
+        say(f"  fence waits {s['waits']:.2f} a present, {s['early_waits']} before anyone had promised the value. " + (
+            f"DiscardResource {h['discards']:.2f} and aliasing barriers {h['aliases']:.2f} a present." if h else
+            "No DiscardResource or aliasing counts without --log."))
+    if r["self_check"]:
+        for name, v in r["self_check"].items():
+            say(f"Recorder {name}: " + ", ".join(f"{k} {x:.3f}" if k != "frames" else f"{x} frames" for k, x in v.items()))
+    say(f"\nGrowth {r['growth_ms']:+.2f} ms a frame. Mean of sampled frames. +- is one standard error.")
+    say(f"{'ms':>7} {'+-':>5} {'before':>7} {'after':>7} | {'passes':>7} {'pixels':>7} {'draws':>7} {'per draw':>8} | n before>after, draws before>after, pass")
+    for g in r["growth"][:top]:
+        a, b = g["before"], g["after"]
+        say(f"{g['growth_ms']:+7.3f} {min(g['error_ms'], 99):5.2f} {a['time']:7.3f} {b['time']:7.3f} | {g['more_passes_ms']:+7.3f} "
+            f"{g['more_pixels_ms']:+7.3f} {g['more_draws_ms']:+7.3f} {g['cost_per_draw_ms']:+8.3f} | "
+            f"{a['passes']:.1f}>{b['passes']:.1f}, {a['draws']:.0f}>{b['draws']:.0f}, {g['name']}")
+    say("\nShaders with the largest rise in draws a frame (counts, not cost)")
+    for s in r["shaders"][:top]:
+        if s["after"] >= s["before"] + .05:
+            say(f"{s['kind']:>7} {s['shader']} {s['before']:8.1f} > {s['after']:8.1f}{' blended' if s['blended'] else ''}")
+    say(f"\nHeaviest {len(r['heaviest'])} frames, with the passes furthest above the quiet mean")
+    for f in r["heaviest"]:
+        say(f"t{f['ticket']} {f['at_s']:7.1f} s gpu {f['gpu_ms']:6.2f} interval {number(f['interval_ms'])} after GPU {number(f['after_gpu_ms'])} encode {f['encode_ms']:.2f} "
+            f"passes {f['passes']} draws {f['draws']} | " +
+            ("; ".join(f"{x['ms']:+.2f} {x['name']}" for x in f["above_reference"]) or "totals only"))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("capture", type=Path)
+    p.add_argument("--quiet", help="seconds a:b after the first present, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
+    p.add_argument("--combat", help="same form as --quiet")
+    p.add_argument("--other", type=Path, help="read the combat side from a second capture")
+    p.add_argument("--log", type=Path, help="Game.log of the same run, to verify tickets and display times")
+    p.add_argument("--top", type=int, default=20)
+    p.add_argument("--frames", type=int, default=60)
+    p.add_argument("--json", type=Path, help="also write every number to a new file")
+    p.add_argument("--text", type=Path, help="only convert to LABPASS rows in a new file")
+    a = p.parse_args()
+    try:
+        capture = read(a.capture)
+        if a.text:
+            with open(a.text, "x") as f:
+                legacy_text(capture, f)
+            return
+        r = analyse(capture, a.quiet, a.combat, read(a.other) if a.other else None, a.log, a.top, a.frames)
+        show(r, a.top, sys.stdout)
+        if a.json:
+            for g in r["growth"]:
+                del g["key"]
+            with open(a.json, "x") as f:
+                json.dump(r, f, indent=1)
+    except (OSError, ValueError) as e:
+        sys.exit(f"passes.py: {e}")
+
+
+if __name__ == "__main__":
+    main()

@@ -116,6 +116,20 @@ class Recipe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, hitches="all")
 
+    def test_pass_capture_is_opt_in_and_shares_every_ticket(self):
+        keys, path = ("DXMT_LAB_HITCHES", "DXMT_LAB_PASSES"), Path("/trial/Logs/Passes-1.bin")
+        with patch.dict(os.environ, dict.fromkeys((*keys, "DXMT_LAB_PASSES_RULE"), "1")):
+            for grid in (True, False):
+                base = play.environment(Path("trial"), "tester", grid, game=True)
+                self.assertFalse({*keys, "DXMT_LAB_PASSES_RULE"} & base.keys())
+                for hitches in (True, False):
+                    traced = play.environment(Path("trial"), "tester", grid, game=True, hitches=hitches, passes=path)
+                    self.assertEqual([traced.pop(k) for k in keys], ["all", str(path)])
+                    self.assertEqual(traced, base)
+                for options in (dict(passes=path), dict(game=True, passes=True), dict(game=True, passes=Path("near"))):
+                    with self.assertRaises(ValueError):
+                        play.environment(Path("trial"), "tester", grid, **options)
+
     def test_shader_reuse_must_be_enabled_for_the_game_explicitly(self):
         key = "DXMT_LAB_STAGE_CACHE"
         with patch.dict(os.environ, {key: "reuse"}):
@@ -192,7 +206,7 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch"} <= names)
+                         "52-heap-payloads.patch", "58-pass-capture.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):
@@ -360,6 +374,41 @@ class Lifecycle(unittest.TestCase):
         self.args.action = "play"
         play.launch(self.args, ACCOUNT)
         self.assertIn("play", self.events)
+
+    def test_pass_capture_lasts_for_one_launch(self):
+        self.assemble()
+        play.prepare(self.args, ACCOUNT)
+        seen = []
+
+        def environment(*args, **kw):
+            seen.append(kw["passes"])
+            return original(*args, **kw)
+        original, out = play.environment, io.StringIO()
+        with patch.object(play, "environment", environment), contextlib.redirect_stdout(out):
+            self.args.passes = True
+            play.launch(self.args, ACCOUNT)
+            self.assertIn("Pass capture on. No launch.", out.getvalue())
+            self.assertNotIn("play", self.events)
+            self.args.action = "play"
+            play.launch(self.args, ACCOUNT)
+            self.args.passes = False
+            play.launch(self.args, ACCOUNT)
+        self.assertEqual(self.events.count("play"), 2)
+        self.assertIn("was not written", out.getvalue())
+        for path in seen[:2]:
+            self.assertEqual(path.parent, self.args.profile / "Logs")
+            self.assertRegex(path.name, r"^Passes-\d{8}-\d{6}\.bin$")
+            self.assertFalse(path.exists())
+        self.assertIsNone(seen[2])
+        self.args.passes = True
+        with patch.object(play.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 30)):
+            with self.assertRaisesRegex(ValueError, "4 GiB"):
+                play.launch(self.args, ACCOUNT)
+        with patch.object(play.time, "strftime", return_value="Passes-1.bin"):
+            write(self.args.profile / "Logs/Passes-1.bin", "older capture")
+            with self.assertRaisesRegex(ValueError, "Wait"):
+                play.launch(self.args, ACCOUNT)
+        self.assertEqual(self.events.count("play"), 2)
 
     def test_clean_and_grid(self):
         self.assemble()

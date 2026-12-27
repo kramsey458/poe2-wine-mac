@@ -1,0 +1,306 @@
+"""Synthetic checks for passes.py. Every scene and time below is invented."""
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import hitches
+import passes
+from HitchCheck import line
+
+MS = 1000000
+START = 1000 * MS * 1000
+WALL = 1700000000
+
+
+def row(width, height, ms, draws=1, shader=1, color=70, depth=0, load=2, blended=0, buffer=0, queue=0, kind=0, overlap=0, placed=0):
+    """A pass that takes ms, starting overlap ms before the previous one ends."""
+    return dict(width=width, height=height, ms=ms, draws=draws, shader=shader, color=color, depth=depth, load=load,
+                blended=blended, buffer=buffer, queue=queue, kind=kind, overlap=overlap, placed=placed)
+
+
+def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, encode=2 * MS, copies=(), waits=0, early=0):
+    at = first = request + MS
+    body, psos = b"", b""
+    for i, r in enumerate(rows):
+        begin = at - int(r["overlap"] * MS)
+        end = at = begin + int(r["ms"] * MS)
+        formats = (r["color"],) + (0,) * 7 + (r["depth"], 0)
+        ids = passes.mix(r["shader"] + 1) & 0xffffffff
+        body += passes.ROW.pack(r["kind"], r["queue"], r["buffer"], 1, r["width"], r["height"], 1, 0,
+                                passes.DEPTH_PLACED if r["depth"] else 0, r["placed"], r["load"], 1, *formats,
+                                r["draws"], 0, 1, r["blended"], 0, r["draws"], 3 * r["draws"], ids, 1, 0, 0, begin, end)
+        psos += passes.PSO.pack(i, 1 if r["blended"] else 0, r["shader"], r["shader"], r["draws"], r["draws"], 3 * r["draws"])
+    main = [r for r in rows if not r["queue"]]
+    if not flags & passes.KEPT:
+        body = psos = b""
+    buffers = passes.BUFFER.pack(request - MS, request, first, at, 0, 4) if flags & passes.KEPT else b""
+    n = len(rows) if flags & passes.KEPT else 0
+    copies = copies if n else ()
+    psos += b"".join(passes.COPY.pack(*c) for c in copies)
+    size = passes.HEAD.size + len(buffers) + len(body) + len(psos)
+    head = passes.HEAD.pack(
+        passes.FRAME, size, ticket, request - MS, request, shown, first, at, at - first if busy is None else int(busy * MS), 0,
+        encode, request, sum(3 * r["draws"] for r in main), lost, sum(not r["kind"] for r in rows), sum(r["kind"] == 1 for r in rows),
+        sum(r["kind"] == 2 for r in rows), sum(r["draws"] for r in rows if not r["kind"]), 0, 0, 0, 1 if n else 0, n, n, 0, 0, 0, flags,
+        len(copies), 0, waits, early)
+    return head + buffers + body + psos
+
+
+def capture(frames, every=1, slow=20000, block=0):
+    return passes.FILE.pack(passes.MAGIC, 1, passes.HEAD.size, passes.BUFFER.size, passes.ROW.size, passes.PSO.size,
+                            passes.COPY.size, every, slow, block, 0, 1 << 30, START, WALL) + b"".join(frames)
+
+
+def series(scene, count, first=1, gap=10, at=START, **options):
+    return [pack(first + i, scene(i) if callable(scene) else scene, at + i * gap * MS, at + (i * gap + 15) * MS, **options)
+            for i in range(count)]
+
+
+QUIET = [row(1000, 1000, .5, 10, color=0, depth=252)] * 3 + [
+    row(2000, 1000, 2, 100, depth=252, load=0), row(2000, 1000, 1, 1, shader=7), row(500, 500, .25, 1, shader=8)]
+# One new pass in front moves every ordinal. Shadows double in number, scene
+# draws double, one screen pass costs twice as much for the same work.
+FIGHT = [row(800, 800, 1.5, 40, color=115, blended=40, shader=9)] + [row(1000, 1000, .5, 10, color=0, depth=252)] * 6 + [
+    row(2000, 1000, 4, 200, depth=252, load=0), row(2000, 1000, 2, 1, shader=7), row(500, 500, .25, 1, shader=8)]
+
+
+class PassCheck(unittest.TestCase):
+    def test_layout_matches_the_recorder(self):
+        patch = (HERE / "patches/58-pass-capture.patch").read_text()
+        sizes = dict(re.findall(r"sizeof\(struct p_(\w+)\) == (\d+)", patch))
+        self.assertEqual(sizes, {k: str(v.size) for k, v in (("file", passes.FILE), ("head", passes.HEAD), ("buffer", passes.BUFFER),
+                                                             ("row", passes.ROW), ("pso", passes.PSO), ("copy", passes.COPY))})
+        flags = re.search(r"enum \{ (P_KEPT = 1.*?) \};", patch.replace("\n+", "\n"), re.S).group(1)
+        for name, value in re.findall(r"P_(\w+) = (\d+)", flags):
+            self.assertEqual(getattr(passes, name), int(value), name)
+        flags = dict(re.findall(r"P_COPY_(\w+) = (\d+)", patch))
+        self.assertEqual([int(flags[k]) for k in ("WHOLE", "SOURCE", "TARGET", "SOURCE_PLACED", "TARGET_PLACED")],
+                         [passes.WHOLE, passes.COPY_SOURCE, passes.COPY_TARGET, passes.SOURCE_PLACED, passes.TARGET_PLACED])
+        limits = dict(re.findall(r"P_(ROWS|PSOS|BUFFERS|COPIES) = (\d+)", patch))
+        self.assertEqual(limits, dict(ROWS="1024", PSOS="4096", BUFFERS="128", COPIES="256"))
+
+    def growth(self, before, after):
+        c = passes.read_binary(capture(series(before, 40) + series(after, 40, 41, at=START + 400 * MS)))
+        r = passes.analyse(c, "0:0.4", "0.4:9")
+        self.assertAlmostEqual(r["growth_ms"], r["combat"]["gpu_ms"] - r["quiet"]["gpu_ms"], 6)
+        for g in r["growth"]:
+            self.assertAlmostEqual(sum(g[k] for k in ("more_passes_ms", "more_pixels_ms", "more_draws_ms", "cost_per_draw_ms")),
+                                   g["growth_ms"], 9)
+        return r
+
+    def test_each_cause_is_found_by_signature(self):
+        r = self.growth(QUIET, FIGHT)
+        found = {g["name"]: g for g in r["growth"]}
+        cause = ("more_passes_ms", "more_pixels_ms", "more_draws_ms", "cost_per_draw_ms")
+        for name, want in (("800x800 RGBA16F c", (1.5, 0, 0, 0)), ("1000x1000 D32F d", (1.5, 0, 0, 0)),
+                           ("2000x1000 RGBA8/D32F d", (0, 0, 2, 0)), ("2000x1000 RGBA8 c", (0, 0, 0, 1)), ("500x500 RGBA8 c", (0, 0, 0, 0))):
+            g = next(v for k, v in found.items() if k.startswith(name))
+            for k, v in zip(cause, want):
+                self.assertAlmostEqual(g[k], v, 6, (name, k))
+        self.assertEqual(len(found), 5)
+        self.assertAlmostEqual(r["growth_ms"], 6)
+        new = r["shaders"][0]
+        self.assertEqual((new["shader"], new["after"], new["blended"]), ("00000001", 260, False))
+        self.assertIn(("00000009", 0, 40), [(s["shader"], s["before"], s["after"]) for s in r["shaders"]])
+
+    def test_changed_resolution_is_the_same_pass(self):
+        half = lambda w, h, k: [row(w, h, 4 * k, 50, depth=252), row(w, h, k, 1, shader=5, color=80), row(w // 2, h // 2, k / 4, 1, shader=6),
+                                row(w // 4, h // 4, k / 16, 1, shader=6)]
+        r = self.growth(half(1600, 900, 1), half(2000, 1125, 1.5625))
+        self.assertEqual(len(r["growth"]), 4)
+        for g in r["growth"]:
+            self.assertAlmostEqual(g["more_pixels_ms"], g["growth_ms"], 2, g)
+
+    def test_shared_time_is_split_and_adds_up(self):
+        rows = [passes.Pass(*(0,) * 9, (0,) * 10, *(0,) * 10, t) for t in ((0, 0, 100, 200), (150, 180, 200, 300), (0, 0, 0, 0))]
+        self.assertEqual(passes.shares(rows), [85, 115, 0])
+        self.assertEqual(passes.union([s for r in rows for s in passes.stages(r)]), 200)
+
+    def test_a_frame_kept_for_being_slow_does_not_bias_the_mean(self):
+        frames = []
+        for i in range(1, 701):
+            slow = i % 50 == 3
+            kept = slow or i % 7 == 0
+            frames.append(pack(i, FIGHT if slow else QUIET, START + i * 10 * MS, START + (i * 10 + 15) * MS,
+                               passes.KEPT * kept | passes.SLOW * slow, busy=None if kept else 5))
+        c = passes.read_binary(capture(frames, every=7))
+        used = passes.sampled(c, c.frames, 1500)
+        self.assertEqual(len(used), 100)
+        self.assertEqual(sum(f.head.flags & passes.SLOW != 0 for f in used), 2)
+        r = passes.losses(c)
+        self.assertEqual((r["sampled_due"], r["sampled_kept"], r["slow"], r["missing"]), (100, 100, 14, 0))
+        top = passes.heaviest(c, used, 60)
+        self.assertEqual(len(top), 60)
+        self.assertEqual({f["ticket"] % 50 for f in top[:14]}, {3})
+        self.assertTrue(top[0]["detailed"] and top[0]["above_reference"])
+        self.assertTrue(any(not f["detailed"] and not f["above_reference"] for f in top))
+        self.assertEqual(sorted((f["gpu_ms"] for f in top), reverse=True), [f["gpu_ms"] for f in top])
+
+    def test_intervals_count_only_what_was_seen(self):
+        shown = [100, 110, 120, 150, 210, 320, None, 340, 0, 370, 380]  # ms. None was dropped, 0 has no result
+        frames = [pack(i + 1, QUIET, START + i * 10 * MS, (s or 0) * MS,
+                       passes.KEPT | (passes.DROPPED if s is None else passes.NO_DISPLAY if s == 0 else 0)) for i, s in enumerate(shown)]
+        v = passes.intervals(passes.read_binary(capture(frames)).frames)
+        # 10 10 30 60 110 20 (across the drop) and 10. The step across the unknown result is not claimed.
+        self.assertEqual((v["count"], v["over_25_ms"], v["over_50_ms"], v["over_100_ms"]), (7, 3, 2, 1))
+        self.assertAlmostEqual(v["observed_s"], .25)
+        self.assertAlmostEqual(v["coverage"], 250 / 280)
+        self.assertAlmostEqual(v["excess_over_20_ms_per_minute"], 140 / (.25 / 60))
+        del frames[2]
+        v = passes.intervals(passes.read_binary(capture(frames)).frames)
+        self.assertEqual((v["count"], v["max_ms"]), (5, 110))
+        self.assertEqual(passes.losses(passes.read_binary(capture(frames)))["missing"], 1)
+
+    def test_time_from_gpu_end_to_display(self):
+        # QUIET takes 4.75 ms of GPU time and starts 1 ms after the request.
+        after = [2, 2.5, 3, 4, 4.4, 5, 8, 16, 17, 18]
+        frames = [pack(i + 1, QUIET, START + i * 20 * MS, START + int((i * 20 + 5.75 + a) * MS)) for i, a in enumerate(after)]
+        frames += [pack(11, QUIET, START + 200 * MS, 0, passes.KEPT | passes.NO_DISPLAY), pack(12, QUIET, START + 220 * MS, 0, passes.KEPT | passes.DROPPED)]
+        c = passes.read_binary(capture(frames))
+        v = passes.delivery(c.frames)
+        self.assertEqual([round(v[k], 6) for k in ("frames", "p10_ms", "p50_ms", "p90_ms", "held_share")], [10, 2, 4.4, 17, .5])
+        self.assertIsNone(passes.delivery(c.frames[-2:])["held_share"])
+        r = passes.analyse(c, "t1:t6", "t6:t13")
+        self.assertEqual([r[k]["delivery"]["held_share"] for k in ("quiet", "combat")], [0, 1])
+        self.assertAlmostEqual(next(f for f in r["heaviest"] if f["ticket"] == 8)["after_gpu_ms"], 16)
+        text = io.StringIO()
+        passes.show(r, 5, text)
+        self.assertIn("GPU end to display ms: p10 5.00, p50 16.00, p90 18.00. 100% of 5 frames", text.getvalue())
+
+    def test_torn_and_damaged_files(self):
+        data = capture(series(QUIET, 3))
+        whole = passes.read_binary(data)
+        self.assertEqual((len(whole.frames), whole.torn), (3, 0))
+        for cut in (1, 200, len(data) // 3 - 100):
+            part = passes.read_binary(data[:-cut])
+            self.assertEqual(len(part.frames), 2)
+            self.assertGreater(part.torn, 0)
+        head = passes.FILE.size
+        for bad in (b"", data[:20], b"X" + data[1:], data[:8] + b"\2" + data[9:], data[:head] + b"X" + data[head + 1:],
+                    data[:head + 4] + b"\0" + data[head + 5:]):
+            with self.assertRaises(ValueError):
+                passes.read_binary(bad)
+
+    def test_quiet_and_busy_seconds_are_found(self):
+        scenes = [QUIET, FIGHT, QUIET]
+        frames = [pack(i + 1, [row(100, 100, .1)] if i < 300 else scenes[(i - 300) // 700 % 3],
+                       START + i * 10 * MS, START + (i * 10 + 15) * MS) for i in range(2400)]
+        r = passes.analyse(passes.read_binary(capture(frames, every=1)))
+        self.assertAlmostEqual(r["quiet"]["gpu_ms"], 4.75)
+        self.assertAlmostEqual(r["combat"]["gpu_ms"], 10.75)
+        self.assertGreaterEqual(r["quiet"]["from_s"], 3)
+        with self.assertRaises(ValueError):
+            passes.analyse(passes.read_binary(capture(frames[:200])))
+
+    def test_ranges(self):
+        c = passes.read_binary(capture(series(QUIET, 500)))
+        first = lambda text: [passes.pick(c, text)[i].head.ticket for i in (0, -1)]
+        self.assertEqual(first("1:2"), [101, 200])
+        self.assertEqual(first("4:"), [401, 500])
+        self.assertEqual(first("t7:t9"), [7, 8])
+        day = lambda s: time.strftime("%H:%M:%S", time.localtime(WALL + s))
+        self.assertEqual(first(f"{day(1)}-{day(3)}"), [101, 300])
+        self.assertEqual(c.clock(START + 2000 * MS), day(2))
+        for bad in ("5:1", "x", "9-", "1:2-3:4"):
+            with self.assertRaises(ValueError):
+                passes.pick(c, bad)
+
+    def test_recorder_measures_itself(self):
+        frames = []
+        for i in range(400):
+            paused = i // 50 % 4 in (1, 2)
+            frames.append(pack(i + 1, QUIET, START + i * 10 * MS, START + (i * 10 + 15) * MS, passes.PAUSED if paused else passes.KEPT,
+                               busy=5 if paused else 5.5))
+        v = passes.self_check(passes.read_binary(capture(frames, block=50)))
+        self.assertEqual((v["paused"]["gpu_ms"], v["recording"]["gpu_ms"], v["paused"]["interval_ms"]), (5, 5.5, 10))
+        self.assertGreater(v["paused"]["frames"], 190)
+
+    def test_the_interval_log_shares_the_tickets(self):
+        c = passes.read_binary(capture(series(QUIET, 5)))
+        h = [f.head for f in c.frames]
+        log = b"".join(line(n=x.ticket, req=x.request // 1000, show=x.shown // 1000, end=x.last // 1000) for x in h[1:])
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "Game.log"
+            path.write_bytes(b"other\n" + log)
+            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=0, only_in_log=0))
+            path.write_bytes(line(n=2, show=5, end=5) + line(n=7) + log)  # an earlier launch
+            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=0, only_in_log=0))
+            path.write_bytes(line(n=2, show=5, end=5) + b"".join(log.splitlines(True)[1:]) + line(n=9))
+            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=1, only_in_log=1))
+
+    def test_copies_targets_and_waits(self):
+        packed, both = passes.PACKED, passes.COPY_SOURCE | passes.COPY_TARGET
+        scene = [row(2000, 1000, 2, color=packed, placed=1, depth=252), row(2000, 1000, 1, color=packed), row(500, 500, 1, color=70)]
+        exact = (1, 2000, 1000, packed, packed, both | passes.WHOLE | passes.SOURCE_PLACED, 0, 1, 2000000)
+        other = (1, 500, 500, 70, 0, passes.COPY_SOURCE | passes.WHOLE, 0, 40, 10000000)
+        part = (1, 64, 64, 0, packed, passes.COPY_TARGET, 0, 3, 3 * 4096)
+        frames = [pack(i + 1, scene, START + i * 10 * MS, START + (i * 10 + 15) * MS, waits=2, early=i == 45,
+                       copies=[other, part] + [exact] * (i >= 40)) for i in range(400)]
+        log = b"".join(b"info:  LABHINTS presents=%d discards=%d aliases=%d\n" % v for v in
+                       [(60, 9, 9), (120, 9, 9), (60, 60, 0), (120, 120, 0), (180, 180, 0), (240, 360, 60), (300, 540, 120)])
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "Game.log"
+            path.write_bytes(log)
+            r = passes.analyse(passes.read_binary(capture(frames)), "t1:t41", "t181:t301", log=path)
+        q, c = r["quiet"], r["combat"]
+        self.assertEqual([(x["source"], x["target"], x["other"], x["whole"], x["per_frame"]) for x in c["copies"]],
+                         [("RG11B10F placed", "RG11B10F committed", "same format", True, 1), ("buffer", "RG11B10F committed", "buffer", False, 3),
+                          ("RGBA8 committed", "buffer", "buffer", True, 40)])
+        self.assertEqual([x["packed"] for x in q["copies"]], [True, False])
+        self.assertAlmostEqual(c["copies"][0]["megapixels"], 2)
+        self.assertEqual([(x["format"], x["uses"], x["placed"]) for x in q["targets"]], [("RG11B10F", 2, 1), ("D32F", 1, 1), ("RGBA8", 1, 0)])
+        self.assertEqual((q["waits"], q["early_waits"], c["early_waits"]), (2, 0, 0))
+        self.assertEqual(c["hints"], dict(presents=120, discards=3, aliases=1))
+        self.assertEqual(q["hints"]["presents"], 60)
+        text = io.StringIO()
+        passes.show(r, 5, text)
+        self.assertIn("copy RG11B10F placed to RG11B10F committed (same format) 2000x1000 whole: 1.00 a frame", text.getvalue())
+
+    def test_older_rows(self):
+        c = passes.read_binary(capture(series(QUIET, 6)))
+        text = io.StringIO()
+        passes.legacy_text(c, text)
+        old = passes.read_text(text.getvalue().encode() + b"LABPASS 1 2\nnoise\n")
+        self.assertEqual((len(old.frames), old.torn, old.legacy), (6, 1, True))
+        for a, b in zip(c.frames, old.frames):
+            self.assertEqual(passes.shares(a.rows()), passes.shares(b.rows()))
+            self.assertEqual([(r.width, r.formats, r.draws, r.shaders) for r in a.rows()],
+                             [(r.width, r.formats, r.draws, r.shaders) for r in b.rows()])
+        self.assertAlmostEqual(sum(g["growth_ms"] for g in passes.compare(old.frames[:3], old.frames[3:])), 0)
+        r = passes.analyse(old, other=old)
+        shown = io.StringIO()
+        passes.show(r, 5, shown)
+        self.assertNotRegex(shown.getvalue(), "copy|placed|waits")  # never recorded, so never claimed
+        with self.assertRaises(ValueError):
+            passes.read_text(b"nothing here\n")
+
+    def test_command(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "a.bin").write_bytes(capture(series(QUIET, 40) + series(FIGHT, 80, 41, at=START + 400 * MS)))
+            run = lambda *a: subprocess.run([sys.executable, "-IB", str(HERE / "passes.py"), str(folder / "a.bin"), *a],
+                                            capture_output=True, text=True, timeout=30)
+            (folder / "Game.log").write_bytes(line(n=7) + b"info:  LABHINTS presents=60 discards=60 aliases=0\n")
+            r = run("--quiet", "0:0.4", "--combat", "t41:t200", "--json", str(folder / "a.json"), "--log", str(folder / "Game.log"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Heaviest 60 frames", r.stdout)
+            self.assertIn("Against the interval log: matched 1", r.stdout)
+            self.assertIn("DiscardResource 1.00", r.stdout)
+            data = json.loads((folder / "a.json").read_text())
+            self.assertEqual(len(data["heaviest"]), 60)
+            self.assertAlmostEqual(data["growth_ms"], 6)
+            self.assertNotEqual(run("--quiet", "5:1", "--combat", "1:2").returncode, 0)
+            (folder / "a.bin").write_bytes(b"")
+            self.assertIn("empty", run().stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

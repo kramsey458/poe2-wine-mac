@@ -102,6 +102,10 @@ python3 -IB labs/dxmt/desk.py check
 
 Use `desk.py restore`, `desk.py original` or `desk.py recover` for the corresponding menu actions.
 
+## Record a slow fight
+
+`./DXMT.command capture` starts the selected profile once with a numeric GPU recorder. The next start has it off again. Follow [Record what a fight costs](Capture.md).
+
 ## Terminal use
 
 From the repository root, set `GAME_DIRECTORY` to the path of your installed client. Check it before preparing any toolchain inputs. Add `--grid-76` to include the display check.
