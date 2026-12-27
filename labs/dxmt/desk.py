@@ -26,7 +26,7 @@ def need(ok, message):
         raise ValueError(message)
 
 
-def key():
+def reviewed_play():
     # Only import the reviewed adjacent launcher. A different recipe gets
     # its own slots so that an older checkout keeps working after an upgrade.
     need(PLAY.is_file() and PLAY.resolve() == PLAY, "Expected the local lab play.py.")
@@ -34,6 +34,11 @@ def key():
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     script.bind(HERE.parents[1])
+    return script
+
+
+def key():
+    script = reviewed_play()
     return hashlib.sha256(script.encode(script.recipe())).hexdigest()
 
 
@@ -226,7 +231,25 @@ def build_driver(args, built):
                 "--llvm", args.llvm, "--dxc", args.dxc, "--output", built)
 
 
+def check_client(folder, args):
+    # Reject incompatible choices before compiling. play.prepare checks again
+    # after the build, before importing any files.
+    play = reviewed_play()
+    if args.grid_76:
+        play.display_ok()
+    source = Path(os.path.abspath(args.game))
+    need(source.resolve(strict=True) == source and source.is_dir()
+         and play.client.identify(source) == "import",
+         "Choose the installed standalone Windows x64 game folder.")
+    volume = folder.stat().st_dev
+    need(source.stat().st_dev == volume, "Keep the game and your home folder on the same APFS volume.")
+    if args.action == "build":
+        need(play.probe.local(args.engine).stat().st_dev == volume,
+             "Keep the Wine build and game on the same APFS volume.")
+
+
 def make(folder, args):
+    check_client(folder, args)
     trial = Path(tempfile.mkdtemp(prefix="trial-", dir=folder))
     built, profile = trial / "driver-build", trial / "session"
     print("New private trial", trial, flush=True)
@@ -324,8 +347,17 @@ def choose_inputs():
                 raise SystemExit(1) from None
 
 
+def choose_grid():
+    print("76 reconstructs 2432 × 1368 to 3008 × 1692 with a shorter display queue.")
+    print("It requires a single unmirrored 1512 × 982 built-in display at 2×.")
+    grid = input("Type 76 for that profile or press Return for a normal Retina window  ").strip()
+    need(grid in ("", "76"), "Choose 76 or leave the selection empty.")
+    return grid == "76"
+
+
 def menu():
-    print("DXMT source lab   •   separate from the installed launcher")
+    print("PoE 2  •  DXMT source preview")
+    print("G  Check game folder before setup     See labs/dxmt/Inputs.md for build instructions")
     print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
@@ -334,6 +366,9 @@ def menu():
     choice = input("Choose a letter or press Return to cancel  ").strip().lower()
     if not choice:
         raise SystemExit(0)
+    if choice == "g":
+        game = pick("Your installed standalone Windows x64 game folder")
+        return argparse.Namespace(action="check-client", game=game, grid_76=choose_grid())
     if choice == "t":
         print("1  Standard     Original timing, default on every new build")
         print("2  Responsive   Reduce how far ahead the CPU runs on grid 76")
@@ -365,11 +400,7 @@ def menu():
             a = argparse.Namespace(action="build", engine=pick("Clean x64 grid Wine engine folder"),
                                    upstream=pick("Pinned DXMT source checkout"), llvm=pick("x86_64 LLVM 15.0.7 prefix"),
                                    dxc=pick("Pinned DXC ZIP", "file"), game=pick("Your installed standalone x64 game folder"))
-        print("76 runs at 2432 × 1368 and reconstructs to 3008 × 1692 on a 1512 × 982 built-in display.")
-        print("This mode lowers the resolution of screen-space effects and uses a shorter display queue.")
-        grid = input("Type 76 for that profile or press Return for a normal Retina window  ").strip()
-        need(grid in ("", "76"), "Choose 76 or leave the selection empty.")
-        a.grid_76 = grid == "76"
+        a.grid_76 = choose_grid()
         if input("Build, test and import a fresh private copy? [y/N]  ").strip().lower() != "y":
             raise SystemExit("Cancelled.")
         return a
@@ -380,6 +411,10 @@ def menu():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action")
+    client = actions.add_parser("check-client", allow_abbrev=False,
+                                help="Check the standalone Windows game folder before building")
+    client.add_argument("--game", type=Path, required=True)
+    client.add_argument("--grid-76", action="store_true", help="Also check the built-in display for grid 76")
     refresh = actions.add_parser("refresh", allow_abbrev=False, help="Rebuild the driver in the current profile")
     refresh.add_argument("--inputs", type=Path, required=True)
     for name in ("check", "start", "previous", "restore", "original", "recover"):
@@ -412,6 +447,11 @@ def main():
     if not args.action:
         args = menu()
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    if args.action == "check-client":
+        check_client(home, args)
+        print("Game folder and volume match." + (" Grid 76 display matches." if args.grid_76 else ""))
+        print("No game was copied or started. Continue with labs/dxmt/Inputs.md.")
+        return
     perform(home / ".poe2-dxmt-lab", args)
 
 

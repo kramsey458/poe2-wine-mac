@@ -3,6 +3,7 @@
 !/.gitignore
 !/*.md
 !/LICENSE
+!/DXMT.command
 !/Setup.command
 !/Update.command
 !/Rollback.command

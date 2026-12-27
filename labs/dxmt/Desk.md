@@ -2,7 +2,7 @@
 
 Use this menu to start, check and update one independent DXMT profile. For a first build, [prepare DXMTInputs](Inputs.md) before opening **DXMT.command**. For an existing profile, go straight to [returning to the game](#returning-to-the-game). The Finder workflow is a source preview. [See what has been verified](../../docs/Performance.md#dxmt-in-clearfell).
 
-Keep both shortcuts beside [desk.py](desk.py) and [play.py](play.py) under `labs/dxmt`. The menu checks local inputs and never asks for account details. Only the game handles sign-in. It doesn’t need the Apple evaluation kit, CrossOver or any companion app. The [Apple launcher](../../docs/Setup.md) remains separate.
+Open **DXMT.command** at the top of the checkout or under **labs → dxmt**. Both open the same menu. Keep the shortcuts in the checkout alongside their scripts. The menu checks local inputs and never asks for account details. Only the game handles sign-in. It doesn’t need the Apple evaluation kit, CrossOver or any companion app. The [Apple launcher](../../docs/Setup.md) remains separate.
 
 ## Returning to the game
 
@@ -12,6 +12,7 @@ Use **Start DXMT.command** to open the selected profile. For a graphics update, 
 
 Double-click **DXMT.command** in Finder. It opens a Terminal menu. Press a letter and Return.
 
+- **G** checks an installed standalone Windows x64 client before you spend time on the toolchain. Choose its folder, then press Return for Retina or type **76** to check the display too. The check reads the executable header, checks for the game archive and compares the game and home volumes. It does not verify the archive contents, launch Wine or create a profile. Build repeats the check before compiling the driver and verifies the inputs again before import.
 - **U** selects an existing isolated profile. Choose its folder, then paste the original 64-character source digest retained from your trusted build. The lab checks it before saving. Do not use a hash obtained from an untrusted profile or probe report.
 - **I** checks the prepared [DXMTInputs folder](Inputs.md) without opening a profile or requesting a game. Each **[FIX]** group explains what to repair. Type **R** after a failed check to choose a different folder.
 - **M** lets you choose the Wine engine, DXMT checkout, LLVM prefix, DXC ZIP and game separately if your build inputs live in different locations.
@@ -75,7 +76,13 @@ Use `desk.py restore`, `desk.py original` or `desk.py recover` for the correspon
 
 ## Terminal use
 
-From the repository root, register a known profile once, then use check or start.
+From the repository root, set `GAME_DIRECTORY` to the path of your installed client. Check it before preparing any toolchain inputs. Add `--grid-76` to include the display check.
+
+```sh
+./DXMT.command check-client --game "${GAME_DIRECTORY:?Set GAME_DIRECTORY to the installed Windows client folder}"
+```
+
+To register an existing profile from a trusted build, set `PROFILE` and `SOURCE_SHA` once, then use check or start.
 
 ```sh
 python3 -IB labs/dxmt/desk.py use --profile "$PROFILE" --source-sha256 "$SOURCE_SHA"

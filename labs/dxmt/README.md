@@ -16,6 +16,10 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Check the installed client before building in 0.19.3
+
+Open **DXMT.command** at the repository root. Choose [**G**](Desk.md#first-use) to check your existing Windows game folder without preparing the build inputs. **B** and **M** also reject an incompatible client, volume or grid 76 display before they compile DXMT. Existing drivers, game files and profiles need no refresh for this menu update.
+
 ## Faster shader experiments in 0.19.1
 
 [Reuse the native compiler objects](Iteration.md#rebuild-one-native-shader-test) to check a shader edit on the Mac GPU without opening the game. In one M5 Pro run, all 22 fixtures took 24.6 seconds cold and 13.6 seconds warm. A warm run of just the bounds fixture took 3.0 seconds and reports its limited scope. These numbers measure developer turnaround. The renderer and play settings are unchanged.

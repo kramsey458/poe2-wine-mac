@@ -31,6 +31,15 @@ class Desk(unittest.TestCase):
         self.two.mkdir()
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.key = self.stack.enter_context(patch.object(desk, "key", return_value=A))
+        self.play = desk.reviewed_play()
+        self.stack.enter_context(patch.object(desk, "reviewed_play", return_value=self.play))
+        self.display = self.stack.enter_context(patch.object(self.play, "display_ok"))
+        self.game = self.tmp / "game"
+        self.game.mkdir()
+        (self.tmp / "engine").mkdir()
+        (self.game / "Content.ggpk").write_bytes(b"example")
+        # Minimal x64 PE fields consumed by the real offline client identifier.
+        (self.game / "PathOfExile.exe").write_bytes(b"MZ" + bytes(58) + b"@\0\0\0PE\0\0\x64\x86")
         self.run = self.stack.enter_context(patch.object(desk.subprocess, "run"))
         self.pop = self.stack.enter_context(patch.object(desk.subprocess, "Popen"))
         self.child = self.pop.return_value.__enter__.return_value
@@ -142,6 +151,60 @@ class Desk(unittest.TestCase):
                 self.use(self.two,B)
         self.assertEqual(before,self.path.read_bytes())
         self.assertEqual(len(list(self.folder.iterdir())),2)
+
+    def test_client_menu_needs_no_build_inputs(self):
+        with patch.object(desk, "pick", return_value=self.game), \
+                patch("builtins.input", side_effect=["g", "76"]):
+            args = desk.menu()
+        self.assertEqual(args.action, "check-client")
+        desk.check_client(self.tmp, args)
+        self.display.assert_called_once_with()
+        self.run.assert_not_called()
+        self.pop.assert_not_called()
+        self.assertFalse(self.folder.exists())
+
+    def test_client_check_leaves_profiles_untouched(self):
+        argv = [str(desk.HERE / "desk.py"), "check-client", "--game", str(self.game)]
+        with patch.object(sys, "argv", argv), patch.object(sys, "platform", "darwin"), \
+                patch.object(desk.os, "getuid", return_value=501), \
+                patch.object(desk.pwd, "getpwuid", return_value=Args(pw_dir=str(self.tmp))):
+            desk.main()
+        self.assertFalse((self.tmp / ".poe2-dxmt-lab").exists())
+        self.display.assert_not_called()
+        self.run.assert_not_called()
+        self.pop.assert_not_called()
+        self.key.assert_not_called()
+
+    def test_invalid_display_before_build(self):
+        self.display.side_effect = ValueError("unsupported display")
+        with self.assertRaisesRegex(ValueError, "unsupported display"):
+            self.build()
+        self.pop.assert_not_called()
+        self.run.assert_not_called()
+        self.assertFalse(list(self.folder.glob("trial-*")))
+
+    def test_bad_client_before_build(self):
+        self.use(self.one, A)
+        before = self.path.read_bytes()
+        (self.game / "steam_api64.dll").touch()
+        with self.assertRaisesRegex(ValueError, "standalone"):
+            self.action("build", grid_76=False, **{k:self.tmp/k for k in desk.FIELDS})
+        (self.game / "steam_api64.dll").unlink()
+        (self.game / "Content.ggpk").unlink()
+        with self.assertRaisesRegex(ValueError, "Content.ggpk"):
+            self.build()
+        self.assertEqual(before, self.path.read_bytes())
+        self.display.assert_called_once_with()
+        self.pop.assert_not_called()
+        self.assertFalse(list(self.folder.glob("trial-*")))
+
+    def test_wrong_volume_before_build(self):
+        with patch.object(self.play.probe, "local") as local:
+            local.return_value.stat.return_value.st_dev = -1
+            with self.assertRaisesRegex(ValueError, "same APFS"):
+                self.build()
+        self.pop.assert_not_called()
+        self.assertFalse(list(self.folder.glob("trial-*")))
 
     def test_fresh_build(self):
         self.use(self.one,A)
