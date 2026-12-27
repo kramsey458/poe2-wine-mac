@@ -31,6 +31,12 @@ Read the three `.out` files under the scratch directory. `PIPELINES GROUP` repor
 
 The two enabled cases must report 316 hits per stage, 776 evictions and zero mismatches. In order, the fields after `LABSTAGES` are mode, lookup attempts, vertex hits, pixel hits, reuses, verified hits, stores, evictions, bypasses, retained bytes and mismatches. The counts are per device and cumulative. Concurrent workers can finish in a different order.
 
+### Four workers using the same shaders
+
+Use the same source-build probe with `--case readers-off --case readers-reuse` and the pinned DXC. Both cases use the same executable, device per process and eight shader keys. After 256 warmup requests, four workers build 256 graphics pipelines in 64 waves. The workers share shader content and root signatures, use distinct storage and rotate the color masks. The test requires overlapping calls and checks all four channels of 16,384 pixels. With reuse enabled, all 512 measured shader stages must hit, with no retranslations or evictions.
+
+The `READERS SAMPLE` row gives microseconds. `span_us` adds the time from the earliest start to the latest return within each wave. It excludes time between waves, GPU work and readback. `call95_us` measures the 95th percentile of the 256 calls. `wave95_us` measures the 95th percentile of the 64 spans. To isolate the reader lock, compare the same executable with reuse enabled on both builds. Disabling reuse also restores all translation work.
+
 ### Reusing a shader that reads vertex textures
 
 Add `--case lead-cache-off --case lead-cache-verify --case lead-cache-reuse` to the same command to check scheduling. The additional cases use the DXBC dependency fixture. They release five texture pipelines before drawing with the sixth, then change bindings and replay command lists. A cache hit must restore the shader’s texture reads so a vertex can start early only when its input is ready.

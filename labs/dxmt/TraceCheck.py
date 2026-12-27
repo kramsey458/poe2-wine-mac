@@ -30,6 +30,23 @@ class Synthetic(unittest.TestCase):
         del policies[120]
         with self.assertRaises(ValueError): present.compare(markers, policies, 0, 1)
 
+    def test_concurrent_readers(self):
+        raw = ("READERS BEGIN workers=4 waves=64 hz=10000000\n"
+               "READERS SAMPLE overlap=61 span_us=45.12 mean_skew_us=0.15 call50_us=0.40 "
+               "call95_us=0.80 wave50_us=0.60 wave95_us=1.10\n"
+               "READERS PASS warm=256 parallel=256 pixels=16384\n")
+        log = ("info:  LABSTAGES reuse 512 252 252 504 0 8 0 0 998 0\n"
+               "info:  LABSTAGES reuse 1024 508 508 1016 0 8 0 0 998 0\n") + raw
+        self.assertIn("overlap=61", run.evaluate_readers(raw, "off"))
+        self.assertIn("pixels=16384", run.evaluate_readers(log, "reuse"))
+        for bad in (raw, log + raw, log.replace("overlap=61", "overlap=0"),
+                    log.replace("16384", "16383"), log.replace("1016", "1015"),
+                    log.replace("512 ", "511 "), log.replace("998 0", "998 1")):
+            with self.assertRaises(ValueError):
+                run.evaluate_readers(bad, "reuse")
+        with self.assertRaises(ValueError):
+            run.evaluate_readers(log, "off")
+
     def test_shader_counters(self):
         parts = []
         for order in ("create", "evict", "resident"):

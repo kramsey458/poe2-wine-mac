@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -47,7 +48,13 @@ static void check(unsigned h,unsigned label) {
 }
 
 namespace dxmt {
-using mutex=std::mutex;
+// Stand in for the driver's SRW lock. Hold a shared lock from outside
+// Lookup so the reader/reader overlap check needs no timing guesses.
+struct shared_mutex : std::shared_mutex {
+  static inline thread_local shared_mutex *latest=nullptr;
+  shared_mutex(){ latest=this; }
+  ~shared_mutex(){ if(latest==this) latest=nullptr; }
+};
 namespace str {
 template<class... Args> std::string format(Args&&... args) {
   std::ostringstream os; (os<<...<<args); return os.str();
@@ -146,6 +153,27 @@ static void basic(bool verify,bool vs) {
   auto c=Logger::last;
   CHECK(c.attempts==7 && c.stored==5 && !c.mismatch && !WMT::live);
   CHECK(c.reused==(verify?0u:2u) && c.verified==(verify?2u:0u));
+}
+static void live_reader(bool vs) {
+  Store cache(false);
+  Args(41,vs).exercise(cache,false,0);
+  auto *gate=dxmt::shared_mutex::latest;
+  CHECK(gate);
+  {
+    std::shared_lock reader(*gate);
+    std::thread second([&] {
+      Lookup lookup(&cache);
+      Args same(41,vs);
+      Reflection refl{};
+      CHECK(same.reflect(lookup,refl) && same.find(lookup,refl));
+      WMT::check(lookup.handle(),41);
+      // No writer may replace a slot while this reader holds the gate.
+      Args(42,vs).exercise(cache,false,0);
+    });
+    second.join();
+  }
+  Args(42,vs).exercise(cache,false,0);
+  Args(42,vs).exercise(cache,false,1);
 }
 static void changes(bool vs) {
   Store s(false);
@@ -313,7 +341,7 @@ static void race(unsigned workers,bool verify) {
 }
 int main() {
   for(bool vs : {false,true}) {
-    basic(false,vs); basic(true,vs); changes(vs); conflict(vs);
+    basic(false,vs); basic(true,vs); live_reader(vs); changes(vs); conflict(vs);
   }
   for(unsigned test=0;test<4;++test) corrupt(test);
   for(bool verify:{false,true})

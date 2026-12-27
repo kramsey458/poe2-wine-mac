@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <string_view>
 #include <utility>
 
@@ -116,7 +117,8 @@ class GraphicsShaderCache {
 
   struct Slot {
     std::atomic<unsigned> pins{0};
-    bool vertex = false, recent = false;
+    bool vertex = false;
+    std::atomic<bool> recent{false};
     size_t code_hash = 0, code_size = 0, key_size = 0, size = 0;
     std::unique_ptr<unsigned char[]> bytes;
     Reflection reflection{};
@@ -149,7 +151,9 @@ class GraphicsShaderCache {
 
   // A hit is pinned until synchronous pipeline creation returns. A blocked
   // lock, exhausted budget or fully pinned ring always means a normal compile.
-  mutex gate;
+  // A ready entry can serve simultaneous readers. Only publication and
+  // victim selection take the exclusive gate. No calls to Metal under it.
+  shared_mutex gate;
   std::array<Slot, 128> slots{};
   size_t hand = 0;
   const bool verify_only;
@@ -162,7 +166,7 @@ class GraphicsShaderCache {
       Slot &slot = slots[hand++ % slots.size()];
       if (slot.pins.load(std::memory_order_acquire) || total - slot.size + need > max_bytes)
         continue;
-      if (!std::exchange(slot.recent, false))
+      if (!slot.recent.exchange(false, relaxed))
         return &slot;
     }
     return nullptr;
@@ -265,7 +269,7 @@ public:
       if (!cache || !key.code.empty() || cache->mismatches.load(relaxed) ||
           !key.shader(src, vertex) || cache->verify_only)
         return false;
-      std::unique_lock lock(cache->gate, std::try_to_lock);
+      std::shared_lock lock(cache->gate, std::try_to_lock);
       if (lock.owns_lock()) {
         for (auto &slot : cache->slots) {
           if (slot.matchesShader(key)) {
@@ -287,7 +291,7 @@ public:
       if (!eligible || cache->mismatches.load(relaxed))
         return false;
       {
-        std::unique_lock lock(cache->gate, std::try_to_lock);
+        std::shared_lock lock(cache->gate, std::try_to_lock);
         if (!lock.owns_lock())
           return false;
         bool conflict = false;
@@ -299,7 +303,7 @@ public:
           if (!slot.matches(key))
             continue;
           slot.pins.fetch_add(1, relaxed);
-          slot.recent = true;
+          slot.recent.store(true, relaxed);
           hit = &slot;
           break;
         }
