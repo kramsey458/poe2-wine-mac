@@ -66,6 +66,20 @@ The roughly tenfold change applies to the p95 cost of a warm pipeline call in th
 The separate **Parallel** option can translate the vertex and pixel shader for one new pipeline concurrently. We measured [56 new pipelines](../labs/dxmt/RUN.md) after eight warmup requests in each fresh process, four runs per mode in interleaved order. The medians for one creator were 40.76 ms with normal translation and 31.60 ms with pairing. With four creators the same measure rose from 13.54 to 14.65 ms. With eight creators it fell from 11.42 to 10.14 ms but the p95 call time increased slightly. The system's compiler caches may have been warm. Keep this option off if you see new stalls.
 
 
+## Creating COPY allocators
+
+An app streaming new assets can create a burst of DX12 command allocators. The original path built ten Metal compute pipelines even for COPY lists that cannot use them. [Reuse](../labs/dxmt/Desk.md#shader-reuse) skips those builds and defers unused storage. The [offline test](../labs/dxmt/RUN.md#command-allocator-reuse) measured the following on one Apple silicon Mac.
+
+| Work in one burst | Off | Reuse |
+| --- | ---: | ---: |
+| Create 64 COPY allocators | 2.611 ms | 0.095 ms |
+| Transfer 4 MiB across 32 lists with new allocators | 3.484 ms | 1.250 ms |
+| Same transfer with an existing allocator pool | 1.211 ms | 1.120 ms |
+
+Each cell is the median of eight process medians per mode, with launches interleaved. The creation test measured nine warm batches per process. Transfer timings include allocator creation or reset, list recording, submission, GPU completion and cleanup. Each process alternated 12 measured pairs after two warmup pairs. All 1,879,048,192 bytes matched on readback outside the timed interval.
+
+The fresh-allocator test saved about 2.2 ms. With a pool the difference was small enough to treat as inconclusive. We have yet to measure how often the client creates new allocators during play. These results apply only to the tested operation.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

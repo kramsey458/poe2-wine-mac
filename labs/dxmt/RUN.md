@@ -65,6 +65,27 @@ out="$(mktemp -d)" &&
   "$out/shader-cache"
 ```
 
+## Command allocator reuse
+
+The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.
+
+```sh
+sh labs/dxmt/tests/check44.sh labs/dxmt/patches/44-allocator-reuse.patch
+```
+
+Use a [local build](Play.md#build-and-prove-the-local-combination) containing patch 44 on Apple silicon for the hardware test. Run this from the repository root with an unused scratch path. This case does not need DXC or the game.
+
+```sh
+export PATH="$PWD/grid-wine/llvm/bin:$PATH"
+python3 -IB labs/dxmt/run.py --lab-grid --engine grid-wine/engine \
+  --build grid-launch/driver --bridge-sha256 "${BRIDGE_SHA256:?use your local bridge digest}" \
+  --scratch allocator-trial --case allocators
+```
+
+The probe exercises COPY, COMPUTE and DIRECT allocators with one, four and eight workers. It checks output, bounded program construction, reset, growth, immediate writes and an over-capacity failure. Separate processes run without diagnostic logging for the [timed transfers](../../docs/Performance.md#creating-copy-allocators). Each result gives medians in microseconds for Off and Reuse. The singular `--case allocator` runs the older reset check alone.
+
+When using [hitch diagnostics](Play.md#investigating-pauses), normal device destruction can also emit one `LABALLOCLOAD` row per active type. Values 0, 1, 2 and 3 mean DIRECT, BUNDLE, COMPUTE and COPY. `calls`, `totalNs` and `maxNs` count successful creations, cumulative time and longest call. Concurrent calls overlap. Totals cover the device lifetime and cannot identify which frame stalled. An absent row can also mean the device was never destroyed.
+
 ## Wine and Metal probes
 
 Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+

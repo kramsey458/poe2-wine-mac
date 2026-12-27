@@ -39,8 +39,11 @@ FILTERS = {
     "filters-wide": (2, "wide", 377 * 212, 18),
     "filters-limit": (3, "wide", 385 * 226, 0),
 }
-SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
+                     "transfers": "transfers.cpp"}
+SOURCE_CASES = ("allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
+    "allocators": "clear-programs.cpp",
     "companion": "companion.c",
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
     **{name: "clear_cases.c" for name in ("clears", "tiles", *FILTERS)},
@@ -158,15 +161,17 @@ def profile(work, user):
 
 
 def compile_probe(case, src, drive, host, *, cold_dxc=False):
-    draw = SOURCES[case].endswith(".c")
+    source = ALLOCATOR_HELPERS.get(case) or SOURCES[case]
+    draw = source.endswith(".c")
     compiler = "x86_64-w64-mingw32-clang" + ("" if draw else "++")
     found = shutil.which(compiler)
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
-    source = SOURCES[case]
     exe = drive / (case + ".exe")
     d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, "groups") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
+    if case == "copy-burst":
+        flags.append("-DCOPY_BURST")
     if cold_dxc:
         exe = drive / "Compiler/cold-dxc.exe"
         flags = ["-std=c++17", "-DCOLD_DXC"]
@@ -613,6 +618,86 @@ def stop_server(work, identity, env):
         raise ValueError("Scratch wineserver required forced shutdown")
 
 
+def run_allocators(work, identity, env, programs):
+    """Separate call-count checks from timed processes. Never time log printing."""
+    import statistics
+
+    def launch(case, args, tag, enabled, expected, trace=False):
+        check_prefix(work, identity, env)
+        opts = dict(env)
+        opts.pop("DXMT_LAB_TIMING", None)
+        if enabled:
+            opts["DXMT_LAB_STAGE_CACHE"] = "reuse"
+        if trace:
+            opts.update(DXMT_LAB_ALLOCATOR_STATS="1", DXMT_LAB_HITCHES="1")
+        log = work / (tag + ".out")
+        command([opts["WINELOADER"], "C:\\" + programs[case].name, *args],
+                work / "Prefix/drive_c", opts, log, 60)
+        text = log.read_text(errors="replace")
+        require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text) and
+                text.splitlines().count("RESULT: PASS: " + expected) == text.count("RESULT:") == 1,
+                f"Unexpected allocator results in {log}")
+        require(trace or not re.search(r"LAB(?:GPU|ALLOC|HITCH)", text),
+                "Allocator timing must run without diagnostic output")
+        return text
+
+    # Verify this specific driver responds before issuing the boundary workload.
+    for kind, type_id, words in (("copy", 3, 128), ("compute", 2, 5632), ("direct", 0, 6144)):
+        for workers in (1, 4, 8):
+            for enabled in (False, True):
+                count = 21 * workers
+                text = launch("allocators", [kind, str(workers)], f"{kind}-{workers}-{int(enabled)}",
+                              enabled, f"allocator type={kind} workers={workers} creates={count} "
+                              f"timed_resets={2304*workers} passes={2*workers} words={words*workers}", True)
+                builds, hits, skips, maps = (text.count(f"LABALLOC {k} {type_id}")
+                                              for k in ("build", "hit", "skip", "map"))
+                require(builds + hits + skips == count and maps == count - skips and
+                        text.count("LABALLOC ") == count + maps, "Incomplete allocator counters")
+                if not enabled:
+                    require(builds == count, "Expected private clear programs")
+                elif kind == "copy":
+                    require(skips == count, "COPY allocator built unused state")
+                else:
+                    require(1 <= builds <= workers and not skips, "Missing device-local reuse")
+                rows = re.findall(r"LABALLOCLOAD type=(\d+) calls=(\d+) totalNs=(\d+) maxNs=(\d+)", text)
+                require(len(rows) == 1 and tuple(map(int, rows[0][:2])) == (type_id, count)
+                        and int(rows[0][2]) >= int(rows[0][3]) > 0, "Inconsistent allocation totals")
+    for mode, enabled in (("basic", False), ("basic", True), ("capacity", True)):
+        expected = "4 words=18432" if mode == "basic" else "2 words=32"
+        text = launch("immediate", [mode], f"immediate-{mode}-{int(enabled)}", enabled,
+                      f"immediate mode={mode} batches={expected}", True)
+        require(text.count("LABALLOC map 3") == 1, "Expected exactly one backing allocation")
+
+    # Eight processes per arm. The large batch keeps the short measurement
+    # well above the timer resolution. Confirm every byte in a separate test.
+    samples = {key: ([], []) for key in ("create64", "new32", "pool32")}
+    for i, flag in enumerate("0110100110010110"):
+        enabled = flag == "1"
+        text = launch("copy-burst", ["copy", "1"], f"create-{i:02d}-{flag}", enabled,
+                      "allocator type=copy workers=1 creates=641 timed_resets=2304 passes=2 words=128")
+        found = re.findall(r"^ALLOC cold_n=1 .* warm_n=64 batches=9 .* create_median_us=(\d+\.\d+) ", text, re.M)
+        require(len(found) == 1 and float(found[0]) > 0, "Missing creation timing")
+        samples["create64"][enabled].append(float(found[0]))
+        text = launch("transfers", ["32", "--rows"], f"transfer-{i:02d}-{flag}", enabled,
+                      "transfer lists=32 bursts=28 checked_bytes=117440512")
+        frequency = re.findall(r"^SETUP qpc_hz=(\d+) ", text, re.M)
+        require(len(frequency) == 1 and int(frequency[0]) > 0, "Missing transfer clock")
+        for arm, key in (("churn", "new32"), ("reuse", "pool32")):
+            rows = re.findall(r"^TICKS pair=(\d+) order=(\d+) arm=" + arm + r" alloc=(\d+) record=(\d+) "
+                              r"submit=(\d+) wait=(\d+) cleanup=(\d+) total=(\d+)$", text, re.M)
+            require(len(rows) == 12, "Wrong transfer sample count")
+            elapsed = []
+            for n, values in enumerate(rows):
+                pair, order, *parts, total = map(int, values)
+                require(pair == n and order == ((n + (arm == "reuse")) % 2) and
+                        sum(parts) == total > 0, "Inconsistent transfer timing")
+                elapsed.append(total * 1e6 / int(frequency[0]))
+            samples[key][enabled].append(statistics.median(elapsed))
+    return "PASS allocators off/reuse median us " + " ".join(
+        f"{key}={statistics.median(a):.2f}/{statistics.median(b):.2f}" for key, (a, b) in samples.items())
+
+
+
 def run_cases(work, host, env, cases, hashes, dxc):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE))
@@ -624,6 +709,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
     src = work / "src"
     src.mkdir()
     inputs = {SOURCES[case] for case in cases}
+    if "allocators" in cases:
+        inputs.update(ALLOCATOR_HELPERS.values())
     if "clear_cases.c" in inputs:
         inputs.add("dxmt_draw_test.c")
     if "dxmt_draw_test.c" in inputs:
@@ -669,6 +756,11 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case == "allocators":
+                extra = {name: compile_probe(name, src, drive, host) for name in ALLOCATOR_HELPERS}
+                results[case] = run_allocators(work, identity, env, {case: programs[case], **extra})
+                print(results[case], flush=True)
+                continue
             if case in COLD_CASES:
                 results[case] = run_cold(case, cold_probe, work, identity, env)
                 print(results[case], flush=True)
