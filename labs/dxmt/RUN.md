@@ -236,3 +236,9 @@ Scratch retains `*.out` transcripts, build logs and, after all checks and
 server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
+
+## Texture setup
+
+Add `--case textures` to a source-built grid run. This case needs no shader compiler. A first and final verification run compare every eligible hit with Metal. Sixteen interleaved runs in between time only 4,096 size requests per process. Each process also exercises the placement bounds and round-trips 3,044,704 bytes across 63 mip and array subresources on the GPU. Mip tracker counters cover host allocation capacity, not video memory. The fixture repeats a small set of shapes by design. Its timings do not measure a game frame.
+
+For a CPU-only check on a Mac, run `python3 -IB labs/dxmt/tests/check46.py /path/to/patched/src` from the repository root. Point it at the applied source from the build. It exercises the cache and placement checks with address and undefined behavior sanitizers, including 80,000 concurrent lookups, reentry, collisions and invalid sizing results.

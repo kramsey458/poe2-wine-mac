@@ -52,6 +52,7 @@
 !/labs/dxmt/tests/*.c
 !/labs/dxmt/tests/*.cpp
 !/labs/dxmt/tests/check44.sh
+!/labs/dxmt/tests/check46.py
 !/labs/dxmt/tests/GridCheck.py
 !/labs/dxmt/tests/DirectCheck.py
 !/labs/dxmt/tests/passes.h

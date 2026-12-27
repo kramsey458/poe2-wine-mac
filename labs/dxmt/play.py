@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
+TEXTURES = ("off", "verify", "reuse")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
@@ -201,10 +202,11 @@ def display_ok():
 
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
-                image_filter="original", hitches=False):
+                image_filter="original", hitches=False, textures="off"):
     require(isinstance(hitches, bool) and (game or not hitches), "Frame diagnostics require a game launch.")
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
+    require(textures in TEXTURES and (game or textures == "off"), "Invalid texture mode or context.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -228,6 +230,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_STAGE_CACHE"] = "verify" if shaders == "verify" else "reuse"
         if shaders in ("parallel", "reuse-parallel"):
             env["DXMT_LAB_PARALLEL_STAGES"] = "1"
+        if textures != "off":
+            env.update(DXMT_LAB_LAYOUT=textures, DXMT_LAB_MIP_TRACKERS=textures)
         if hitches:
             env["DXMT_LAB_HITCHES"] = "1"
         if scaled:
@@ -363,12 +367,13 @@ def launch(args, account):
         timing = getattr(args, "timing", "standard")
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
+        textures = getattr(args, "textures", "off")
         hitches = getattr(args, "hitches", False)
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
-                          shaders=shaders, image_filter=image_filter, hitches=hitches)
+                          shaders=shaders, image_filter=image_filter, hitches=hitches, textures=textures)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
-                  f"Shader mode {shaders}. Picture filter {image_filter}. "
+                  f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Frame diagnostics {'on' if hitches else 'off'}. No launch.")
             return
         wait_idle(root, env, 10)
@@ -399,6 +404,8 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--textures", choices=TEXTURES, default="off",
+                           help="Compare or reuse repeated texture allocation metadata")
             p.add_argument("--hitches", action="store_true",
                            help="Record sparse frame timing counters in the private game log")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
