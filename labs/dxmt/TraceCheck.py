@@ -138,6 +138,13 @@ class Synthetic(unittest.TestCase):
         self.path.write_text(raw)
         result = run.evaluate_bindings("bindings-gs", self.path, report)
         self.assertEqual(result["geometry"][2], (3, 2, 5))
+        with self.assertRaises(ValueError):
+            run.evaluate_bindings("offsets-gs", self.path, report)
+        self.path.write_text(raw.replace("LABMESH eager", "LABOFFSETS full")
+                            .replace("LABMESH lazy", "LABOFFSETS offset"))
+        self.assertEqual(run.evaluate_bindings("offsets-gs", self.path, report), result)
+        with self.assertRaises(ValueError):
+            run.evaluate_bindings("bindings-gs", self.path, report)
         for before, after in (("LABMESH lazy", "LABMESH eager"), ("LABEND 80 80", ""),
                               ("LABBIND 6 1 0", "LABBIND 6 1 1"), ("bytes=1310720", "bytes=1"),
                               ("LABGPU 3 execute 1", "LABGPU 3 execute 2")):

@@ -30,6 +30,8 @@ Two DX12 threads can ask to read the same buffer using different number formats.
 
 Current source builds defer unused Metal object and mesh bindings for ordinary DX12 draws. They also fix vertex offsets and index widths on geometry draws. The [paired tests](RUN.md#draw-bindings) check direct and indirect output against a CPU reference. See the [CPU measurements](../../docs/Performance.md#recording-changing-draws) for the cost on changing and unchanged draws.
 
+A direct draw that stays on the same Metal buffer can now update just the offset. [Patch 51](patches/51-draw-offsets.patch) keeps the full binding on first use and after a buffer change. See [when this saves CPU time](../../docs/Performance.md#updating-offsets-between-draws).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

@@ -90,6 +90,14 @@ For each process the first two groups are medians per arm. For the third group t
 
 The runner sets `DXMT_LAB_BIND_PAIR=1` in test processes. For an independent diagnostic run, set `DXMT_LAB_NO_LAZY_MESH=1` in the driver environment before launch to keep eager emission. This leaves the corrected geometry addressing intact.
 
+### Offset updates
+
+With [patch 51](patches/51-draw-offsets.patch) you can add `--case offsets --case offsets-indirect --case offsets-gs --case offsets-inline` to the same command. These four cases compare full bindings against offset updates. Both lists defer mesh bindings. The original four cases still use full packets on both lists so they isolate mesh deferral. A mixed or missing policy fails the run.
+
+The default uses offsets only after a full binding in the same encoder and only if the allocator supplies the same Metal buffer. Geometry, tessellation or indirect consumers first receive the latest full bindings for the stages they need. Use `DXMT_LAB_DRAW_OFFSETS=0` on the DX12 process to return to full packets. Disabling mesh deferral also disables this optimization.
+
+For a CPU check, run `python3 -IB labs/dxmt/tests/check51.py /path/to/patched/src`. It tests the actual packet writer with synthetic handles, including a change in the upper 32 bits, zero offsets, mesh transitions, encoder boundaries and both diagnostic controls.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

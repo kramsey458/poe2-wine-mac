@@ -145,6 +145,20 @@ On one M5 Pro the previous serial path took **39.26 ns** per warm descriptor. A 
 
 Each number is a median of 48 means from [offscreen DX12 tests](../labs/dxmt/RUN.md#typed-buffer-views) with two shader compilers, both clear settings, three layouts, two warm phases and two typed descriptor kinds. Each mean covers 64 batches of 32 calls. This measures worker time including contention. It excludes barriers, GPU work and readback. Cold construction still pays for Metal objects. With four workers the combined lock took 7.72 µs per cold descriptor and the published path took 8.49 µs. We have no evidence that the old race caused a particular game freeze.
 
+## Updating offsets between draws
+
+After a shader table moves within the same Metal buffer, [patch 51](../labs/dxmt/patches/51-draw-offsets.patch) can record its new location alone. The [offset probes](../labs/dxmt/RUN.md#offset-updates) held mesh deferral constant and compared lists on the same queue. Each image contains 1,036 draws. Positive paired savings mean less CPU time recording and submitting the draws.
+
+| Direct draw pattern | Full packets | Offset updates | Paired saving |
+| --- | ---: | ---: | ---: |
+| Unchanged | 69.25 µs | 72.25 µs | −1.75 µs |
+| Infrequent changes | 73.00 µs | 74.50 µs | −0.50 µs |
+| Changing root arguments | 174.00 µs | 157.25 µs | 17.38 µs |
+| Changing vertex buffers, arguments and signatures | 201.50 µs | 172.25 µs | 31.75 µs |
+| Changes with pass boundaries | 232.00 µs | 205.75 µs | 26.12 µs |
+
+Four processes each ran 16 measured pairs per direct case after warmup. Savings use pair differences, so they can differ from the difference between the two medians. All 1,040 offset images and 1,040 mesh control images matched, including indirect, geometry and mixed index widths. The direct cases showed no consistent reduction in GPU time. Do not add these numbers to the measurements of patch 48 from a different run.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

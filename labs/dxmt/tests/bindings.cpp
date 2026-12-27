@@ -190,7 +190,12 @@ int main() {
   OK(d->CreateCommandQueue(&queue, IID_PPV_ARGS(&q)));
   OK(d->CreateCommandAllocator(queue.Type, IID_PPV_ARGS(&alloc)));
   for (unsigned arm = 0; arm != 2; ++arm) {
+#ifdef BIND_OFFSETS
+    require(SetEnvironmentVariableW(L"DXMT_LAB_NO_LAZY_MESH", L"0"), "defer mesh");
+    require(SetEnvironmentVariableW(L"DXMT_LAB_DRAW_OFFSETS", arm ? L"1" : L"0"), "offset policy");
+#else
     require(SetEnvironmentVariableW(L"DXMT_LAB_NO_LAZY_MESH", arm ? L"0" : L"1"), "policy");
+#endif
     OK(d->CreateCommandList(0, queue.Type, alloc.Get(), nullptr, IID_PPV_ARGS(&cmds[arm])));
     OK(cmds[arm]->Close());
   }

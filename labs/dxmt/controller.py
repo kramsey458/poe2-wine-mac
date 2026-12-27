@@ -15,6 +15,7 @@ REPO = HERE.parents[1]
 # Only reviewed, previously installed recipes. Never take keys from a package or CLI.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
 PREDECESSORS = (
+    "95298f2d3bc9358c111d1c1e216b7a51572b5bc91332767e743446b88d2d87e7",  # buffer views
     "f6f4c20ea9325dc70d2504cff89c90b1c78ed6fc54e02901a801e9bb42db95ba",  # texture views
     "ea70fdac41c32c4ad3f9a99ff0c4a101ce69d31656e2774cb8d737dae0ab603d",  # draw bindings
     "15b8ffd62dc819953edc9c40aa1f9578238f9af6d65c09a8775d202cb6d87a78",  # 0.23.0

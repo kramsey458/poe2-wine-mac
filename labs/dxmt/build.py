@@ -39,6 +39,7 @@ SOURCE_PATCHES = (
     "48-draw-bindings",
     "49-texture-views",
     "50-buffer-views",
+    "51-draw-offsets",
 )
 
 
