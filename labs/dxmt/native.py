@@ -51,6 +51,13 @@ FIXTURES = {
     "short": ("native/layer.hlsl", "LAYER_RS", []),
     "overlap": ("native/ember.hlsl", "EMBER_RS", []),
     "overlap-strict": ("native/ember.hlsl", "EMBER_RS", ["-Gis"]),
+    "near": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "near-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
+    "near-short": ("native/layer.hlsl", "LAYER_RS", []),
+    "near-loop": ("native/stress.hlsl", "STRESS_RS", []),
+    "forward": ("native/forward.hlsl", "FORWARD_RS", []),
+    "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
+    "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
 }
 
 
@@ -154,11 +161,21 @@ def main():
         run.check_returncode()
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
         shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
-        overlap, whole = name.startswith("overlap"), name.startswith("whole")
-        require(len(shared) == int(name == "rows" or overlap or whole) and all(shared),
+        scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
+        near = name.startswith("near")
+        require(len(shared) == int(name == "rows" or scene or whole) and all(shared),
                 f"{name} unexpected record reads")
-        if name in ("rows", "short") or overlap or whole:
-            votes = [("2", "1")] * 2 if overlap else [("3", "3")] * 2 if whole else []
+        # Whole records, then loads that must check every word themselves.
+        zeros = [tuple(map(int, n)) for n in re.findall(r"^LABNEAR (\d+) (\d+)$", run.stdout, re.MULTILINE)]
+        require(len(zeros) == (2 if name == "rows" else int(scene or near)) and all(n[0] for n in zeros)
+                and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
+                f"{name} unexpected near-zero reads")
+        if name in ("rows", "short") or scene or whole or near:
+            votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
+            if name == "near-loop":
+                votes = [("3", "1")] * 2
+            elif name.startswith("forward"):
+                votes = []
             require(sites == votes, f"{name} unexpected quad exits")
             continue
         quads = name.startswith("quad") or name == "edges"

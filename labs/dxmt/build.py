@@ -42,6 +42,7 @@ SOURCE_PATCHES = (
     "51-draw-offsets",
     "52-heap-payloads",
     "53-record-reads",
+    "57-near-zero-reads",
 )
 
 

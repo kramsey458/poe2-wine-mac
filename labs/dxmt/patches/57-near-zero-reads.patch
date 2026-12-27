@@ -1,0 +1,472 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -273,6 +273,7 @@
+   SM50_SHADER_FLAG_PIXEL_LOOPS = 1 << 3,
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
++  SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -281,7 +281,7 @@
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset
+     );
+ 
+-    llvm::Value *zero = nullptr;
++    llvm::Value *zero = nullptr, *near = nullptr;
+     if (Builder.hasSRVZeroRow() && SRV.structure_stride) {
+       // The fourth word is populated only by the matching D3D12 heap.
+       auto &b = Builder.builder;
+@@ -290,8 +290,12 @@
+       auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), b.getInt64Ty(), type});
+       auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
+       zero = b.CreateLoad(type, b.CreateGEP(entry, table, {slot, Builder.getInt(3)}));
++      if (Builder.hasSRVNearZero())
++        near = b.CreateTrunc(
++            b.CreateLoad(b.getInt64Ty(), b.CreateGEP(entry, table, {slot, Builder.getInt(2)})), Builder.getIntTy()
++        );
+     }
+-    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero};
++    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero, near};
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -390,6 +390,7 @@
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
+           .srvZeroRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_ZERO_ROW),
+           .srvRecordRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_RECORD_ROW),
++          .srvNearZero = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -111,6 +111,7 @@
+   bool defuseFma = false;
+   bool srvZeroRow = false;
+   bool srvRecordRow = false;
++  bool srvNearZero = false;
+ };
+ 
+ class AIRBuilder {
+@@ -126,6 +127,8 @@
+ 
+   bool hasSRVRecordRow() const { return options.srvZeroRow && options.srvRecordRow; }
+ 
++  bool hasSRVNearZero() const { return options.srvZeroRow && options.srvNearZero; }
++
+   /* Texture Operations */
+ 
+   std::pair<Value *, Value *>
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -33,6 +33,8 @@
+   uint32_t StructureStride;
+   bool GlobalCoherent;
+   llvm::Value *ZeroRow = nullptr;
++  // Words from Pointer to 2048 zero bytes behind the same resource.
++  llvm::Value *NearZero = nullptr;
+ };
+ 
+ struct CounterDescriptor {
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -135,6 +135,8 @@
+     std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
+   if (read_records_ && group_log && group_log[0] == '1' && !group_log[1])
+     std::fprintf(stderr, "LABRECORD %u\n", read_records_);
++  if ((near_records_ || near_words_) && group_log && group_log[0] == '1' && !group_log[1])
++    std::fprintf(stderr, "LABNEAR %u %u\n", near_records_, near_words_);
+   return block_map_[&entry.function->getEntryBlock()];
+ }
+ 
+@@ -1323,7 +1325,15 @@
+     unsigned within = (field % 8) + span <= 8 ? field % 8 : 0;
+     auto *start = ir.CreateMul(*Index, ir.getInt32(Buffer->StructureStride / 4));
+     Value *ptr = nullptr;
+-    if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
++    if (Buffer->NearZero && Buffer->StructureStride <= 2048) {
++      // Zeros at a known distance behind this resource let an invalid index
++      // pick another index instead of another pointer. The base then stays
++      // the same for every pixel that uses this descriptor.
++      auto *index = ir.CreateSelect(ir.CreateICmpULT(*Index, length), start, Buffer->NearZero);
++      ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      within = field;
++      ++near_records_;
++    } else if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
+       // These heaps end in 2048 zero bytes, the largest legal D3D12 stride.
+       // Every field of a longer record can then share one check. Choose the
+       // base and the first word apart so the reads keep a 32-bit index.
+@@ -1349,6 +1359,17 @@
+       ++read_triples_;
+     else if (mask == 15)
+       ++read_quads_;
++  } else if (Handle->resource_class == ResourceClass::SRV && Buffer->NearZero && Buffer->Metadata && !Coherent) {
++    // The field is not a constant. Keep one check for every word, and give
++    // the word that fails it the index of a zero.
++    auto *length = ir.CreateLShr(ir.CreateTrunc(Buffer->Metadata, ir.getInt32Ty()), 2);
++    for (unsigned i = 0; i < 4; i++) {
++      auto *word = ir.CreateAdd(Base, ir.getInt32(i));
++      auto *index = ir.CreateSelect(ir.CreateICmpULT(word, length), word, Buffer->NearZero);
++      auto *p = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(i));
++    }
++    ++near_words_;
+   } else {
+     for (unsigned i = 0; i < 4; i++) {
+       auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -41,6 +41,7 @@
+   llvm::air::AIRBuilder &air;
+   const EntryPoint &entry;
+   unsigned read_pairs_ = 0, read_triples_ = 0, read_quads_ = 0, read_records_ = 0;
++  unsigned near_records_ = 0, near_words_ = 0;
+ 
+   const llvm::Function *pcf_ = nullptr;
+   uint32_t output_control_point_count_ = 0;
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -65,6 +65,8 @@
+ 
+     if (validate_only)
+       return S_FALSE;
++    if (UseNearZeroReads() && desc_.Width >= kNearZeroReach)
++      return E_OUTOFMEMORY;
+     buffer = new Buffer(desc_.Width, device_->GetMTLDevice(), /* concurrent_views */ true);
+ 
+     Flags<BufferAllocationFlag> flags;
+@@ -75,10 +77,15 @@
+         pHeap->buffer_pages->observe(Offset, allocation_bytes >= desc_.Width ? allocation_bytes : 0);
+       if (pHeap->has_buffers)
+         pHeap->has_buffers->store(true, std::memory_order_release);
+-      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
++      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset, pHeap->zero_address));
+     } else {
+-      buffer->rename(buffer->allocate(flags));
++      buffer->rename(buffer->allocate(flags, UseNearZeroReads() ? kNearZeroBytes : 0));
+     }
++    if (UseNearZeroReads() && !NearZeroWords(buffer->current()->gpuAddress(), buffer->current()->zeroAddress())) {
++      ERR("D3D12Buffer: no zeros behind ", desc_.Width, " bytes");
++      buffer = nullptr; // not yet registered
++      return E_OUTOFMEMORY;
++    }
+     device_->RegisterResidencyAndVA(buffer->current());
+ 
+     return S_OK;
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -134,7 +134,7 @@
+ 
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+       const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
+-      const size_t rows = UseWholeRecordReads() ? 2048 / sizeof(ShaderVisibleDescriptorGPUStorage) : 1;
++      const size_t rows = UseWholeRecordReads() || UseNearZeroReads() ? 2048 / sizeof(ShaderVisibleDescriptorGPUStorage) : 1;
+       const auto tail = UseGroupedBufferReads() ? rows * sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
+       buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
+ 
+@@ -344,6 +344,20 @@
+         gpu_storage.SRVBuffer.metadata = 0;
+       }
+       gpu_storage.SRVBuffer.padding = zero_address_;
++      if (UseNearZeroReads()) {
++        // The distance is relative to the view, so a copy stays valid.
++        const bool empty = !Buffer || !Slice.byteLength;
++        std::optional<uint32_t> words;
++        if (!empty)
++          words = NearZeroWords(gpu_storage.SRVBuffer.pointer, Buffer->current()->zeroAddress());
++        if (words) {
++          gpu_storage.SRVBuffer.counter_pointer = *words;
++        } else {
++          if (!empty)
++            ERR("D3D12DescriptorHeap: buffer view at ", Slice.byteOffset, " reads as zero");
++          gpu_storage.SRVBuffer = {zero_address_, 0, 0, zero_address_};
++        }
++      }
+     }
+     publish(Index, Type::SRVBuffer);
+     return S_OK;
+@@ -355,6 +369,10 @@
+       return E_INVALIDARG;
+     if (!pDesc)
+       return E_INVALIDARG;
++    // Here a null structured or raw view needs a base pointer of its own.
++    if (UseNearZeroReads() && pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
++        (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
++      return AddShaderResourceView(Index, static_cast<Buffer *>(nullptr), BufferSlice{});
+     /**
+      * TODO: support null descriptor properly (respect different view dimensions)
+      */
+@@ -400,9 +418,12 @@
+       // A staging heap has no GPU address and a source heap can be
+       // released immediately. Resolve the guard in the destination.
+       if (dst->zero_address_) {
+-        if (kind == Type::SRVBuffer)
++        if (kind == Type::SRVBuffer) {
+           entry.SRVBuffer.padding = dst->zero_address_;
+-        else if (kind == Type::Null)
++          // An empty view reads the zeros of the heap that holds it.
++          if (UseNearZeroReads() && !entry.SRVBuffer.metadata)
++            entry.SRVBuffer = {dst->zero_address_, 0, 0, dst->zero_address_};
++        } else if (kind == Type::Null)
+           entry.ZeroFilled[3] = dst->zero_address_;
+       }
+       dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -22,6 +22,7 @@
+ #include "dxmt_texture.hpp"
+ #include <atomic>
+ #include <memory>
++#include <optional>
+ #include "util_env.hpp"
+ #include <cstdint>
+ #include <type_traits>
+@@ -74,6 +75,28 @@
+   return enabled;
+ }
+ 
++// Keep zeros behind every buffer resource. An invalid structured read can
++// then change its index and leave the base pointer alone.
++inline bool
++UseNearZeroReads() {
++  static const bool enabled = UseGroupedBufferReads() && env::getEnvVar("DXMT_LAB_NEAR_ZERO") == "1";
++  return enabled;
++}
++
++// The largest legal structure stride, and how far a 32-bit word index gets.
++constexpr uint64_t kNearZeroBytes = 2048;
++constexpr uint64_t kNearZeroReach = uint64_t(1) << 34;
++
++// Words from the start of a view to the zeros behind its resource. Without a
++// value the shader cannot get there, so the view must not be used as it is.
++inline std::optional<uint32_t>
++NearZeroWords(uint64_t view, uint64_t zeros) {
++  const uint64_t bytes = zeros - view;
++  if (!view || zeros < view || bytes % 4 || bytes >= kNearZeroReach)
++    return {};
++  return uint32_t(bytes / 4);
++}
++
+ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
+   SIZE_T Tag        : 5;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -133,6 +133,8 @@
+   }
+ 
+   WMT::Reference<WMT::Heap> heap;
++  WMT::Reference<WMT::Buffer> zeros;
++  uint64_t zero_address = 0;
+   std::shared_ptr<std::atomic_bool> has_buffers;
+   std::shared_ptr<HeapBufferPages> buffer_pages;
+ };
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
++#include <cstring>
+ 
+ namespace dxmt {
+ 
+@@ -32,6 +33,7 @@
+   ~MTLD3D12HeapImpl() {
+     if (heap)
+       device_->UnregisterResidency(heap);
++    zeros = {};
+     heap = {};
+   }
+ 
+@@ -85,13 +87,36 @@
+ 
+     WMTHeapInfo info;
+     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
+-    info.size = size_aligned;
++    // One page of zeros behind the heap. GetDesc and every capacity check
++    // use the requested size, so no resource can be placed on it.
++    const bool near_zero = UseNearZeroReads() && !(pDesc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
++    if (near_zero && size_aligned >= kNearZeroReach) {
++      ERR("D3D12Heap: no 32-bit reach across ", size_aligned, " bytes");
++      return E_OUTOFMEMORY;
++    }
++    info.size = size_aligned + (near_zero ? DXMT_PAGE_SIZE : 0);
+     info.sparse_page_size = WMTSparsePageSize16;
+     info.type = WMTHeapTypePlacement;
+ 
+     heap = device_->GetMTLDevice().newHeap(info);
+     if (!heap)
+       return E_OUTOFMEMORY;
++    if (near_zero) {
++      WMTBufferInfo row;
++      row.memory.set(0);
++      row.length = kNearZeroBytes;
++      row.options = WMTResourceHazardTrackingModeUntracked;
++      zeros = heap.newBuffer(row, size_aligned);
++      auto *bytes = zeros ? row.memory.get_accessible_or_null() : nullptr;
++      if (!bytes || !row.gpu_address) {
++        ERR("D3D12Heap: no zeros behind ", size_aligned, " bytes");
++        zeros = {};
++        heap = {}; // not yet registered
++        return E_OUTOFMEMORY;
++      }
++      std::memset(bytes, 0, kNearZeroBytes);
++      zero_address = row.gpu_address;
++    }
+ 
+     // Track one local heap, including all aliasing offsets. External
+     // allocations on a shared heap are outside this device's knowledge.
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -55,6 +55,7 @@
+               metal.supportsFamily(WMTGPUFamilyApple9);
+   return SM50_SHADER_FLAG((UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
+                           (UseWholeRecordReads() ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
++                          (UseNearZeroReads() ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) |
+                           (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
+                           (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -23,13 +23,16 @@
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+ #include <cassert>
++#include <cstring>
+ #include <mutex>
+ 
+ namespace dxmt {
+ 
+ std::atomic_uint64_t global_buffer_seq = {0};
+ 
+-BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
++BufferAllocation::BufferAllocation(
++    WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint64_t zero_bytes
++) :
+     info_(info),
+     flags_(flags) {
+   // (sub)allocate a minimum of 256B buffer so that texture can be created
+@@ -40,6 +43,10 @@
+     suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
+     info_.length = DXMT_PAGE_SIZE;
+   }
++  // The resource and its views keep their size. Only the allocation grows.
++  const uint64_t zero_offset = align(info_.length, 16);
++  if (zero_bytes)
++    info_.length = zero_offset + zero_bytes;
+   fenceTrackers.resize(suballocation_count_);
+   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+@@ -48,14 +55,19 @@
+   obj_ = device.newBuffer(info_);
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
++  if (zero_bytes && obj_ && gpuAddress_ && mappedMemory_) {
++    std::memset(reinterpret_cast<char *>(mappedMemory_) + zero_offset, 0, zero_bytes);
++    zeroAddress_ = gpuAddress_ + zero_offset;
++  }
+ };
+ 
+ BufferAllocation::BufferAllocation(
+     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
+-    uint64_t heap_offset
++    uint64_t heap_offset, uint64_t zero_address
+ ) :
+     info_(info),
+-    flags_(flags) {
++    flags_(flags),
++    zeroAddress_(zero_address) {
+   info_.length = info_.length;
+   suballocation_size_ = info_.length;
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
+@@ -196,7 +208,7 @@
+ }
+ 
+ Rc<BufferAllocation>
+-Buffer::allocate(Flags<BufferAllocationFlag> flags) {
++Buffer::allocate(Flags<BufferAllocationFlag> flags, uint64_t zero_bytes) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+@@ -211,11 +223,13 @@
+   info.memory.set(0);
+   info.length = length_;
+   info.options = options;
+-  return new BufferAllocation(device_, info, flags);
++  return new BufferAllocation(device_, info, flags, zero_bytes);
+ };
+ 
+ Rc<BufferAllocation>
+-Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
++Buffer::allocate(
++    Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset, uint64_t zero_address
++) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+@@ -231,7 +245,7 @@
+   info.length = length_;
+   info.options = options;
+   flags.set(BufferAllocationFlag::AllocatedOnHeap);
+-  return new BufferAllocation(device_, info, flags, heap, heap_offset);
++  return new BufferAllocation(device_, info, flags, heap, heap_offset, zero_address);
+ };
+ 
+ Rc<BufferAllocation>
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -117,6 +117,13 @@
+     return gpuAddress_;
+   }
+ 
++  // Start of the zero bytes behind this resource, or 0. They are outside its
++  // length, and only a D3D12 buffer that asked for them has any.
++  uint64_t
++  zeroAddress() const noexcept {
++    return zeroAddress_;
++  }
++
+   void
+   useSuballocation(uint32_t suballocation) noexcept {
+     current_suballocation_ = suballocation;
+@@ -154,10 +161,12 @@
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
+ 
+ private:
+-  BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+   BufferAllocation(
++      WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint64_t zero_bytes
++  );
++  BufferAllocation(
+       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
+-      uint64_t heap_offset
++      uint64_t heap_offset, uint64_t zero_address
+   );
+   void free();
+ 
+@@ -173,6 +182,7 @@
+ 
+   void *mappedMemory_;
+   uint64_t gpuAddress_;
++  uint64_t zeroAddress_ = 0;
+   uint32_t current_suballocation_ = 0;
+   uint32_t suballocation_size_;
+   uint32_t suballocation_count_ = 1;
+@@ -192,8 +202,9 @@
+     return current_.ptr();
+   }
+ 
+-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
+-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
++  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, uint64_t zero_bytes = 0);
++  Rc<BufferAllocation>
++  allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset, uint64_t zero_address = 0);
+ 
+   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+ 
