@@ -18,6 +18,10 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Texture views on demand
+
+When a game describes hundreds of ways to draw into one texture, DX12 now builds the Metal views as it uses them. It can also register large groups of views faster. [The measurements](../../docs/Performance.md#building-texture-views) show when this helps and when it costs a little more. The [recorder tests](RUN.md#texture-views) also cover multiple CPU threads recording draws against the same texture.
+
 ## Draw submission and geometry
 
 Current source builds defer unused Metal object and mesh bindings for ordinary DX12 draws. They also fix vertex offsets and index widths on geometry draws. The [paired tests](RUN.md#draw-bindings) check direct and indirect output against a CPU reference. See the [CPU measurements](../../docs/Performance.md#recording-changing-draws) for the cost on changing and unchanged draws.

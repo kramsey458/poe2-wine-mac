@@ -9,6 +9,65 @@ import report
 import run
 
 
+class TextureViews(unittest.TestCase):
+    @staticmethod
+    def views(eager):
+        lines = ["RTVSET qpc_hz=10000000"]
+        cases = [(0, 24, 0)]
+        for rep in range(1, 4):
+            cases += [(rep, 1, 0)]
+            for n in [24, 512, 8192]:
+                for dense in ([0, 1] if rep % 2 else [1, 0]):
+                    cases.append((rep, n, dense))
+        for rep, n, dense in cases:
+            lines.append(f"RTVSET rep={rep} views={n} dense={dense} used={5 if n > 1 else 1} "
+                         "register_us=3.50 cold_us=4.00 sparse_us=4.50 hot8192_us=99.00 "
+                         f"catchup_us={5 * dense}.00 release_us=7.00 bytes={836 if n > 1 else 256}")
+        if eager is not None:
+            lines += ["info:  LABVIEWS bin=0 textures=3 keys=3 made=3 unused=0",
+                      "info:  LABVIEWS bin=1 textures=7 keys=175 " +
+                      ("made=175 unused=0" if eager else "made=92 unused=83"),
+                      "info:  LABVIEWS bin=3 textures=12 keys=52236 " +
+                      ("made=52236 unused=0" if eager else "made=26142 unused=26094")]
+        return "\n".join([*lines, "PASS views 22 submissions"])
+
+    def test_counts_and_separate_measurement(self):
+        for setting in (None, True, False):
+            text = self.views(setting)
+            values = run.evaluate_views(text, traced=setting is not None, eager=setting)
+            self.assertEqual(len(values), 7)
+            self.assertEqual(values[8192, 0], [(8, 99, 7)] * 3)
+            self.assertEqual(values[512, 1], [(13, 99, 7)] * 3)
+        with self.assertRaises(ValueError):
+            run.evaluate_views(self.views(True), traced=True)
+        with self.assertRaises(ValueError):
+            run.evaluate_views(self.views(False))
+
+    def test_drop_or_corruption(self):
+        text = self.views(False)
+        for old, new in [("unused=83", "unused=82"), ("used=5", "used=2"), ("4.50", "3.00"),
+                         ("bytes=836", "bytes=837"), ("catchup_us=0.00", "catchup_us=1.00"),
+                         ("rep=3", "rep=2"), ("99.00", "nan"), ("RTVSET qpc", "qpc"),
+                         ("submissions", "submissions\nFAIL"), ("bin=3", "bin=1")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                run.evaluate_views(text.replace(old, new, 1), traced=True)
+
+    def test_thread_counts(self):
+        text = "THREADVIEWS qpc_hz=10000000 batch=128 blocks=96\n"
+        for rep, n, same in [(0, 24, 1), (1, 24, 1), (1, 24, 0), (1, 512, 1), (1, 512, 0),
+                             (2, 24, 0), (2, 24, 1), (2, 512, 0), (2, 512, 1)]:
+            size = {(24, 1): 2056, (24, 0): 2380, (512, 1): 43536, (512, 0): 43860}[n, same]
+            text += (f"THREADVIEWS rep={rep} workers=4 views={n} same={same} cold_overlap=0 "
+                     "cold_max_us=5.00 publish_us=3.00 duplicate_max_us=1.20 clean_p95_us=3.00 "
+                     f"mixed_p95_us=5.00 mixed_max_us=6.00 inside=1 inside_p95_us=4.00 bytes={size}\n")
+        text += "PASS viewthreads workers=4 cases=9 lists=36"
+        self.assertEqual(run.evaluate_viewthreads(text, 4), 0)
+        for old, new in [("inside=1", "inside=289"), ("inside=1", "inside=0"), ("2056", "2044"),
+                         ("lists=36", "lists=9"), ("mixed_max_us=6.00", "mixed_max_us=4.50")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                run.evaluate_viewthreads(text.replace(old, new, 1), 4)
+
+
 class Synthetic(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

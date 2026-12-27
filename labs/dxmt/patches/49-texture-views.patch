@@ -1,0 +1,467 @@
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -26,6 +26,8 @@
+ #include "util_flags.hpp"
+ #include "util_svector.hpp"
+ #include <atomic>
++#include <bit>
++#include <variant>
+ #include <memory>
+
+ namespace dxmt {
+@@ -41,6 +43,8 @@
+   Shared = 5,
+   ShaderReadonly = 6,
+   AllocatedOnHeap = 7,
++  PublishViews = 8,
++  EagerViews = 9,
+ };
+
+ struct TextureViewDescriptor {
+@@ -50,12 +54,14 @@
+   uint32_t miplevelCount   : 4 = 1;
+   uint32_t firstArraySlice : 12 = 0;
+   uint32_t arraySize       : 12 = 1;
++  bool operator==(const TextureViewDescriptor &) const = default;
+ };
+
+ struct TextureViewKey {
++  static constexpr unsigned IndexBits = 28;
+   union {
+     struct {
+-      uint64_t index       : 28;
++      uint64_t index       : IndexBits;
+       uint64_t mip_count   : 4;
+       uint64_t mip_start   : 4;
+       uint64_t array_start : 12;
+@@ -158,12 +164,84 @@
+   }
+ };
+
++// The allocation pins every published object. Neither slots nor objects
++// move as descriptors are registered. Only a cold miss takes the fill lock.
++// Block b contains ordinals [2^b, 2^(b+1)). Missing blocks cost one pointer.
++template<class View, class Release, unsigned Inline, unsigned Bits>
++class PublishedViews {
++  static_assert(std::has_single_bit(Inline) && Bits <= 32);
++  static constexpr unsigned Start = std::countr_zero(Inline);
++  static_assert(Bits > Start);
++
++  struct Slot {
++    std::atomic<View *> ptr{nullptr};
++    ~Slot() {
++      if (auto *p = ptr.load(std::memory_order_relaxed))
++        Release{}(p);
++    }
++  };
++  struct Directory {
++    std::atomic<Slot *> blocks[Bits - Start]{};
++    ~Directory() {
++      for (auto &block : blocks)
++        delete[] block.load(std::memory_order_relaxed);
++    }
++  };
++
++  Slot local_[Inline];
++  std::atomic<Directory *> extra_{nullptr};
++  dxmt::mutex fill_;
++
++  template<bool Create>
++  Slot *slot(uint32_t index) {
++    if (index < Inline)
++      return &local_[index];
++    auto *dir = extra_.load(std::memory_order_acquire);
++    if (!dir) {
++      if constexpr (!Create)
++        return nullptr;
++      dir = new Directory();
++      extra_.store(dir, std::memory_order_release);
++    }
++    const auto b = std::bit_width(index) - 1;
++    const uint32_t base = 1u << b;
++    auto &entry = dir->blocks[b - Start];
++    auto *block = entry.load(std::memory_order_acquire);
++    if (!block) {
++      if constexpr (!Create)
++        return nullptr;
++      block = new Slot[base];
++      entry.store(block, std::memory_order_release);
++    }
++    return &block[index - base];
++  }
++
++public:
++  ~PublishedViews() {
++    delete extra_.load(std::memory_order_relaxed);
++  }
++
++  template<class Create>
++  View &get(uint32_t index, Create create) {
++    if (auto *s = slot<false>(index))
++      if (auto *v = s->ptr.load(std::memory_order_acquire))
++        return *v;
++    std::lock_guard<dxmt::mutex> lock(fill_);
++    auto &target = slot<true>(index)->ptr;
++    if (auto *v = target.load(std::memory_order_relaxed))
++      return *v;
++    auto *v = create();
++    target.store(v, std::memory_order_release);
++    return *v;
++  }
++};
++
+ class TextureAllocation final : public Allocation {
+   friend class Texture;
+
+   /**
+    * notes on thread-safety:
+-   * all states in `TextureAllocation` is either immutable or only accessed by `dxmt-encode-thread`
++   * D3D12 recorders can resolve views concurrently. The allocation owns each view until retirement.
+    */
+
+ public:
+@@ -206,7 +284,11 @@
+   WMT::Reference<WMT::Buffer> buffer_;
+   uint32_t version_ = 0;
+   Flags<TextureAllocationFlag> flags_;
+-  small_vector<TextureViewRef, 4> cached_view_;
++  struct ReleaseView {
++    void operator()(TextureView *v) const { v->decRef(); }
++  };
++  using Published = PublishedViews<TextureView, ReleaseView, 4, TextureViewKey::IndexBits>;
++  std::variant<small_vector<TextureViewRef, 4>, Published> views_;
+ };
+
+ class Texture {
+@@ -216,6 +298,14 @@
+   void decRef();
+
+   TextureViewKey createView(TextureViewDescriptor const &descriptor);
++
++  // Only sampled on resource release in an instrumented D3D12 session.
++  std::pair<unsigned, unsigned> viewCounts() {
++    std::shared_lock<dxmt::shared_mutex> read(mutex_);
++    const uint32_t resolved = current_->flags().test(TextureAllocationFlag::EagerViews)
++        ? current_->version_ : resolved_.load(std::memory_order_relaxed);
++    return {version_, resolved};
++  }
+
+   constexpr TextureAllocation *
+   current() {
+@@ -323,7 +413,7 @@
+
+   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
+
+-  Texture(const WMTTextureInfo &info, WMT::Device device);
++  Texture(const WMTTextureInfo &info, WMT::Device device, bool index_views = false, bool measure_views = false);
+
+   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
+
+@@ -338,6 +428,10 @@
+   uint32_t version_ = 0;
+   std::atomic<uint32_t> refcount_ = {0u};
+
++  TextureViewDescriptor baseDescriptor() const;
++  const bool index_views_ = false, measure_views_ = false;
++  std::atomic<uint32_t> resolved_{0};
++  std::unique_ptr<uint32_t[]> viewIndex_;
+   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
+   dxmt::shared_mutex mutex_;
+   WMT::Device device_;
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -21,6 +21,7 @@
+ #include "wsi_platform.hpp"
+ #include <atomic>
+ #include <cassert>
++#include <new>
+
+ namespace dxmt {
+
+@@ -63,6 +64,8 @@
+     mappedMemory(mapped_buffer),
+     buffer_(std::move(buffer)),
+     flags_(flags) {
++  if (flags.test(TextureAllocationFlag::PublishViews))
++    views_.emplace<Published>();
+   auto info_copy = info;
+   obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
+
+@@ -80,6 +83,8 @@
+     descriptor(descriptor),
+     obj_(std::move(texture)),
+     flags_(flags) {
++  if (flags.test(TextureAllocationFlag::PublishViews))
++    views_.emplace<Published>();
+   mappedMemory = nullptr;
+   gpuResourceID = textureDescriptor.gpu_resource_id;
+   machPort = textureDescriptor.mach_port;
+@@ -98,53 +103,108 @@
+
+ void
+ Texture::prepareAllocationViews(TextureAllocation *allocation) {
+-  if (allocation->version_ < 1) {
+-    allocation->cached_view_.push_back(new TextureView(allocation));
+-    allocation->version_ = 1;
+-  }
+-  std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+-  for (unsigned version = allocation->version_; version < version_; version++) {
+-    allocation->cached_view_.push_back(new TextureView(allocation, version, viewDescriptors_[version]));
+-  }
+-  allocation->version_ = version_;
+-}
+-
+-TextureViewKey
+-Texture::createView(TextureViewDescriptor const &descriptor) {
+-  std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+-  unsigned i = 0;
+-  for (; i < version_; i++) {
+-    if (viewDescriptors_[i].format != descriptor.format)
+-      continue;
+-    if (viewDescriptors_[i].type != descriptor.type)
+-      continue;
+-    if (viewDescriptors_[i].firstMiplevel != descriptor.firstMiplevel)
+-      continue;
+-    if (viewDescriptors_[i].miplevelCount != descriptor.miplevelCount)
+-      continue;
+-    if (viewDescriptors_[i].firstArraySlice != descriptor.firstArraySlice)
+-      continue;
+-    if (viewDescriptors_[i].arraySize != descriptor.arraySize)
+-      continue;
+-    return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+-  }
+-  viewDescriptors_.push_back(descriptor);
+-  version_ = version_ + 1;
+-  return TextureViewKey(descriptor, i, info_.mipmap_level_count);
+-}
+-
+-Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device) :
+-    info_(descriptor),
+-    device_(device) {
+-
+-  viewDescriptors_.push_back({
++  auto &views = std::get<0>(allocation->views_);
++  // Commit one ordinal per successful insertion. A failed expansion may
++  // be retried without recreating or renumbering the earlier entries.
++  while (allocation->version_ < version_) {
++    unsigned i = allocation->version_;
++    views.push_back(i ? new TextureView(allocation, i, viewDescriptors_[i]) : new TextureView(allocation));
++    ++allocation->version_;
++  }
++}
++
++// A bucket narrows the search. A hit still requires all six fields,
++// including the exact view format with swizzles, to match.
++static unsigned
++viewBucket(TextureViewDescriptor d) {
++  uint32_t h = uint32_t(d.format) | (uint32_t(d.type) << 24);
++  uint32_t shape = d.firstMiplevel | (d.miplevelCount << 4) |
++      (d.firstArraySlice << 8) | (uint32_t(d.arraySize) << 20);
++  h = (h * 0x9e3779b1u + shape) * 0x85ebca6bu;
++  h = (h ^ (h >> 16)) * 0xc2b2ae35u;
++  return h ^ (h >> 16);
++}
++
++TextureViewDescriptor
++Texture::baseDescriptor() const {
++  return {
+       .format = ORIGINAL_FORMAT(info_.pixel_format),
+       .type = info_.type,
+       .firstMiplevel = 0,
+       .miplevelCount = info_.mipmap_level_count,
+       .firstArraySlice = 0,
+       .arraySize = arrayLength(),
+-  });
++  };
++}
++
++TextureViewKey
++Texture::createView(TextureViewDescriptor const &descriptor) {
++  if (index_views_ && descriptor == baseDescriptor())
++    return fullView;
++  // Stable append-only ordinals. A zero bucket is empty. The optional
++  // index is at most half full. Small tables use the original inline array.
++  auto probe = [&](const TextureViewDescriptor &d, unsigned mask) {
++    auto i = viewBucket(d) & mask;
++    while (viewIndex_[i] && !(viewDescriptors_[viewIndex_[i] - 1] == d))
++      i = (i + 1) & mask;
++    return i;
++  };
++
++  unsigned slot = 0;
++  auto find = [&]() -> unsigned {
++    if (viewIndex_) {
++      slot = probe(descriptor, 2 * std::bit_ceil(version_) - 1);
++      if (viewIndex_[slot])
++        return viewIndex_[slot] - 1;
++    } else {
++      for (unsigned i = 0; i < version_; ++i)
++        if (viewDescriptors_[i] == descriptor)
++          return i;
++    }
++    return version_;
++  };
++
++  // An uncontended append takes just one lock. Under contention let
++  // duplicate registrations proceed together. Always recheck after a miss.
++  std::unique_lock<dxmt::shared_mutex> lock(mutex_, std::defer_lock);
++  if (index_views_ && !lock.try_lock()) {
++    std::shared_lock<dxmt::shared_mutex> read(mutex_);
++    if (auto index = find(); index != version_)
++      return TextureViewKey(descriptor, index, info_.mipmap_level_count);
++  }
++  if (!lock.owns_lock())
++    lock.lock();
++  const unsigned index = find();
++  if (index != version_)
++    return TextureViewKey(descriptor, index, info_.mipmap_level_count);
++  if (index == (1u << TextureViewKey::IndexBits))
++    throw std::bad_alloc(); // A larger ordinal would alias view zero.
++  const bool grow = index_views_ && index >= 64 && std::has_single_bit(index);
++  if (grow)
++    viewIndex_.reset();
++  viewDescriptors_.push_back(descriptor);
++  ++version_;
++  if (grow) {
++    // Release the previous index before growing mandatory storage. An
++    // allocation failure here leaves a correct linear lookup at any size.
++    viewIndex_.reset(new (std::nothrow) uint32_t[4 * index]());
++    if (viewIndex_) {
++      for (unsigned i = 0; i < version_; ++i)
++        viewIndex_[probe(viewDescriptors_[i], 4 * index - 1)] = i + 1;
++    }
++  } else if (viewIndex_) {
++    viewIndex_[slot] = index + 1;
++  }
++  return TextureViewKey(descriptor, index, info_.mipmap_level_count);
++}
++
++Texture::Texture(const WMTTextureInfo &descriptor, WMT::Device device, bool index_views, bool measure_views) :
++    info_(descriptor),
++    index_views_(index_views),
++    measure_views_(measure_views),
++    device_(device) {
++
++  viewDescriptors_.push_back(baseDescriptor());
+   version_ = 1;
+   fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
+ }
+@@ -254,10 +314,47 @@
+
+ TextureView &
+ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
++  if (auto *views = std::get_if<TextureAllocation::Published>(&allocation->views_)) {
++    const unsigned index = key.index;
++    return views->get(index, [&]() {
++      TextureView *view;
++      if (index == 0) {
++        view = new TextureView(allocation);
++      } else {
++        TextureViewDescriptor desc;
++        {
++          std::shared_lock<dxmt::shared_mutex> lock(mutex_);
++          assert(index < version_);
++          desc = viewDescriptors_[index];
++        }
++        // Do not block descriptor registration on a call into Metal.
++        view = new TextureView(allocation, index, desc);
++      }
++      view->incRef();
++      if (measure_views_)
++        resolved_.fetch_add(1, std::memory_order_relaxed);
++      return view;
++    });
++  }
++
++  auto &views = std::get<0>(allocation->views_);
++  if (allocation->flags().test(TextureAllocationFlag::EagerViews)) {
++    // Synchronized reference path for paired D3D12 diagnostics.
++    {
++      std::shared_lock<dxmt::shared_mutex> read(mutex_);
++      if (allocation->version_ == version_)
++        return *views[key.index];
++    }
++    std::unique_lock<dxmt::shared_mutex> lock(mutex_);
++    if (allocation->version_ != version_)
++      prepareAllocationViews(allocation);
++    return *views[key.index];
++  }
+   if (unlikely(allocation->version_ != version_)) {
++    std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+     prepareAllocationViews(allocation);
+   }
+-  return *allocation->cached_view_[key.index];
++  return *views[key.index];
+ }
+
+ TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -247,8 +247,11 @@
+         break;
+       }
+     }
+-    texture = new Texture(texture_info, device_->GetMTLDevice());
++    static const bool indexed_views = env::getEnvVar("DXMT_LAB_VIEW_INDEX") != "off";
++    static const bool eager_views = env::getEnvVar("DXMT_LAB_VIEWS") == "eager";
++    texture = new Texture(texture_info, device_->GetMTLDevice(), indexed_views, device_->view_stats.enabled);
+     Flags<TextureAllocationFlag> flags = {};
++    flags.set(eager_views ? TextureAllocationFlag::EagerViews : TextureAllocationFlag::PublishViews);
+     // A shader-read-only texture needs only the existing whole-allocation
+     // tracker. D3D12 copy and heap hazards are tracked independently.
+     static const auto mode = env::getEnvVar("DXMT_LAB_MIP_TRACKERS");
+@@ -292,6 +295,15 @@
+   };
+
+   ~MTLD3D12Texture() {
++    if (device_->view_stats.enabled && texture && texture->current()) {
++      auto [keys, made] = texture->viewCounts();
++      auto &b = device_->view_stats.bins[keys < 9 ? 0 : keys <= 64 ? 1 : keys <= 512 ? 2 : 3];
++      b.textures.fetch_add(1, std::memory_order_relaxed);
++      b.keys.fetch_add(keys, std::memory_order_relaxed);
++      b.made.fetch_add(made, std::memory_order_relaxed);
++      if (made && keys > made)
++        b.unused.fetch_add(keys - made, std::memory_order_relaxed);
++    }
+     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+       device_->UnregisterResidency(texture->current()->texture());
+   }
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -269,6 +269,13 @@
+     ClearRTVPrograms graphics;
+   } clear_programs;
+
++  struct ViewStats {
++    bool enabled = false;
++    struct Bin {
++      std::atomic<uint64_t> textures{0}, keys{0}, made{0}, unused{0};
++    } bins[4];
++  } view_stats;
++
+   struct MipStats {
+     std::atomic<uint64_t> calls{0}, eligible{0}, placed{0}, heap_count{0}, bytes{0};
+   } mip_stats;
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -152,9 +152,19 @@
+   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
+       adapter_(adapter),
+       command_library(adapter_->GetMTLDevice()),
+-      min_feature_level_(min_feature_level) {}
++      min_feature_level_(min_feature_level) {
++    view_stats.enabled = time_allocators_;
++  }
+
+   ~MTLD3D12DeviceImpl() {
++    if (view_stats.enabled) {
++      for (unsigned i = 0; i < 4; ++i) {
++        auto &b = view_stats.bins[i];
++        if (auto n = b.textures.load())
++          Logger::info(str::format("LABVIEWS bin=", i, " textures=", n, " keys=", b.keys.load(),
++                                   " made=", b.made.load(), " unused=", b.unused.load()));
++      }
++    }
+     if (auto calls = mip_stats.calls.load())
+       Logger::info(str::format("LABMIPS calls=", calls, " eligible=", mip_stats.eligible.load(),
+                                " placed=", mip_stats.placed.load(), " dynamic=", mip_stats.heap_count.load(),

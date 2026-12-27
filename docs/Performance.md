@@ -113,6 +113,24 @@ We [alternate the two paths inside one process](../labs/dxmt/RUN.md#draw-binding
 
 The same tests caught two independent geometry errors. A non-indexed draw could fetch from vertex zero despite a nonzero starting vertex. An indirect draw could fetch 16-bit indices as 32-bit values or vice versa when the command supplied its own index view. The corrected driver passed the pixel checks on both paths.
 
+## Building texture views
+
+A game can describe thousands of slices and mip levels for a single texture. Binding just one used to build wrappers for the entire list. [Patch 49](../labs/dxmt/patches/49-texture-views.patch) creates only the requested ones and indexes larger descriptor sets. It also prevents concurrent recorders from growing the same list under a shared lock.
+
+These are median CPU times for registration and initial binding in an [offscreen render target test](../labs/dxmt/RUN.md#texture-views) on an M5 Pro. Each cell has six samples across two processes. The prior build includes patch 48. The last two columns use one new binary with its synchronized eager control and its default path. Timings exclude 8,192 separate hot binds, release, readback and the GPU wait.
+
+| Registered | Bound | Prior build | Eager control | On demand |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 4.10 µs | 3.25 µs | 2.60 µs |
+| 24 | 5 | 36.60 µs | 36.10 µs | 11.65 µs |
+| 24 | All | 34.75 µs | 40.70 µs | 47.80 µs |
+| 512 | 5 | 659.45 µs | 669.35 µs | 28.75 µs |
+| 512 | All | 678.50 µs | 703.35 µs | 695.80 µs |
+| 8,192 | 5 | 21.02 ms | 19.83 ms | 0.31 ms |
+| 8,192 | All | 21.01 ms | 19.16 ms | 11.29 ms |
+
+Sparse sets saved the most. When every view was bound, setup took a little longer for 24 and 512 views. These results measure one setup operation. They do not establish a frame rate increase or show that PoE uses such large arrays. The [optional texture counts](../labs/dxmt/Play.md#interpreting-texture-counts) can check that assumption in a real session.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.
