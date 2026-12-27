@@ -26,6 +26,8 @@ A query starting at or beyond the backed prefix now returns the length of the re
 
 [The timing probe](../tests/TailQueryBench.c) maps a 164 KiB file at fixed alignment and checks the start, first unbacked page and final page of 1 MiB, 4 GiB and 100 GiB views. It times 501 complete Windows `VirtualQuery` calls at each position. The placement matters because the original protection tables cover 4 GiB at a time. This measures a particular query, without assuming how often the game uses it.
 
+New DXMT grid builds also include [the query shortcut](../engine/query-tail.patch). In consecutive runs on one Apple silicon Mac with no compiler jobs, the median time to query the first unbacked page of a 4 GiB view fell from 58.1 to 1.2 microseconds. For a 100 GiB view it fell from 58.2 to 1.1 microseconds. A 1 MiB view took about 1.3 microseconds in either build. Both builds passed the growth and concurrent reader checks below. These are timings for one operation on a temporary file. The game’s query frequency is unknown.
+
 ## Independent check
 
 [FileViewCheck.c](../tests/FileViewCheck.c) creates a temporary Windows file. It checks rejected operations, partial pages, writes, offsets, two views, repeated commits and a 100 GiB reservation. Compile it with the same LLVM MinGW toolchain as Wine and run in an expendable prefix. No game or Apple graphics files are required.

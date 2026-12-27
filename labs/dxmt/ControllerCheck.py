@@ -112,6 +112,25 @@ class Adapter(unittest.TestCase):
         self.check_active("B")
         self.assertTrue(self.host.called and self.wait.called)
 
+    def test_original_grid_can_refresh_and_restore(self):
+        self.manifest = dict(self.manifest, tree=play.receipt.BASE_GRID_TREE)
+        for tag, recipe in (("A", self.old), ("B", self.new)):
+            self.package(tag, recipe)
+        self.save("A", [self.entry("A"), self.other])
+        self.call("register", "A")
+        self.call("update", "B")
+        self.check_active("B")
+        self.call("restore")
+        self.check_active("A")
+
+    def test_no_grid_switch_via_renderer_update(self):
+        self.call("register", "A")
+        self.manifest = dict(self.manifest, tree=play.receipt.BASE_GRID_TREE)
+        self.package("B", self.new)
+        with self.assertRaisesRegex(ValueError, "cannot change Wine"):
+            self.call("update", "B")
+        self.check_active("A")
+
     def test_same_recipe_preserves_other_profile(self):
         self.recipe.return_value = self.old
         self.package("B", self.old)

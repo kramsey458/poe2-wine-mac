@@ -44,6 +44,8 @@ LAB="$HOME/DXMTInputs"
 
 Both builders need new output directories. After an interruption, keep successful outputs and move just the failed output aside before retrying that command. Preserve the entire `grid-wine` folder, including `target` and `llvm/bin`. The local check inspects the Wine receipt, build tools, LLVM version and library presence, and the architecture of LLVMCore. The builders perform the full source and linking checks.
 
+New Wine builds include the [faster query for unused space in growing files](../../docs/FileViews.md#querying-the-unused-address-range). If you already have a working profile, you can keep it. Refreshing the renderer keeps the original Wine files. To try the new Wine code, build a fresh grid engine and use a separate profile. Keep the original folder and its verification hash together.
+
 ## 3. Build and start in Finder
 
 Open **DXMT.command** from the root of the checkout in Finder. For a check without a game, choose **I** and select the prepared **DXMTInputs** folder. The menu closes after a successful check. Reopen **DXMT.command** for the build. After the host and folder checks, each missing or invalid input group has a **[FIX]** entry and a suggested repair. If you selected the wrong folder, type **R** to try another. Keep any successful builds.

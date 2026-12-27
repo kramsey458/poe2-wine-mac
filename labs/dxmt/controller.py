@@ -80,8 +80,9 @@ def attest_idle(folder, root, expected):
                  "lib/wine/x86_64-windows/nvapi64.dll", "lib/wine/x86_64-windows/nvngx.dll"):
         desk.need(not os.path.lexists(engine / path), "Only an unmodified x64 grid runtime is eligible.")
     receipt = play.receipt
-    # Never use paths, module names, executables or tree selection from JSON.
-    manifest = receipt.manifest(engine, receipt.LAB_GRID_TREE)
+    # Match a pinned grid tree and all its mandatory host files. The
+    # approved build cannot supply paths, module names or executables.
+    manifest = receipt.grid_manifest(engine, expected["tree"])
     desk.need(manifest == expected and manifest["wow64"] is False,
               "Installed Wine or its signed host differs from the approved build.")
     server = engine / "bin/wineserver"
@@ -126,7 +127,7 @@ def dispatch_locked(folder, args):
                   "Unrecognized or stale renderer recipe.")
         # Load only this checkout's code. Older keys authorize prior installations only.
         wine = data["wine"]
-        desk.need(wine["tree"] == play.receipt.LAB_GRID_TREE and wine["wine"] == play.receipt.VERSION
+        desk.need(wine["tree"] in play.receipt.LAB_GRID_TREES and wine["wine"] == play.receipt.VERSION
                   and wine["wow64"] is False and data["dxc"] == play.probe.DXC
                   and data["cases"] == list(play.CASES), "Unsupported build proof.")
         if key == current and role != "update":

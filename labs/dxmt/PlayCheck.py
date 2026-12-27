@@ -157,7 +157,7 @@ class Recipe(unittest.TestCase):
         names = {c.args[0].name for c in observe.call_args_list}
         self.assertTrue({"present_lead.hpp", "llvm.py", "wine-grid.patch", "poe2.patch",
                          "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
-                         "display-readers.patch", "frame-queue.patch", "activation.patch",
+                         "display-readers.patch", "frame-queue.patch", "activation.patch", "query-tail.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
@@ -224,7 +224,8 @@ class Lifecycle(unittest.TestCase):
             results = {k:play.probe.evaluate(k, work/(k+".out"), play.report) for k in play.CASES}
             hashes = play.digests(play.outputs(self.args.output))
             self.assertEqual(hashes["winemetal.so"], args[args.index("--bridge-sha256")+1])
-            write(work/"results.json", json.dumps(dict(tree=play.receipt.LAB_GRID_TREE, sha256=hashes,
+            tree = json.loads((self.args.engine / play.receipt.NAME).read_bytes())["tree"]
+            write(work/"results.json", json.dumps(dict(tree=tree, sha256=hashes,
                                                         dxc=play.probe.DXC, results=results)))
         elif args[0] == str(self.args.profile / "Wine/bin/wineserver"):
             self.assertEqual(args[1:], ["-w"])
@@ -286,6 +287,18 @@ class Lifecycle(unittest.TestCase):
         play.build(self.args)
         self.args.source_sha256 = play.probe.digest(self.args.output / play.STAMP)
 
+    def test_first_grid_keeps_its_own_probes_and_profile(self):
+        r = play.receipt
+        manifest = r.grid_manifest(self.args.engine, r.BASE_GRID_TREE)
+        write(self.args.engine / r.NAME, json.dumps(manifest))
+        self.assemble()
+        with self.assertRaises(ValueError):
+            play.check_results(self.args.output / "probes", play.digests(play.outputs(self.args.output)),
+                               r.LAB_GRID_TREE)
+        play.prepare(self.args, ACCOUNT)
+        self.assertEqual(json.loads((self.args.profile / play.STAMP).read_bytes())["wine"], manifest)
+        self.assertIn("import", self.events)
+
     def test_clean_and_grid(self):
         self.assemble()
         for flag in (True,False):
@@ -327,7 +340,7 @@ class Lifecycle(unittest.TestCase):
         work = self.args.output/"probes"
         write(work/"companion.out", "FAIL\n")
         with self.assertRaises(ValueError):
-            play.check_results(work, play.digests(play.outputs(self.args.output)))
+            play.check_results(work, play.digests(play.outputs(self.args.output)), play.receipt.LAB_GRID_TREE)
 
     def test_mixed_modules_and_prefix(self):
         self.assemble()

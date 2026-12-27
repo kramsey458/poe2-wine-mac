@@ -56,7 +56,7 @@ def recipe():
     files += [driver.PATCH_DIR / (name + ".patch") for name in driver.WINDOWS_PATCHES + driver.SOURCE_PATCHES]
     files += [REPO / "engine" / name for name in ("build.py", "assemble.py", "receipt.py", "sources.lock")]
     files += [REPO / "engine" / (name + ".patch") for name in (
-        "poe2", "file-reserve", "lazy-dns", "game-space", "display-readers", "frame-queue", "activation")]
+        "poe2", "file-reserve", "lazy-dns", "game-space", "display-readers", "frame-queue", "activation", "query-tail")]
     files += [REPO / "setup/client.py", Path(__file__).resolve()]
     entries = [probe.digest(p) for p in files]
     return dict(format="local-dxmt-2", dxmt=driver.DXMT, directx=driver.DIRECTX,
@@ -69,7 +69,7 @@ def clean_engine(engine):
                  "lib/wine/x86_64-windows/nvngx.dll", "Prefix", "drive_c", "system.reg"):
         require(not os.path.lexists(engine / item), "Use an untouched local Wine engine.")
     data = receipt.verify_build(engine, lab_grid=True)
-    require(data["wow64"] is False and data["tree"] == receipt.LAB_GRID_TREE,
+    require(data["wow64"] is False and data["tree"] in receipt.LAB_GRID_TREES,
             "Build Wine with --lab-grid --win64-only.")
     return data
 
@@ -109,19 +109,20 @@ def verify_stamp(path, trusted):
     require(set(hashes) == set(outputs(path.parent)) and
             all(isinstance(h, str) and SHA.fullmatch(h) for h in hashes.values())
             and hashes["winemetal.so"] != probe.BRIDGE and engine.get("wow64") is False
-            and engine.get("tree") == receipt.LAB_GRID_TREE and engine.get("wine") == receipt.VERSION
+            and engine.get("tree") in receipt.LAB_GRID_TREES and engine.get("wine") == receipt.VERSION
             and raw == encode(stamp(engine, hashes)), "Use matching local source and grid builds.")
     return data
 
 
-def check_results(folder, hashes):
+def check_results(folder, hashes, tree):
+    require(tree in receipt.LAB_GRID_TREES, "Unrecognized grid build.")
     # Read only a fresh run that this process started, then re-evaluate its
     # transcripts. A results.json file on its own never authorizes a build.
     path = probe.regular(folder / "results.json")
     require(path.stat().st_size < 16384, "Unexpected probe output size.")
     verdicts = {case: probe.evaluate(case, probe.regular(folder / (case + ".out")), report)
                 for case in CASES}
-    require(json.loads(path.read_bytes()) == dict(tree=receipt.LAB_GRID_TREE, sha256=hashes,
+    require(json.loads(path.read_bytes()) == dict(tree=tree, sha256=hashes,
                                                  dxc=probe.DXC, results=verdicts),
             "Probe and driver outputs disagree.")
 
@@ -169,7 +170,7 @@ def build(args):
                     "--build", folder / "driver", "--bridge-sha256", hashes["winemetal.so"],
                     "--scratch", probe_dir, "--dxc", dxc,
                     *[s for name in CASES for s in ("--case", name)]], env=env, check=True)
-    check_results(probe_dir, hashes)
+    check_results(probe_dir, hashes, data["tree"])
     require(recipe() == initial_recipe and clean_engine(engine) == data and digests(outputs(folder)) == hashes,
             "The local build changed while testing.")
     with (folder / STAMP).open("xb") as stream:
@@ -268,7 +269,7 @@ def profile_files(root, data, account, ready):
                          (drive / "users" / account / "Documents", home / "Documents")):
         require(link.is_symlink() and link.resolve(strict=True) == target, "Profile mappings changed.")
     require(not os.path.lexists(engine / "lib/external") and
-            receipt.manifest(engine, receipt.LAB_GRID_TREE) == data["wine"], "Unexpected Wine runtime.")
+            receipt.grid_manifest(engine, data["wine"]["tree"]) == data["wine"], "Unexpected Wine runtime.")
     for name, expected in data["sha256"].items():
         if name == "d3d11.dll":  # Companion device probe only. No companion is staged.
             continue
@@ -318,7 +319,7 @@ def prepare(args, account):
     # or server shutdown policy. Only the DX12 driver goes into the game clone.
     del paths["d3d11.dll"]
     tree = probe.clone(engine, root, host, paths, data["sha256"], lab_grid=True)
-    require(tree == receipt.LAB_GRID_TREE, "Wrong cloned Wine tree.")
+    require(tree == data["wine"]["tree"], "Wrong cloned Wine tree.")
     drive = profile_files(root, data, account, ready=False)
     for name, cmd in (("FirstBoot", ["wineboot.exe", "-i"]),
                       ("Display", ["reg.exe", "add", r"HKCU\Software\Wine\Mac Driver",
