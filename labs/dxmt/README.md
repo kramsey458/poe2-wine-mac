@@ -4,6 +4,12 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Launch from Finder in 0.17.0
+
+[Prepare your local inputs](Inputs.md) once and open **DXMT.command**. The menu can verify the tools and sources before you select a game. Once you build and import an installed standalone Windows x64 client, **Start DXMT.command** checks the saved profile and opens it. Use [the Finder menu](Desk.md) or [the terminal workflow](Play.md). The standard launcher keeps its own settings.
+
+This is an experimental client path. Character selection worked in a local trial. Entering the area stalled, so end-to-end gameplay remains unverified. For renderer work, use the offline checks first.
+
 ## Faster renderer development in 0.16.0
 
 [Check an edit offline](Iteration.md) with incremental builds, offscreen Metal motion tests and a small source bundle for a second Mac. A shared lock prevents participating builds from starting during a measurement. Existing play settings stay unchanged.

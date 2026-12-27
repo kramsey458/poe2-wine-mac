@@ -94,7 +94,7 @@ def import_client(source, drive):
             shutil.copyfile(original, target)
 
 
-def profile(root, username, width, height):
+def profile(root, username, width, height, *, reconstructed=False):
     if not username or username in {".", ".."} or Path(username).name != username:
         raise ValueError("Expected a local Mac user name.")
     home = root / "Home"
@@ -113,6 +113,9 @@ def profile(root, username, width, height):
                     texture_filtering=16, use_dynamic_resolution="false", upscale="NIS",
                     upscale_resolution="UltraQuality", upscale_sharpness=0.467,
                     vsync_mode="Locked", triple_buffering="true")
+    if reconstructed:
+        # Only seed the opt-in DXMT grid. Game edits persist on future launches.
+        settings.update(vsync_mode="Off", screenspace_effects_resolution=0)
     config = home / CONFIG
     config.parent.mkdir(parents=True)
     with config.open("x", encoding="utf-8-sig", newline="\r\n") as output:

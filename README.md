@@ -8,7 +8,7 @@
 
 Both use [Wine](https://www.codeweavers.com/wine) to run Windows software on your Mac without installing Windows. [CrossOver](https://www.codeweavers.com/crossover) packages Wine into a [paid app with support](https://www.codeweavers.com/store) for many different programs. This launcher builds Wine directly from its open-source code and sets it up for one game.
 
-**The launcher is free.** There’s no subscription or CrossOver license to buy. You supply the game and Apple’s evaluation environment under their own terms.
+**The launcher is free.** There’s no subscription or CrossOver license to buy. For the standard launcher, supply the game and Apple’s evaluation environment under their own terms. There’s also an [experimental source build using DXMT](#experimental-dx12-renderer) that runs without the evaluation kit.
 
 Choose this project if you want a dedicated PoE 2 app and can build it once from source. It sets up DirectX 12, keeps your game settings separate and fixes a Wine issue that could stop PoE 2 from saving shaders for the next run. You can also [shorten the frame queue](docs/Setup.md#display-and-timing) to reduce how long frames wait to appear. Choose CrossOver if you prefer a ready-made app with vendor support.
 
@@ -149,7 +149,11 @@ The trace measures the interval from requesting and acquiring a drawable to pres
 
 ## Experimental DX12 renderer
 
-The [DXMT graphics lab](labs/dxmt/README.md) builds a separate DX12 translation stack. See the [offline probes](labs/dxmt/RUN.md) and [display reconstruction experiment](labs/dxmt/Grid.md). You can run the offline tests without downloading the game or Apple’s evaluation environment.
+The [DXMT graphics lab](labs/dxmt/README.md) translates DirectX 12 to Metal using a stack you can build and edit locally. You can run the [offline checks](labs/dxmt/Iteration.md) without a game or account.
+
+**For developers trying the client**, [prepare the inputs](labs/dxmt/Inputs.md) and open **labs → dxmt → DXMT.command**. Choose **I** to check the folder, then **B** to build from it and import your own installed standalone x64 client. After setup, double-click **Start DXMT.command**. The [Finder guide](labs/dxmt/Desk.md) explains the menu and [display options](labs/dxmt/Grid.md).
+
+This is a separate Wine profile. The first client trial reached character selection, then stalled while loading the area. We have no gameplay FPS result for this standalone launcher. The earlier DXMT measurements above came from a different experimental setup. The standard app remains available.
 
 ## Inputs and license
 

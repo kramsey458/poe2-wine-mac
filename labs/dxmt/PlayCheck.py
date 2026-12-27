@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Offline synthetic lifecycle checks. No real app, driver, game, display or subprocess."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import play
+
+ACCOUNT = "sample"
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data)
+    return path
+
+
+def dxil_log():
+    rows = ["PASS compute"] + ["RGBA16F channels=20532928 wrong=0 guard_changes=0"] * 3
+    for i in range(79):
+        shape = "0 0 1 0" if not i or (i-1) % 26 in (0, 25) else "0 1 0 0"
+        rows.extend([f"LABGPU {2*i+1} execute {shape} 10 50 0", f"LABGPU {2*i+2} signal 0 0 0 0 51 60 0"])
+    return "\n".join(rows + ["LABEND 158 158"])
+
+
+class Recipe(unittest.TestCase):
+    def test_llvm_builder_is_distinct_from_wine(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as temp:
+            prefix = Path(temp) / "llvm-local/prefix"
+            write(prefix / "lib/libLLVMCore.a", "llvm")
+            write(prefix / "include/llvm/Config/llvm-config.h", "llvm")
+            self.assertEqual(play.compiler_prefix(prefix), prefix)
+            for name in ("drive_c", "system.reg", "dosdevices"):
+                write(prefix / name, "wine")
+                with self.assertRaises(ValueError):
+                    play.compiler_prefix(prefix)
+                (prefix / name).unlink()
+            fake = Path(temp) / "linked/prefix"
+            fake.parent.mkdir()
+            fake.symlink_to(prefix)
+            with self.assertRaises(ValueError):
+                play.compiler_prefix(fake)
+
+    def test_source_inputs(self):
+        with patch.object(play.probe, "digest", wraps=play.probe.digest) as observe:
+            play.recipe()
+        names = {c.args[0].name for c in observe.call_args_list}
+        self.assertTrue({"present_lead.hpp", "llvm.py", "wine-grid.patch", "poe2.patch",
+                         "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
+                         "display-readers.patch", "frame-queue.patch", "activation.patch",
+                         "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
+                         "companion.c", "37-input-pacing.patch"} <= names)
+
+
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        self.cx = contextlib.ExitStack()
+        self.addCleanup(self.cx.close)
+        self.cx.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.tmp = Path(self.cx.enter_context(tempfile.TemporaryDirectory(dir=HERE)))
+        self.events = []
+        engine = self.tmp / "builder/engine"
+        self.args = SimpleNamespace(engine=engine, upstream=self.tmp/"upstream", llvm=self.tmp/"llvm",
+                                    dxc=write(self.tmp/"compiler", "synthetic zip"),
+                                    game=self.tmp/"owner library"/"Path of Exile 2", output=self.tmp/"proof", profile=self.tmp/"trial",
+                                    grid_76=False, action="check")
+        self.args.game.mkdir(parents=True)
+        self.args.build = self.args.output
+        for owner, name, replacement in [
+            (play, "display_ok", lambda: self.events.append("display")),
+            (play.receipt, "verify_host", lambda app: None),
+            (play.probe, "DXC", play.probe.digest(self.args.dxc)),
+            (play.probe, "command", self.command),
+            (play.client, "identify", lambda path: "import"),
+            (play.client, "import_client", self.import_mock),
+            (subprocess, "run", self.subprocess_mock),
+            (subprocess, "Popen", self.forbidden),
+        ]:
+            self.cx.enter_context(patch.object(owner, name, replacement))
+        # Keep real recipe hashing against the reviewed public sources, while
+        # exercising profile confinement inside this test's own temporary tree.
+        signature = play.recipe()
+        self.cx.enter_context(patch.object(play, "recipe", lambda: signature.copy()))
+        self.cx.enter_context(patch.object(play, "REPO", self.tmp/"repository"))
+        r = play.receipt
+        for rel in (*r.RUNTIME, r.GAME_APP + "/Contents/Info.plist", r.GAME_APP + "/Contents/MacOS/wine",
+                    "lib/wine/x86_64-unix/dnsapi.so", "lib/wine/x86_64-windows/dnsapi.dll"):
+            write(engine / rel, "fixture " + rel)
+        for dll in ("dxgi", "d3d12", "d3d11", "d3d10core"):
+            write(engine / "lib/wine/x86_64-windows" / (dll + ".dll"), "original wine component")
+        write(engine / r.NAME, json.dumps(r.manifest(engine, r.LAB_GRID_TREE)))
+
+    def forbidden(self, *args, **kwargs):
+        self.fail("A real process would have started")
+
+    def subprocess_mock(self, args, **kw):
+        if play.HERE / "build.py" in args:
+            self.assertIn("--companion", args)
+            self.assertIn("--llvm", args)
+            self.assertNotIn("--release-tar", args)
+            for name, p in play.outputs(self.args.output).items():
+                write(p, "synthetic " + name)
+        elif play.HERE / "run.py" in args:
+            self.assertIn("--lab-grid", args)
+            work = self.args.output / "probes"
+            write(work/"draw.out", "RESULT: PASS: all 5133232 pixels match exactly on DXMT\n"
+                  "guard bytes changed 0\nLABGPU 1 execute 1 0 1 0 1 2 0\n"
+                  "LABGPU 2 signal 0 0 0 0 3 4 0\nLABEND 2 2\n")
+            write(work/"companion.out", "PASS companion device=10.0\n")
+            write(work/"dxil.out", dxil_log())
+            results = {k:play.probe.evaluate(k, work/(k+".out"), play.report) for k in play.CASES}
+            hashes = play.digests(play.outputs(self.args.output))
+            self.assertEqual(hashes["winemetal.so"], args[args.index("--bridge-sha256")+1])
+            write(work/"results.json", json.dumps(dict(tree=play.receipt.LAB_GRID_TREE, sha256=hashes,
+                                                        dxc=play.probe.DXC, results=results)))
+        elif args[0] == str(self.args.profile / "Wine/bin/wineserver"):
+            self.assertEqual(args[1:], ["-w"])
+        elif args[0] == str(self.args.profile / "Wine/bin/wine"):
+            self.assertEqual(args[1:], [r"C:\Games\Path of Exile 2\PathOfExile.exe"])
+            env = kw["env"]
+            self.assertEqual(env["WINEPREFIX"], str(self.args.profile / "Prefix"))
+            self.delivery(env, game=True)
+            self.assertEqual(kw["cwd"], self.args.profile / "Prefix/drive_c" / play.client.GAME)
+            self.assertFalse(any(k.startswith(("CX_", "D3DM_")) for k in env))
+            self.assertNotIn("DYLD_INSERT_LIBRARIES", env)
+            self.assertEqual(env.get("POE_WINE_PIXEL_GRID"), "76/47" if self.args.grid_76 else None)
+            self.assertEqual(env.get("DXMT_LAB_EDGE"), "1" if self.args.grid_76 else None)
+            self.events.append("play")
+        else:
+            self.forbidden()
+        return SimpleNamespace(returncode=0)
+
+    def delivery(self, env, game=False):
+        overrides = "winemenubuilder.exe,mscoree,mshtml=d;dxgi,d3d12,winemetal=b"
+        if game:
+            overrides += ";nvapi64,nvngx,d3d11,d3d10core=d"
+        self.assertEqual(env["WINEDLLOVERRIDES"], overrides)
+        grid_game = game and self.args.grid_76
+        self.assertEqual(env.get("POE_WINE_TWO"), "1" if grid_game else None)
+        self.assertEqual(env.get("DXMT_LAB_DISTRIBUTE"), "wide" if grid_game else None)
+        for name in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
+                     "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
+            self.assertEqual(env.get("DXMT_LAB_" + name), "1" if grid_game else None)
+        self.assertNotIn("DXMT_LAB_INPUT_PACING", env)
+        for key, rel in (("WINELOADER", "Wine/bin/wine"), ("WINESERVER", "Wine/bin/wineserver"),
+                         ("HOME", "Home"), ("CFFIXED_USER_HOME", "Home"), ("TMPDIR", "Home/Temp"),
+                         ("XDG_CONFIG_HOME", "Home/.config"), ("XDG_CACHE_HOME", "Home/.cache")):
+            self.assertEqual(Path(env[key]), self.args.profile / rel)
+
+    def command(self, args, cwd, env, log, timeout):
+        if args[0] == "/bin/cp":
+            shutil.copytree(args[-2], args[-1])
+        elif "-ISB" in args:
+            self.assertIn("lab_grid=True", args[3])
+        elif args[1] == "wineboot.exe":
+            self.delivery(env)
+            write(cwd.parent / "system.reg", "fixture")
+            dlls = self.args.profile / "Wine/lib/wine/x86_64-windows"
+            for k in play.probe.DLLS:
+                write(cwd / "windows/system32" / (k+".dll"), (dlls/(k+".dll")).read_text())
+            self.assertEqual((dlls/"d3d11.dll").read_text(), "original wine component")
+            self.events.append("boot")
+        else:
+            self.assertEqual(args[1], "reg.exe")
+            self.assertIn("RetinaMode", args)
+
+    def import_mock(self, source, drive):
+        self.assertEqual(source, self.args.game)
+        (drive / play.client.GAME).mkdir(parents=True)
+        self.events.append("import")
+
+    def assemble(self):
+        play.build(self.args)
+        self.args.source_sha256 = play.probe.digest(self.args.output / play.STAMP)
+
+    def test_clean_and_grid(self):
+        self.assemble()
+        for flag in (True,False):
+            self.args.grid_76 = flag
+            self.args.profile = self.tmp / ("trial profile " + str(flag))
+            self.events.clear()
+            play.prepare(self.args, ACCOUNT)
+            seed = (self.args.profile / "Home" / play.client.CONFIG).read_text(encoding="utf-8-sig")
+            self.assertIn("renderer_type=DirectX12", seed)
+            self.assertIn("vsync_mode=" + ("Off" if flag else "Locked"), seed)
+            self.assertEqual("screenspace_effects_resolution=0" in seed, flag)
+            self.assertIn("resolution_width=" + ("2432" if flag else "2560"), seed)
+            self.args.action = "check"
+            play.launch(self.args, ACCOUNT)
+            self.assertNotIn("play", self.events)
+            self.args.action = "play"
+            with patch.dict(os.environ, {"CX_ACTIVE_GRAPHICS_BACKEND":"foreign",
+                                        "DYLD_INSERT_LIBRARIES":"foreign"}):
+                play.launch(self.args, ACCOUNT)
+            self.assertEqual(self.events.count("display"), 3 if flag else 0)
+            self.assertEqual([s for s in self.events if s!="display"], ["boot", "import", "play"])
+            with self.assertRaises(ValueError):
+                play.prepare(self.args, ACCOUNT)
+
+    def test_fake_probe_or_wrong_digest(self):
+        self.assemble()
+        path = self.args.output / play.STAMP
+        self.args.source_sha256 = "a"*64
+        with self.assertRaises(ValueError):
+            play.prepare(self.args, ACCOUNT)
+        path.write_bytes((self.args.output/"probes/results.json").read_bytes())
+        self.args.source_sha256 = play.probe.digest(path)
+        with self.assertRaises(ValueError):
+            play.prepare(self.args, ACCOUNT)
+        self.assertFalse(self.args.profile.exists())
+
+    def test_missing_proof(self):
+        self.assemble()
+        work = self.args.output/"probes"
+        write(work/"companion.out", "FAIL\n")
+        with self.assertRaises(ValueError):
+            play.check_results(work, play.digests(play.outputs(self.args.output)))
+
+    def test_mixed_modules_and_prefix(self):
+        self.assemble()
+        for path in play.outputs(self.args.output).values():
+            before=path.read_bytes()
+            path.write_text("other build")
+            with self.assertRaises(ValueError):
+                play.prepare(self.args, ACCOUNT)
+            path.write_bytes(before)
+        play.prepare(self.args, ACCOUNT)
+        self.args.action = "play"
+        for component in ("Wine/lib/wine/x86_64-unix/winemetal.so", "Wine/bin/wine",
+                          "Prefix/drive_c/windows/system32/dxgi.dll", "Prefix/drive_c/windows/system32/d3d12.dll"):
+            path = self.args.profile / component
+            before=path.read_bytes()
+            path.write_text("modified")
+            with self.assertRaises(ValueError):
+                play.launch(self.args, ACCOUNT)
+            path.write_bytes(before)
+        (self.args.profile/"Prefix/dosdevices/z:").unlink()
+        (self.args.profile/"Prefix/dosdevices/z:").symlink_to(self.tmp)
+        with self.assertRaises(ValueError):
+            play.launch(self.args, ACCOUNT)
+        self.assertNotIn("play", self.events)
+
+    def test_separation(self):
+        r,engine = play.receipt,self.args.engine
+        with self.assertRaises(SystemExit):
+            r.verify_build(engine)
+        with self.assertRaises(SystemExit):
+            r.verify_build(engine, installed=True)
+        with self.assertRaises(SystemExit):
+            r.verify_build(engine, installed=True, lab_grid=True)
+        write(engine / r.NAME, json.dumps(r.manifest(engine,r.POE_TREE)))
+        with self.assertRaises(SystemExit):
+            play.clean_engine(engine)
+        for p in ("i386-windows/ntdll.dll","i386-windows/dnsapi.dll","x86_64-windows/wow64cpu.dll"):
+            write(engine/"lib/wine"/p, "32")
+        write(engine / r.NAME, json.dumps(r.manifest(engine,r.LAB_GRID_TREE)))
+        with self.assertRaises(ValueError):
+            play.clean_engine(engine)
+
+    def test_reference_bridge(self):
+        with patch.object(play.probe, "BRIDGE", play.hashlib.sha256(b"synthetic winemetal.so").hexdigest()):
+            with self.assertRaises(ValueError):
+                self.assemble()
+        self.assertFalse((self.args.output/play.STAMP).exists())
+
+    def test_blocked_display(self):
+        self.assemble()
+        self.args.grid_76 = True
+        with patch.object(play, "display_ok", side_effect=ValueError("unmatched")):
+            with self.assertRaises(ValueError):
+                play.prepare(self.args, ACCOUNT)
+        self.assertFalse(self.args.profile.exists())
+
+    def test_missing_profile_does_not_create_files(self):
+        self.args.profile.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            play.launch(self.args, ACCOUNT)
+        self.assertEqual(list(self.args.profile.iterdir()), [])
+
+    def test_abort_no_link(self):
+        self.assemble()
+        with patch.object(play.client,"import_client",side_effect=OSError("simulated interruption")):
+            with self.assertRaises(OSError):
+                play.prepare(self.args, ACCOUNT)
+        self.assertFalse((self.args.profile / play.STAMP).exists())
+        self.args.action="play"
+        with self.assertRaises(ValueError):
+            play.launch(self.args,ACCOUNT)
+        self.assertNotIn("play",self.events)
+
+
+if __name__ == "__main__":
+    REPOSITORY = Path(sys.argv.pop(1)).resolve(strict=True) if len(sys.argv)>1 else HERE.parents[1]
+    play.bind(REPOSITORY)
+    unittest.main(verbosity=2)

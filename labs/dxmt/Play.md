@@ -1,0 +1,54 @@
+# Independent DX12 launch experiment
+
+This optional terminal path builds DXMT locally and stages one isolated, 64-bit Wine profile. It requires no Apple evaluation environment, installed launcher, private helper or AutoHotkey script. It never installs into the standard launcher or changes its setup, update, rollback, verification or companions. The only D3D11 test runs in the disposable probe prefix. There is no personal tool integration.
+
+The initial MacBook trial verified the build and reached character selection. The client then stalled at area entry. Patcher handoff, play and performance remain unverified. Use the [Finder menu](Desk.md) to reuse one prepared profile without retyping build options. Wine programs can access Mac files. Keep local builds, profiles, receipts and logs private.
+
+## Inputs
+
+Use your own legitimate **installed standalone Windows x64 client**, with the game and patcher closed. Supply its folder explicitly. The experiment cannot run the initial 32-bit installer or use a Steam or native Mac installation. Use a separate profile directory outside the repository on the same local APFS volume as the client and Wine. Allow room for a Wine clone, the independent game copy and future patches.
+
+Use the [lab toolchain and pinned inputs](README.md#reproduce-the-source-build), including the pinned DXC ZIP for the DXIL test. The Mac needs Apple silicon, Rosetta, macOS and SDK 26 or newer, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Run as a normal user from a reviewed checkout. Keep build paths simple and use new directories. The normal Wine build can fetch its pinned dependencies. The DXMT step uses a clean local DXMT checkout with DirectX headers and the x86_64 LLVM 15.0.7 prefix.
+
+## Build and prove the local combination
+
+Run from the repository root after following the DXMT README through the LLVM build. Skip the ordinary Wine build if this is your only experiment. If your clean grid Wine build, its target and LLVM-MinGW already exist, omit the first command.
+
+```sh
+python3 -IB engine/build.py grid-wine --lab-grid --win64-only
+python3 -IB labs/dxmt/play.py build \
+  --engine grid-wine/engine --upstream dxmt-upstream \
+  --llvm llvm-local/prefix --dxc dxc_2026_11_26.zip --output grid-launch
+```
+
+The wrapper runs the source builder with its built-in patch set. Keep the builder, header and patches from one checkout together. It checks draw, companion device and DXIL compute transcripts using the public runner. Retain the final **--source-sha256** value separately from the output. This digest binds the Wine receipt, patch recipe, probe requirements, four PE modules and Unix bridge. The earlier bridge-only digest and any standalone results.json file are insufficient. Check the profile you already have before preparing another one. Each new game profile starts with its own settings and sign-in.
+
+Use only builds made locally from reviewed sources and trusted tools. These checks detect mismatches against a retained digest. They cannot authenticate a third party, attest every Wine file or establish the provenance of an untrusted compiler or engine. The command rejects the reference v0.81 bridge.
+
+## Prepare once, then check and launch
+
+Set SOURCE_SHA to the 64 hexadecimal characters printed by **your own** build and GAME_DIRECTORY to your standalone installation directory. The profile location below is an example.
+
+```sh
+PROFILE="$HOME/poe-dxmt-trial"
+python3 -IB labs/dxmt/play.py prepare \
+  --engine grid-wine/engine --build grid-launch \
+  --source-sha256 "${SOURCE_SHA:?retain the trusted build digest}" \
+  --profile "$PROFILE" --game "${GAME_DIRECTORY:?choose a standalone x64 client}"
+python3 -IB labs/dxmt/play.py check --profile "$PROFILE" --source-sha256 "$SOURCE_SHA"
+python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURCE_SHA"
+```
+
+Preparation uses the public allowlist and APFS clone importer, makes a new private home and Windows drive, and initializes Wine and Retina mode before importing the client. It never imports account settings, logs, credentials, tools or an old prefix. The initial window is 2560 × 1440 with DirectX 12 selected. The game prefix receives the source-built DXGI, D3D12 and winemetal modules. The D3D11 probe module stays out of this prefix. Initialization uses the probe settings to skip optional Mono and HTML components. The game and patcher additionally disable D3D11, D3D10Core, NVAPI64 and NVNGX. Quote any game or profile path with spaces. No private script or helper starts. Sign in only inside the official client.
+
+For the optional [76/47 display experiment](Grid.md), add `--grid-76` to **prepare** in a separate new folder. It seeds a 2432 × 1368 window and checks for a single built-in, unmirrored 1512 × 982 point display with 2× backing each launch. Keep that display mode throughout the session. Fractional scaling can soften fine detail. This option does not reproduce all other settings from prior performance measurements.
+
+Check verifies the stamped key Wine files, DXMT modules, prefix DLLs, mappings and client layout without launching Wine. Play repeats those checks, waits for this profile to be idle and keeps the lock through the Wine server wait. Keep the terminal open. If a handoff fails, close this client's processes normally before retrying. A failed preparation leaves its private directory for inspection. Use a new directory for another attempt. The launcher does not force-stop processes, change the original client or provide an automatic update or rollback path. Back up any valuable changes in the trial profile before removing it.
+
+## Offline checks
+
+```sh
+python3 -IB labs/dxmt/PlayCheck.py
+```
+
+These tests use synthetic files and mock all external commands, display calls, client imports and signature checks. They exercise receipt matching, release isolation, changed modules, interrupted staging, an invalid display, both grid choices and a clean simulated game environment. They do not run Wine or any Windows client.

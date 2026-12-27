@@ -26,6 +26,8 @@
 !/docs/*.md
 !/labs/
 !/labs/dxmt/
+!/labs/dxmt/DXMT.command
+!/labs/dxmt/Start DXMT.command
 !/labs/dxmt/*.py
 !/labs/dxmt/*.md
 !/labs/dxmt/wine-grid.patch

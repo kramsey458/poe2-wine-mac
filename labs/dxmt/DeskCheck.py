@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Offline tests using synthetic state. No Finder, Wine or child processes."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace as Args
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import desk
+
+A, B = "a"*64, "b"*64
+
+
+class Desk(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.tmp = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir=HERE)))
+        self.folder = self.tmp/"private"
+        self.path = self.folder/(A+".json")
+        self.one = self.tmp/"test folder '$(no shell); --arg"
+        self.two = self.tmp/"another test folder"
+        self.one.mkdir()
+        self.two.mkdir()
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.key = self.stack.enter_context(patch.object(desk, "key", return_value=A))
+        self.run = self.stack.enter_context(patch.object(desk.subprocess, "run"))
+        self.pop = self.stack.enter_context(patch.object(desk.subprocess, "Popen"))
+        self.child = self.pop.return_value.__enter__.return_value
+        self.child.stdout = ["--bridge-sha256 invalid\n", "--source-sha256 "+B+"\n"]
+        self.child.wait.return_value = 0
+
+    def action(self, name, **kw):
+        desk.perform(self.folder, Args(action=name, **kw))
+
+    def use(self, folder, sha):
+        self.action("use", profile=folder, source_sha256=sha)
+
+    def build(self):
+        self.action("build", grid_76=True, **{k:self.tmp/k for k in desk.FIELDS})
+
+    def test_existing_profile(self):
+        self.use(self.one, A)
+        self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(desk.read(self.path), [dict(profile=str(self.one), sha256=A)])
+        for op, cmd in [("check", "check"), ("start", "play")]:
+            self.action(op)
+            self.run.assert_called_with([sys.executable, "-IB", desk.PLAY, cmd, "--profile",
+                                         self.one, "--source-sha256", A], check=True)
+        self.pop.assert_not_called()
+
+    def test_previous(self):
+        self.use(self.one,A)
+        self.use(self.two,B)
+        self.use(self.two,B)
+        self.action("previous")
+        self.assertEqual([x["profile"] for x in desk.read(self.path)], [str(self.one), str(self.two)])
+        self.action("previous")
+        self.assertEqual(desk.read(self.path)[0]["profile"], str(self.two))
+
+    def test_upgrade_and_checkout(self):
+        self.use(self.one,A)
+        self.key.return_value=B
+        with self.assertRaises(ValueError):
+            self.action("start")
+        self.use(self.two,B)
+        self.key.return_value=A
+        self.action("start")
+        self.assertEqual(self.run.call_args.args[0][5], self.one)
+        self.key.side_effect = [A,B]
+        with self.assertRaises(ValueError):
+            self.use(self.two,B)
+        self.assertEqual(desk.read(self.path)[0]["profile"], str(self.one))
+
+    def test_failed_checks_and_commit(self):
+        self.use(self.one,A)
+        before=self.path.read_bytes()
+        self.run.side_effect=OSError("interrupted check")
+        with self.assertRaises(OSError):
+            self.use(self.two,B)
+        self.run.side_effect=None
+        with patch.object(desk.os,"replace",side_effect=OSError("interrupted save")):
+            with self.assertRaises(OSError):
+                self.use(self.two,B)
+        self.assertEqual(before,self.path.read_bytes())
+        self.assertEqual(len(list(self.folder.iterdir())),2)
+
+    def test_fresh_build(self):
+        self.use(self.one,A)
+        def command(argv,check):
+            if argv[3]=="prepare":
+                self.assertIn("--grid-76",argv)
+                self.assertEqual(argv[argv.index("--source-sha256")+1],B)
+                argv[argv.index("--profile")+1].mkdir()
+        self.run.side_effect=command
+        self.build()
+        self.assertEqual(self.pop.call_args.args[0][:4],[sys.executable,"-IB",desk.PLAY,"build"])
+        self.assertEqual([e.args[0][3] for e in self.run.call_args_list],["check","prepare","check"])
+        new,old=desk.read(self.path)
+        self.assertEqual(new["sha256"],B)
+        self.assertEqual(old["sha256"],A)
+        self.assertTrue(Path(new["profile"]).is_dir())
+        self.assertNotIn('"game"',self.path.read_text())
+
+    def test_bad_build(self):
+        self.use(self.one,A)
+        before=self.path.read_bytes()
+        digest="--source-sha256 "+B+"\n"
+        for status, markers in [(1,[digest]),(0,[digest,digest]),(0,["not a report\n"])]:
+            self.child.wait.return_value=status
+            self.child.stdout=markers
+            with self.assertRaises(ValueError):
+                self.build()
+            self.assertEqual(before,self.path.read_bytes())
+        self.child.stdout=[digest]
+        self.run.side_effect=OSError("failed prepare")
+        with self.assertRaises(OSError):
+            self.build()
+        self.assertEqual(before,self.path.read_bytes())
+
+    def test_reject_untrusted_state(self):
+        self.use(self.one,A)
+        self.run.reset_mock()
+        for bad in (b"{}",b"X"*20000,desk.encode([dict(profile=str(self.one),sha256=A,command="x")]),
+                    desk.encode([dict(profile="../foo",sha256=B)]),
+                    desk.encode([dict(profile=str(self.one),sha256="invalid")])):
+            self.path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                self.action("start")
+        self.path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.action("start")
+        self.path.chmod(0o600)
+        os.link(self.path,self.folder/"extra")
+        with self.assertRaises(ValueError):
+            self.action("start")
+        self.path.unlink()
+        self.path.symlink_to(self.folder/"extra")
+        with self.assertRaises(OSError):
+            self.action("start")
+        self.run.assert_not_called()
+
+    def test_lock_and_symlinks(self):
+        self.use(self.one,A)
+        with desk.locked(self.folder):
+            with self.assertRaises(ValueError):
+                self.action("start")
+        self.one.rmdir()
+        self.one.symlink_to(self.two)
+        with self.assertRaises(ValueError):
+            self.action("start")
+
+    def test_prepared_inputs(self):
+        with patch.object(desk, "pick", side_effect=[self.one, self.two]) as pick, \
+                patch("builtins.input", side_effect=["B", "76", "y"]):
+            args = desk.menu()
+        self.run.assert_called_once_with([sys.executable, "-IB", desk.HERE / "check_inputs.py",
+                                          self.one, "--ready"], check=True)
+        self.assertEqual(pick.call_count, 2)
+        self.assertEqual(args.engine, self.one / "grid-wine/engine")
+        self.assertEqual(args.upstream, self.one / "dxmt-upstream")
+        self.assertEqual(args.llvm, self.one / "llvm-local/prefix")
+        self.assertEqual(args.dxc, self.one / "dxc_2026_11_26.zip")
+        self.assertEqual(args.game, self.two)
+        self.assertTrue(args.grid_76)
+        self.assertFalse(self.path.exists())
+        self.pop.assert_not_called()
+
+    def test_preflight_failure_stops_before_game_picker(self):
+        self.run.side_effect = OSError("missing input")
+        with patch.object(desk, "pick", return_value=self.one) as pick, patch("builtins.input", return_value="B"):
+            with self.assertRaises(OSError):
+                desk.menu()
+        self.assertEqual(pick.call_count, 1)
+        self.assertFalse(self.path.exists())
+        self.pop.assert_not_called()
+
+    def test_preflight_only_skips_game_and_storage(self):
+        with patch.object(desk, "pick", return_value=self.one) as pick, \
+                patch("builtins.input", return_value="I"), self.assertRaises(SystemExit) as stop:
+            desk.menu()
+        self.assertEqual(stop.exception.code, 0)
+        self.assertEqual(pick.call_count, 1)
+        self.run.assert_called_once_with([sys.executable, "-IB", desk.HERE / "check_inputs.py",
+                                          self.one, "--ready"], check=True)
+        self.key.assert_not_called()
+        self.pop.assert_not_called()
+        self.assertFalse(self.folder.exists())
+
+    def test_failed_preflight_cancels_before_game(self):
+        self.run.side_effect = desk.subprocess.CalledProcessError(1, "preflight")
+        with patch.object(desk, "pick", return_value=self.one) as pick, \
+                patch("builtins.input", side_effect=["B", ""]), self.assertRaises(SystemExit) as stop:
+            desk.menu()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertEqual(pick.call_count, 1)
+        self.key.assert_not_called()
+        self.pop.assert_not_called()
+
+    def test_retry_rechecks_new_folder_then_selects_game(self):
+        failed = desk.subprocess.CalledProcessError(1, "preflight")
+        self.run.side_effect = [failed, None]
+        with patch.object(desk, "pick", side_effect=[self.one, self.two, self.tmp]), \
+                patch("builtins.input", side_effect=["b", "r", "", "y"]):
+            args = desk.menu()
+        self.assertEqual([c.args[0][-2] for c in self.run.call_args_list], [self.one, self.two])
+        self.assertEqual(args.engine, self.two / "grid-wine/engine")
+        self.assertEqual(args.game, self.tmp)
+        self.assertFalse(args.grid_76)
+        self.pop.assert_not_called()
+
+    def test_cli_bundle_checks_before_build(self):
+        argv = [str(desk.HERE / "desk.py"), "bundle", "--inputs", str(self.one),
+                "--game", str(self.two), "--grid-76"]
+        with patch.object(sys, "argv", argv), patch.object(sys, "platform", "darwin"), \
+                patch.object(desk.os, "getuid", return_value=501), \
+                patch.object(desk.pwd, "getpwuid", return_value=Args(pw_dir=str(self.tmp))) as who, \
+                patch.object(desk, "perform") as perform:
+            self.run.side_effect = desk.subprocess.CalledProcessError(1, "preflight")
+            with self.assertRaises(SystemExit) as stop:
+                desk.main()
+            self.assertEqual(stop.exception.code, 1)
+            who.assert_not_called()
+            perform.assert_not_called()
+            self.run.side_effect = None
+            desk.main()
+            args = perform.call_args.args[1]
+            self.assertEqual(args.action, "build")
+            self.assertEqual(args.engine, self.one / "grid-wine/engine")
+            self.assertEqual(args.game, self.two)
+            self.assertTrue(args.grid_76)
+            self.assertEqual(self.run.call_count, 2)
+
+    def test_pick_and_cancel(self):
+        with patch.object(desk.subprocess,"check_output",return_value=str(self.one)+"/\n") as pick:
+            self.assertEqual(desk.pick("Folder"),self.one)
+            self.assertEqual(pick.call_args.args[0][:3],["/usr/bin/osascript","-e",desk.PICK])
+        with patch.object(desk.subprocess,"check_output",return_value="\n"):
+            with self.assertRaises(SystemExit):
+                desk.pick("Folder")
+        with patch("builtins.input",return_value=""):
+            with self.assertRaises(SystemExit):
+                desk.menu()
+        self.run.assert_not_called()
+        self.pop.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
