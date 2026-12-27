@@ -27,7 +27,7 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-DXC_CASES = ("dss", "dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
+DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -42,8 +42,9 @@ FILTERS = {
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
 BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings-inline": 3}
-SOURCE_CASES = (*BIND_CASES, "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
+    "typed": "typed.cpp", "typed-sm5": "typed.cpp",
     "views": "views.cpp",
     "viewthreads": "viewthreads.cpp",
     "textures": "textures.cpp",
@@ -174,10 +175,12 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups") else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
+    if case == "typed":
+        flags.append("-DVIEW_DXIL")
     if case == "copy-burst":
         flags.append("-DCOPY_BURST")
     if cold_dxc:
@@ -221,6 +224,30 @@ def repeated_predecessor(data):
             if len(labels) > len(set(labels)):
                 return True
     return False
+
+
+def make_typed(src, drive, env):
+    folder = drive / "Compiler"
+    code = re.findall(r'R"HLSL\((.*?)\)HLSL"', (src / "typed.cpp").read_text(), re.S)
+    require(len(code) == 4, "Missing typed buffer programs")
+    opts = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    with (src / "typed.dxil.h").open("x") as header:
+        for i, hlsl in enumerate(code):
+            source, output = f"typed{i}.hlsl", f"typed{i}.dxil"
+            (folder / source).write_text(hlsl)
+            command([env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "cs_6_0", "-E", "main", "-O3",
+                     source, "-Fo", output], folder, opts, src.parent / "dxc.log", 45)
+            data = regular(folder / output).read_bytes()
+            require(data.startswith(b"DXBC") and b"DXIL" in data and len(data) < 300000,
+                    f"Incomplete typed program {i}")
+            header.write(f"alignas(16) static const unsigned char h{i}[]={{\n")
+            for j in range(0, len(data), 24):
+                header.write(",".join(map(str, data[j:j + 24])) + ",\n")
+            header.write("};\n")
+        header.write("static const D3D12_SHADER_BYTECODE shaders[]={\n")
+        for i in range(4):
+            header.write(f"{{h{i},sizeof(h{i})}},\n")
+        header.write("};\n")
 
 
 def make_dxil(case, src, drive, env, *, pipeline_tags=4):
@@ -700,11 +727,49 @@ def view_lines(text, tag, expected):
     """Read only probe records. Diagnostics can precede or follow stdout on close."""
     lines = text.splitlines()
     require(lines.count(expected) == text.count("PASS ") == 1 and not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text),
-            "Missing or conflicting texture view result")
+            "Missing or conflicting view result")
     data = [line for line in lines if tag in line]
     require(len(data) == text.count(tag) and all(line.startswith(tag + " ") for line in data),
-            "Malformed texture view records")
+            "Malformed view records")
     return data
+
+
+def evaluate_typed(text, workers, clear):
+    lines = view_lines(text, "LABTYPED", f"PASS typed threads={workers} clear={clear} frames=9 bytes=1179648")
+    require(workers in (1, 4) and clear in (0, 1) and len(lines) == 36, "Incomplete typed buffer run")
+    frequency, warm = None, []
+    for group in range(9):
+        cohort, phase = divmod(group, 3)
+        repeat = 32 if phase else 1
+        for kind in range(3):
+            line = lines[group * 4 + kind]
+            match = re.fullmatch(
+                rf"LABTYPED {workers} {cohort} {phase} {kind} 64 {repeat} "
+                r"([1-9]\d{0,15}) (\d{1,20}) (\d{1,20}) (\d{1,20}) (\d{1,20})", line)
+            require(match, "Malformed or missing typed buffer timing")
+            hz, total, mid, tail, worst = map(int, match.groups())
+            require(frequency in (None, hz) and mid <= tail <= worst <= total <= worst * 64,
+                    "Inconsistent typed buffer timing")
+            frequency = hz
+            if phase and kind:
+                warm.append(total * 1e9 / (hz * repeat * 64))
+        require(lines[group * 4 + 3] == f"LABTYPED check {cohort} {phase} 0 0", "Typed buffer data mismatch")
+    return warm
+
+
+def run_typed(case, work, identity, env, exe):
+    from statistics import median
+    samples = {1: [], 4: []}
+    for workers, clear in ((1, 0), (4, 0), (1, 1), (4, 1)):
+        check_prefix(work, identity, env)
+        opts = dict(env)
+        opts.pop("DXMT_LAB_TIMING", None)
+        log = work / f"{case}-{workers}-{clear}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name, str(workers), str(clear)],
+                work / "Prefix/drive_c", opts, log, 90)
+        samples[workers].extend(evaluate_typed(log.read_text(errors="replace"), workers, clear))
+    return (f"PASS {case} 36 full readbacks, warm typed descriptor service ns/call "
+            f"one worker {median(samples[1]):.1f}, four workers {median(samples[4]):.1f}")
 
 
 def evaluate_views(text, *, traced=False, eager=False):
@@ -1015,7 +1080,9 @@ def run_cases(work, host, env, cases, hashes, dxc):
             elif case in PIPELINE_CASES and pipeline_probe is not None:
                 programs[case] = pipeline_probe  # Only the environment varies.
             elif case in DXC_CASES:
-                if case == "dss" or case in PIPELINE_CASES:
+                if case == "typed":
+                    make_typed(src, drive, env)
+                elif case == "dss" or case in PIPELINE_CASES:
                     if not pipeline_header:
                         tags = 4 if set(cases).intersection(PIPELINE_CASES) else 1
                         make_dxil("pipelines", src, drive, env, pipeline_tags=tags)
@@ -1031,6 +1098,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             if case in BIND_CASES:
                 results[case] = run_bindings(case, work, identity, env, programs[case], report)
+                print(results[case], flush=True)
+                continue
+            if case in ("typed", "typed-sm5"):
+                results[case] = run_typed(case, work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
             if case in ("views", "viewthreads"):
@@ -1118,7 +1189,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups, dss, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

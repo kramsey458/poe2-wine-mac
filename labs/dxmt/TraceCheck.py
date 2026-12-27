@@ -9,6 +9,33 @@ import report
 import run
 
 
+class TypedBuffers(unittest.TestCase):
+    @staticmethod
+    def data():
+        rows = []
+        for cohort in range(3):
+            for phase in range(3):
+                for kind in range(3):
+                    rows.append(f"LABTYPED 4 {cohort} {phase} {kind} 64 {1 if phase == 0 else 32} "
+                                "10000000 512 8 10 11")
+                rows.append(f"LABTYPED check {cohort} {phase} 0 0")
+        return "\n".join(rows + ["PASS typed threads=4 clear=1 frames=9 bytes=1179648"])
+
+    def test_service(self):
+        # 512 ticks at 10 MHz over 64 batches of 32 calls.
+        self.assertEqual(run.evaluate_typed(self.data(), 4, 1), [25.0] * 12)
+
+    def test_readbacks(self):
+        text = self.data()
+        for old, new in [("1179648", "1179644"), ("64 32", "64 1"), ("check 2 1 0 0", "check 2 1 0 1"),
+                         ("512 8 10 11", "512 8 10 9"), ("10000000", "0"), ("10000000", "10000001"),
+                         ("frames=9", "frames=8"), ("clear=1", "clear=0"), ("4 0 0 2", "4 0 0 0")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                run.evaluate_typed(text.replace(old, new, 1), 4, 1)
+        with self.assertRaises(ValueError):
+            run.evaluate_typed(text, 1, 1)
+
+
 class TextureViews(unittest.TestCase):
     @staticmethod
     def views(eager):
