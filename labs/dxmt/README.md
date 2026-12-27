@@ -116,6 +116,40 @@ The comparison used 2,460 submissions at 2432 × 1368 reconstructed to 3008 × 1
 
 The optional path requires DX12 grid 76, an unsynchronized two-drawable Metal layer, an ordinary full-frame present with zero sync interval, and no waitable swap chain. A missing bridge or ineligible layer leaves ordinary input pacing in place. Only an accepted timed submission can use the adaptive wait. The first success logs `LABDIRECT active` once per swap chain. Neither option changes render quality.
 
+## Early frame handoff
+
+macOS handles frames from Rosetta programs differently. Unless the window has the display to itself, Core Animation waits for each frame's GPU work to end before giving it to the window compositor. The compositor also needs the GPU, so it can wait behind the game's next frame. Finished frames then arrive late and in clumps. Arm programs hand the frame over early and let the compositor wait on the GPU instead.
+
+`play.py --early-handoff` sets `CA_DISABLE_PRESENT_ON_FINISH=1` for the game only. It changes no pixels, adds no frames and does not touch the renderer. The setting is off by default. Core Animation reads it while AppKit starts, before DXMT loads, so changing it needs a relaunch. The variable is undocumented. A macOS release that drops it gives the original behavior.
+
+[The standalone check](tests/handoff.mm) shows the difference without Wine. It opens a small panel for about seven seconds and needs an awake, unlocked display.
+
+```sh
+/usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -fobjc-arc labs/dxmt/tests/handoff.mm \
+  -framework AppKit -framework Metal -framework QuartzCore -o handoff
+./handoff
+CA_DISABLE_PRESENT_ON_FINISH=1 ./handoff
+```
+
+On one M5 Pro, that check recorded **56 of 1,080 intervals over 20 ms without the setting and 6 with it**. An Arm build recorded 0 of 540. No GPU interval exceeded 20 ms in any of them, so the delay came from the handoff.
+
+We repeated it through Wine and DXMT with a DX12 motion scene, a two-drawable queue and Responsive timing. Each mode ran twice in a mirrored order.
+
+| Scene | Mode | Intervals over 20 ms | Over 25 ms | Mean state age, each run |
+| --- | --- | --- | --- | --- |
+| About 10 ms of GPU work with stalls | Responsive | 54 of 1,060 | 17 | 30.0 and 24.4 ms |
+| | Smooth | 11 of 1,060 | 0 | 33.5 and 32.8 ms |
+| | Responsive with early handoff | **8 of 1,060** | **0** | **23.3 and 22.7 ms** |
+| About 15 ms of GPU work | Responsive | 103 of 1,060 | 39 | 38.0 and 35.2 ms |
+| | Smooth | 4 of 1,060 | 0 | 42.5 and 40.4 ms |
+| | Responsive with early handoff | **5 of 1,060** | **0** | 39.2 and 38.5 ms |
+
+Late frames used to hold the CPU back by accident. Removing them can add state age when GPU work exceeds the range Responsive covers, about 2 ms in the heavier scene. With Standard timing it added about 2.5 ms in the lighter scene. Smooth was older in both.
+
+These scenes ran in a small window. We also ran a Rosetta test program without Wine in a window covering the display. With nothing above it, macOS showed frames directly and recorded no late intervals in 528, with or without the setting. A small overlay on top brought back 7 late intervals in 528 without the setting and none with it. We have no gameplay result.
+
+The setting helps only when the presented image depends on that frame's own rendering, as DXMT's does. An early version of the check broke that link and got worse, because the GPU finished frames out of order.
+
 ## Update graphics in place in 0.18.0
 
 Already have a DXMT lab profile? Open **DXMT.command**, choose **R** and select **DXMTInputs**. The [refresh command](Desk.md#refresh-without-importing-the-game-again) rebuilds and checks the graphics driver while keeping the game and settings in place. **V** restores the previous driver. **X** recovers an interrupted update. Use **B** only for a fresh profile.

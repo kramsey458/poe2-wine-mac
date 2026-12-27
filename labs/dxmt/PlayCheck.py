@@ -102,6 +102,23 @@ class Recipe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, ready_batches=1)
 
+    def test_early_handoff_is_opt_in_and_game_only(self):
+        key = "CA_DISABLE_PRESENT_ON_FINISH"
+        with patch.dict(os.environ, {key: "1"}):  # An inherited value must not turn it on.
+            for grid in (False, True):
+                for timing in ("standard", "responsive", "smooth") if grid else ("standard",):
+                    base = play.environment(Path("trial"), "tester", grid, game=True, timing=timing)
+                    self.assertNotIn(key, base)
+                    trial = play.environment(Path("trial"), "tester", grid, game=True, timing=timing,
+                                             early_handoff=True)
+                    self.assertEqual(trial.pop(key), "1")
+                    self.assertEqual(trial, base)
+                self.assertNotIn(key, play.environment(Path("trial"), "tester", grid))
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, early_handoff=True)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, game=True, early_handoff="1")
+
     def test_hitches_are_opt_in_and_game_only(self):
         key = "DXMT_LAB_HITCHES"
         with patch.dict(os.environ, {key: "all"}):
@@ -298,6 +315,8 @@ class Lifecycle(unittest.TestCase):
                          "1" if game and getattr(self.args, "ready_batches", False) else None)
         self.assertEqual(env.get("POE_WINE_READ_TICKETS"),
                          "1" if game and getattr(self.args, "read_tickets", False) else None)
+        self.assertEqual(env.get("CA_DISABLE_PRESENT_ON_FINISH"),
+                         "1" if game and getattr(self.args, "early_handoff", False) else None)
         grid_game = game and self.args.grid_76
         self.assertEqual(env.get("POE_WINE_TWO"), "1" if grid_game else None)
         self.assertEqual(env.get("DXMT_LAB_DISTRIBUTE"), "wide" if grid_game else None)
@@ -370,6 +389,7 @@ class Lifecycle(unittest.TestCase):
         self.assemble()
         self.args.read_tickets = True
         self.args.ready_batches = True
+        self.args.early_handoff = True
         self.args.grid_76 = False
         play.prepare(self.args, ACCOUNT)
         self.args.action = "play"

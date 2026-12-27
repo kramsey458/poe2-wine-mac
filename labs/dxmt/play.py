@@ -207,9 +207,10 @@ def display_ok():
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
                 image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
-                passes=None):
+                passes=None, early_handoff=False):
     require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
             "Pass capture requires a game launch and a local file.")
+    require(isinstance(early_handoff, bool) and (game or not early_handoff), "Early handoff requires a game launch.")
     require(isinstance(ready_batches, bool) and (game or not ready_batches),
             "Completion batches require a game launch.")
     require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
@@ -242,6 +243,11 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_PARALLEL_STAGES"] = "1"
         if textures != "off":
             env.update(DXMT_LAB_LAYOUT=textures, DXMT_LAB_MIP_TRACKERS=textures)
+        if early_handoff:
+            # QuartzCore reads this while AppKit starts, before winemetal loads. A
+            # translated process otherwise gives the compositor each frame only after
+            # its GPU work ends, unless the window has the display to itself.
+            env["CA_DISABLE_PRESENT_ON_FINISH"] = "1"
         if ready_batches:
             env["POE_WINE_READY_BATCHES"] = "1"
         if read_tickets:
@@ -397,6 +403,7 @@ def launch(args, account):
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
+        early_handoff = getattr(args, "early_handoff", False)
         passes = capture_file(root) if getattr(args, "passes", False) else None
         require(not ready_batches or data["wine"]["tree"] == receipt.LAB_GRID_TREE,
                 "Completion batches require a new grid Wine build and a separate profile.")
@@ -404,11 +411,13 @@ def launch(args, account):
                 "Read tickets require a new grid Wine build and a separate profile.")
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
-                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches, passes=passes)
+                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
+                          passes=passes, early_handoff=early_handoff)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
                   f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
+                  f"Early handoff {'on' if early_handoff else 'off'}. "
                   f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. "
                   f"Pass capture {'on' if passes else 'off'}. No launch.")
             return
@@ -444,6 +453,8 @@ def main():
         if action in ("play", "check"):
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
+            p.add_argument("--early-handoff", action="store_true",
+                           help="Give macOS each frame before its GPU work ends, for games under other windows")
             p.add_argument("--ready-batches", action="store_true",
                            help="Collect queued completion packets together on the new grid engine")
             p.add_argument("--read-tickets", action="store_true",
