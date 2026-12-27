@@ -303,6 +303,18 @@ class Synthetic(unittest.TestCase):
             path.write_text(bad)
             with self.assertRaises(ValueError): run.evaluate("records",path,report)
 
+    def test_near_coverage(self):
+        path = self.path
+        expected = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
+        raw = expected + "\nLABNEAR 27 2\n"
+        for case in run.NEAR_CASES:
+            path.write_text(raw)
+            self.assertEqual(run.evaluate(case,path,report),expected)
+            for bad in (raw.replace("LABNEAR 27 2\n",""), raw.replace("27 2","27 0"), raw + "LABNEAR 27 2\n",
+                        raw + "LABRECORD 27\n", raw.replace("guards=950784","guards=950783")):
+                path.write_text(bad)
+                with self.assertRaises(ValueError): run.evaluate(case,path,report)
+
 
 if __name__ == "__main__":
     unittest.main()

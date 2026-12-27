@@ -1,6 +1,7 @@
 // Draw the same lit, soft and discarding effect in many blended layers. Each
 // layer reads depth and shadows and walks a light list, so its cost repeats
-// with overdraw. All geometry, textures and lights are generated here.
+// with overdraw. All geometry, textures and lights are generated here. The
+// forward fixtures draw a larger opaque-style material in the same scene.
 struct OverlapLight {
   float pos[3], inverse, color[3], falloff, dir[3], cone;
   uint32_t kind, shadow;
@@ -24,6 +25,12 @@ struct Overlap {
     check(b != nil, "overlap buffer");
     [inputs addObject:b];
     return b;
+  }
+  Record records(const void *data, size_t length) {
+    auto b = padded(data, length);
+    check(b != nil, "overlap records");
+    [inputs addObject:b];
+    return structured(b, 0, length);
   }
   static id<MTLTexture> texture(MTLPixelFormat format, unsigned w, unsigned h, MTLTextureUsage usage, bool mips = false) {
     auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:mips];
@@ -184,15 +191,11 @@ struct Overlap {
       sampler[i].ptr = sampler[i].len = state.gpuResourceID._impl;
     }
     samplers = bytes(sampler, sizeof sampler);
-    Record records[8]{};
+    Record views[26]{};
     for (int i = 0; i < 6; i++)
-      records[i].ptr = images[i].gpuResourceID._impl;
-    const size_t lightBytes = lights.size() * sizeof(OverlapLight), cellBytes = cells.size() * 4;
-    records[6] = {bytes(lights.data(), lightBytes).gpuAddress, lightBytes, 0, 0};
-    records[7] = {bytes(cells.data(), cellBytes).gpuAddress, cellBytes, 0, 0};
-    table = makeTable(records);
-    check(table != nil, "overlap table");
-    [inputs addObject:table];
+      views[i].ptr = images[i].gpuResourceID._impl;
+    views[6] = records(lights.data(), lights.size() * sizeof(OverlapLight));
+    views[7] = records(cells.data(), cells.size() * 4);
     for (int m = 0; m < 4; m++) {
       constexpr float low[] = {2.4f, .08f, .004f, .0008f}, extra[] = {0, .12f, .012f, .0016f};
       std::vector<std::array<float, 8>> list(counts[m] * maxLayers);
@@ -203,6 +206,28 @@ struct Overlap {
       }
       quads[m] = [gpu newBufferWithBytes:list.data() length:list.size() * 32 options:MTLResourceStorageModeShared];
     }
+    // Records of 160 and 144 bytes, and sixteen maps chosen by the second.
+    std::vector<uint32_t> instances(64 * 40), surfaces(32 * 36);
+    for (auto *list : {&instances, &surfaces})
+      for (auto &word : *list) {
+        const float f = unit();
+        memcpy(&word, &f, 4);
+      }
+    for (unsigned i = 0; i < 64; i++) {
+      const uint32_t surface = next32() % 33;
+      instances[i * 40 + 8] = surface < 32 ? surface : 5000 + i; // Some name no surface.
+      instances[i * 40 + 9] = next32();
+    }
+    for (unsigned i = 0; i < 32; i++)
+      for (unsigned c = 0; c < 4; c++)
+        surfaces[i * 36 + 16 + c] = next32() % 16;
+    views[8] = records(instances.data(), instances.size() * 4);
+    views[9] = records(surfaces.data(), surfaces.size() * 4);
+    for (int i = 0; i < 16; i++)
+      views[10 + i].ptr = images[1 + i % 3].gpuResourceID._impl;
+    table = makeTable(views);
+    check(table != nil, "overlap table");
+    [inputs addObject:table];
     hits = [gpu newBufferWithLength:8 options:MTLResourceStorageModeShared];
   }
 
@@ -293,57 +318,72 @@ struct Overlap {
 
 static int verifyOverlap(NSString *name, bool timed) {
   Overlap scene;
-  // Both arms use every other option from the renderer. Only record reads differ.
+  // Every arm uses the other options from the renderer. Only record reads differ.
   constexpr uint32_t common =
       SM50_SHADER_FLAG_SRV_ZERO_ROW | SM50_SHADER_FLAG_PIXEL_LOOPS | SM50_SHADER_FLAG_QUAD_EXIT;
-  id<MTLRenderPipelineState> p[] = {scene.state(translate(name, common, false)),
-                                    scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_RECORD_ROW, false))};
+  constexpr int arms = 3;
+  constexpr const char *labels[] = {"groups", "records", "near"};
+  const id<MTLRenderPipelineState> p[arms] = {
+      scene.state(translate(name, common, false)),
+      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_RECORD_ROW, false)),
+      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_NEAR_ZERO, false))};
   constexpr const char *shapes[] = {"full", "sprites", "small", "specks"};
+  const bool forward = [name hasPrefix:@"forward"];
   uint64_t checked = 0, bad = 0;
   for (int mode = 0; mode < 4; mode++)
     for (float cutoff : {.03f, .3f, .6f})
       for (int layers : {1, 6}) {
-        uint64_t all = 0, kept = 0;
+        uint64_t all = 0, kept = 0, differs[arms]{};
         scene.draw(p[0], mode, layers, -1, &all);
         scene.draw(p[0], mode, layers, cutoff, &kept);
         auto a = scene.pixels();
-        scene.draw(p[1], mode, layers, cutoff);
-        auto b = scene.pixels();
-        uint64_t differs = 0;
-        for (size_t i = 0; i < a.size(); i++)
-          differs += a[i] != b[i];
-        printf("shape=%s layers=%d cutoff=%.2f fragments=%llu kept=%.1f%% errors=%llu\n", shapes[mode], layers, cutoff,
-               (unsigned long long)all, all ? 100. * kept / all : 0, (unsigned long long)differs);
+        for (int k = 1; k < arms; k++) {
+          scene.draw(p[k], mode, layers, cutoff);
+          auto b = scene.pixels();
+          for (size_t i = 0; i < a.size(); i++)
+            differs[k] += a[i] != b[i];
+          checked += a.size();
+          bad += differs[k];
+        }
+        printf("shape=%s layers=%d cutoff=%.2f fragments=%llu kept=%.1f%% records=%llu near=%llu\n", shapes[mode], layers,
+               cutoff, (unsigned long long)all, all ? 100. * kept / all : 0, (unsigned long long)differs[1],
+               (unsigned long long)differs[2]);
         // One layer can lose every fragment at the highest cutoff.
         check(all && (kept || layers == 1), "empty overlap image");
-        checked += a.size();
-        bad += differs;
       }
   printf("overlap words=%llu errors=%llu\n", (unsigned long long)checked, (unsigned long long)bad);
   check(!bad, "image mismatch");
   if (!timed)
     return 0;
-  // Reference, candidate, reference, then the reverse. The second reference
-  // exposes noise. Report the median of twenty paired blocks and its quartiles.
+  // Every arm, then the reference again, then the reverse. The second
+  // reference exposes noise. Report the median of twenty paired blocks and
+  // its quartiles.
   auto time = [&](int mode, int layers, float cutoff) {
-    std::vector<double> base, saved, noise;
+    std::vector<double> base, saved[arms], noise;
     for (int block = -2; block < 20; block++) {
-      double t[3]{};
-      for (int k : {0, 1, 2, 2, 1, 0})
-        t[k] += .5 * scene.draw(p[k == 1], mode, layers, cutoff);
+      double t[arms + 1]{};
+      for (int i = 0; i < 2 * (arms + 1); i++) {
+        const int k = i <= arms ? i : 2 * arms + 1 - i;
+        t[k] += .5 * scene.draw(p[k % arms], mode, layers, cutoff);
+      }
       if (block < 0)
         continue;
       base.push_back(t[0]);
-      saved.push_back(.5 * (t[0] + t[2]) - t[1]);
-      noise.push_back(t[0] - t[2]);
+      for (int k = 1; k < arms; k++)
+        saved[k].push_back(.5 * (t[0] + t[arms]) - t[k]);
+      noise.push_back(t[0] - t[arms]);
     }
-    const double b = median(base), s = median(saved), n = median(noise);
-    printf("time shape=%s layers=%d cutoff=%.2f baseline=%.3f saved=%.3f [%.3f,%.3f] percent=%.1f control=%.3f ms\n",
-           shapes[mode], layers, cutoff, b, s, saved[5], saved[14], 100 * s / b, n);
+    const double b = median(base), n = median(noise);
+    for (int k = 1; k < arms; k++) {
+      const double s = median(saved[k]);
+      printf("time arm=%s shape=%s layers=%d cutoff=%.2f baseline=%.3f saved=%.3f [%.3f,%.3f] percent=%.1f control=%.3f ms\n",
+             labels[k], shapes[mode], layers, cutoff, b, s, saved[k][5], saved[k][14], 100 * s / b, n);
+    }
   };
   for (int mode = 0; mode < 3; mode++)
     for (int layers : {1, 4, 16})
-      time(mode, layers, .03f);
+      if (layers < 16 || !forward)
+        time(mode, layers, .03f);
   for (int mode = 0; mode < 2; mode++)
     for (float cutoff : {.3f, .6f})
       time(mode, 4, cutoff);

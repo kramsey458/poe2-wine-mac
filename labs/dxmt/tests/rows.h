@@ -28,7 +28,7 @@ rowValue(uint32_t x, uint32_t y, uint32_t count, Read at) {
     std::memcpy(v.data(), f, sizeof f);
     return v;
   }
-  case 9: return v; // Every index is past the end of every view.
+  case 9: return {at(0, ~0u, 8), at(1, ~0u, 12), at(2, ~0u, 34), at(3, ~0u, 511)}; // All past the end.
   case 10:
     for (uint32_t k = 0; k <= (x & 3); k++) {
       v[0] ^= at(2, i + k, 4 * k) + at(0, i + k, 0);

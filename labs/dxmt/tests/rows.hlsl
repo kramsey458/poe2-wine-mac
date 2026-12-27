@@ -11,6 +11,12 @@ StructuredBuffer<R36> A:register(t0);
 StructuredBuffer<R64> B:register(t1);
 StructuredBuffer<R140> C:register(t2);
 StructuredBuffer<R2048> D:register(t3);
+// A full-screen triangle. Every record it adds is past the end and reads zero.
+// Vertex shaders keep a separate check for each word.
+float4 vs(uint id:SV_VertexID):SV_Position {
+    uint4 none=A[count+id].q|B[0xffffffffu-id].c|C[count+id].m[id]|D[count+id].a[id*40];
+    return float4((id&1)*4.0-1.0,1.0-(id&2)*2.0,0.5,1.0)+float4(none);
+}
 [RootSignature(ROWS_RS)]
 uint4 ps(float4 pos:SV_Position):SV_Target0 {
     uint x=uint(pos.x), y=uint(pos.y);
