@@ -55,6 +55,50 @@ class Desk(unittest.TestCase):
     def build(self):
         self.action("build", grid_76=True, **{k:self.tmp/k for k in desk.FIELDS})
 
+    def test_shader_menu_and_rollback(self):
+        self.use(self.one, A)
+        first = desk.entry(str(self.one), A)
+        path = desk.preference_file(self.folder, first, "shaders")
+        self.assertEqual(desk.selected_shaders(path), "off")
+        self.action("timing", mode="smooth")
+        for key, mode in (("2", "reuse"), ("3", "verify")):
+            with patch("builtins.input", side_effect=["H", key]):
+                desk.perform(self.folder, desk.menu())
+            self.assertEqual(desk.selected_shaders(path), mode)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.run.call_args[0][0][3], "check")
+            self.action("start")
+            self.assertEqual(self.run.call_args[0][0][-4:], ["--timing", "smooth", "--shaders", mode])
+        for folder, sha in ((self.two, A), (self.one, B)):
+            self.use(folder, sha)
+            self.action("start")
+            self.assertNotIn("--shaders", self.run.call_args[0][0])
+        self.use(self.one, A)
+        self.action("check")
+        self.assertEqual(self.run.call_args[0][0][-2:], ["--shaders", "verify"])
+        self.action("shaders", mode="off")
+        self.action("start")
+        self.assertEqual(self.run.call_args[0][0][-2:], ["--timing", "smooth"])
+        self.assertNotIn("--shaders", self.run.call_args[0][0])
+
+    def test_invalid_shader_preference_blocks_launch_until_reset(self):
+        self.use(self.one, A)
+        path = desk.preference_file(self.folder, desk.entry(str(self.one), A), "shaders")
+        with patch("builtins.input", side_effect=["h", ""]), self.assertRaises(SystemExit):
+            desk.menu()
+        with self.assertRaises(ValueError):
+            self.action("shaders", mode="unknown")
+        with patch.object(desk, "call", side_effect=ValueError("bad build")), self.assertRaises(ValueError):
+            self.action("shaders", mode="reuse")
+        self.assertFalse(path.exists())
+        desk.save(path, "unknown")
+        self.run.reset_mock()
+        with self.assertRaises(ValueError):
+            self.action("start")
+        self.run.assert_not_called()
+        self.action("shaders", mode="off")
+        self.assertEqual(desk.selected_shaders(path), "off")
+
     def test_timing_scoped_to_profile_and_build(self):
         self.use(self.one, A)
         first = desk.entry(str(self.one), A)

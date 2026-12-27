@@ -17,6 +17,24 @@ The second uses [grid 76](../labs/dxmt/Grid.md#local-observations), a shorter qu
 
 We still saw occasional 25–32 ms gaps in the longer run. A populated endgame map with combat, movement and particles could behave very differently.
 
+## Repeated shader compilation
+
+When two effects use the same shader with different blend settings, DXMT can now reuse the compiled shader and still build each pipeline separately. This could shorten a hitch when loading an effect. It won't make a shader run faster once it's on the GPU. [Shader reuse](../labs/dxmt/Desk.md#shader-reuse) starts off.
+
+We measured the time spent inside DX12 graphics pipeline creation on this M5 Pro. The [standalone test](../labs/dxmt/RUN.md#graphics-pipeline-reuse) creates all 768 pipelines from eight original DXIL shaders under Wine. Each process checks 49,152 rendered pixels in all four channels.
+
+| Work in one process | Off | Reuse |
+| --- | ---: | ---: |
+| All 768 creations, including the first call and eviction | 1,373.1 ms | 847.4 ms |
+| 112 new pipelines using warmed shader stages | 153.6 ms | 4.2 ms |
+| 95th percentile for one of those 112 calls | 2.02 ms | 0.10 ms |
+| 128 repeats with copied shader bytes | 175.3 ms | 2.4 ms |
+| 256 calls cycling beyond capacity, no cache hits | 482.3 ms | 483.4 ms |
+
+The smaller groups are part of the full run. We verified the translations first, then alternated separate processes in the order off, reuse, reuse, off, reuse, off, off, reuse. Each cell is the median of four run totals or four per-run percentiles. The full totals ranged from 1,232 to 1,446 ms off and 826 to 1,025 ms with reuse. Rendering and readback are outside the timer.
+
+Each reuse run hit 316 vertex and 316 pixel stages out of 1,536 lookups, with 776 evictions. The verify run found zero disagreements. A separate DXBC control took 1,716 ms off and 1,095 ms with reuse overall, but the no-hit group took 568 and 616 ms respectively. This is one synthetic workload. We haven't measured a reduction in PoE 2 hitches from this change.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

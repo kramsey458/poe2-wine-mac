@@ -21,7 +21,8 @@ SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
-DXC_CASES = ("dxil", "switch", "dispatch", "groups")
+PIPELINE_CASES = {"pipelines": "off", "pipelines-verify": "verify", "pipelines-reuse": "reuse"}
+DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES)
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles")
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
 LEAD_CASES = ("lead", "lead-tiles", *PLACED_CASES, *TEXTURE_CASES)
@@ -32,7 +33,7 @@ FILTERS = {
     "filters-wide": (2, "wide", 377 * 212, 18),
     "filters-limit": (3, "wide", 385 * 226, 0),
 }
-SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES)
+SOURCE_CASES = ("companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES)
 SOURCES = {
     "companion": "companion.c",
     "draw": "dxmt_draw_test.c", "passes": "dxmt_draw_test.c",
@@ -43,6 +44,7 @@ SOURCES = {
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp",
+    **{name: "pipelines.cpp" for name in PIPELINE_CASES},
 }
 
 
@@ -199,15 +201,30 @@ def repeated_predecessor(data):
 def make_dxil(case, src, drive, env):
     folder = drive / "Compiler"
     shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds"}.get(case, "filter")
+    if case in PIPELINE_CASES:
+        shader = "pipelines"
     hlsl = folder / (shader + ".hlsl")
     if case in ("switch", "dispatch", "groups"):
         shutil.copyfile(src / hlsl.name, hlsl)
     else:
-        parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "filter-dxil.cpp").read_text(), re.S)
+        parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / SOURCES[case]).read_text(), re.S)
         require(len(parts) == 1, "Expected one embedded HLSL shader")
         hlsl.write_text(parts[0])
     dxc_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
     with (src / (shader + ".dxil.h")).open("x") as header:
+        if case in PIPELINE_CASES:
+            for stage in ("vs", "ps"):
+                for tag in range(1, 5):
+                    var = f"{stage}{tag}"
+                    name = var + ".h"
+                    args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", stage + "_6_0", "-E", stage,
+                            "-O3", "-D", f"TAG={tag}", "-Qstrip_rootsignature", "-Fh", name, "-Vn", var, hlsl.name]
+                    command(args, folder, dxc_env, src.parent / "dxc.log", 45)
+                    data = regular(folder / name).read_text()
+                    require(len(data) < 300000 and "DXIL" in data.upper() and var + "[]" in data,
+                            f"Incomplete pipeline header for {var}")
+                    header.write(data + "\n")
+            return
         if case == "groups":
             name = "bounds.h"
             args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "ps_6_0", "-E", "ps", "-O3",
@@ -232,9 +249,44 @@ def make_dxil(case, src, drive, env):
             header.write(data + "\n")
 
 
+def evaluate_pipelines(text, mode):
+    expected = "RESULT: PASS: pipelines model=dxil order=all psos=768 pixels=49152"
+    require(text.splitlines().count(expected) == 1 and text.count("RESULT:") == 1,
+            "Missing or contradictory pipeline readback")
+    orders = ("create", "evict", "resident")
+    starts = re.findall(r"^PIPELINES BEGIN model=dxil order=(\w+) hz=[1-9]\d* calls=256$", text, re.M)
+    require(starts == list(orders), "Missing pipeline workloads")
+    plan = [("create", name, str(n)) for name, n in
+            (("first", 1), ("fresh", 3), ("cross", 12), ("state", 112), ("repeat", 128))]
+    for order in orders[1:]:
+        plan.extend((order, name, str(n)) for name, n in
+                    (("first", 1), ("fresh", 127), ("older", 64), ("recent", 64)))
+    rows = re.findall(r"^PIPELINES GROUP order=(\w+) group=(\w+) n=(\d+) ", text, re.M)
+    require(rows == plan and text.count("PIPELINES GROUP ") == len(plan), "Incomplete pipeline timing groups")
+    stats = [s.split("LABSTAGES ", 1)[1].split() for s in text.splitlines() if "LABSTAGES " in s]
+    if mode == "off":
+        require(not stats, "Unexpected cache activity with reuse off")
+        return expected
+    require(stats and all(len(row) == 11 and row[0] == mode and all(n.isascii() and n.isdigit() for n in row[1:])
+                          and int(row[-1]) == 0 for row in stats), "Missing or inconsistent shader cache report")
+    # Count actual hits, not just successful images produced via a bypass.
+    checkpoints = [row for row in stats if row[1] == "1536"]
+    require(len(checkpoints) == 1, "Missing final shader-stage checkpoint")
+    calls, vs, ps, reuse, verified, stored, evicted, bypass, size, errors = map(int, checkpoints[0][1:])
+    # Per stage: 252 hits with stable roots, zero on the churn pass, 64 on the
+    # reverse replay. A root-insensitive key would also hit in the churn pass.
+    require(vs == ps == 316 and reuse + verified == vs + ps
+            and (reuse == 0 if mode == "verify" else verified == 0)
+            and stored + vs + ps == calls and evicted == stored - 128 and bypass == errors == 0
+            and 0 < size <= 8 * 1024 * 1024, "Unexpected shader cache hits, evictions or verification")
+    return f"{expected} mode={mode} hits={vs+ps} evictions={evicted}"
+
+
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case in PIPELINE_CASES:
+        return evaluate_pipelines(text, PIPELINE_CASES[case])
     if case == "companion":
         expected = "PASS companion device=10.0"
         require(text.splitlines().count(expected) == 1, f"Missing companion verdict in {log}")
@@ -422,12 +474,17 @@ def run_cases(work, host, env, cases, hashes, dxc):
             if not name.endswith(".dll"):
                 continue
             require(digest(drive / "windows/system32" / name) == hashes[name], f"Wrong prefix DLL: {name}")
+        pipeline_probe = None
         for case in cases:
             print(f"Running {case}", flush=True)
             check_prefix(work, identity, env)
-            if case in DXC_CASES:
+            if case in PIPELINE_CASES and pipeline_probe is not None:
+                programs[case] = pipeline_probe  # Only the environment varies.
+            elif case in DXC_CASES:
                 make_dxil(case, src, drive, env)
                 programs[case] = compile_probe(case, src, drive, host)
+                if case in PIPELINE_CASES:
+                    pipeline_probe = programs[case]
             if case in ("switch", *SOURCE_CASES):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
@@ -436,6 +493,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
             probe_env = dict(env, DXMT_LAB_COMPUTE="1") if case == "dispatch" else env
             if case == "companion":
                 probe_env = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";d3d11=b")
+            if case in PIPELINE_CASES and PIPELINE_CASES[case] != "off":
+                probe_env = dict(env, DXMT_LAB_STAGE_CACHE=PIPELINE_CASES[case])
             if case == "groups":
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
             if case == "color-copy":
@@ -483,7 +542,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch or groups")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups or a pipelines case")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

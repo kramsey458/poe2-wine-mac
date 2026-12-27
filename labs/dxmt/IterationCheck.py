@@ -65,6 +65,7 @@ class Iteration(unittest.TestCase):
         driver.PATCH_DIR = script.parent / "patches"
         put(driver.PATCH_DIR / "initial.patch")
         put(script.parent / "present_lead.hpp")
+        put(script.parent / "shader_cache.hpp")
         self.applied = 0
         driver.copy_pinned = self.copy_pinned
         driver.apply_series = self.apply_series

@@ -34,6 +34,7 @@ SOURCE_PATCHES = (
     "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops", "30-record-fields",
     "31-partial-only", "32-dynamic-exits", "33-quad-exit", "34-texture-lead",
     "36-frame-signal", "37-input-pacing", "38-direct-present", "39-sampler-detail",
+    "40-shader-cache",
 )
 
 
@@ -127,12 +128,13 @@ def apply_series(source, *, from_source):
     for name in WINDOWS_PATCHES + (SOURCE_PATCHES if from_source else ()):
         apply_patch(source, PATCH_DIR / (name + ".patch"))
     if from_source:
-        # Only our own header is new. Keep the patch parser restricted to
-        # edits of existing files and never replace an upstream file here.
-        header = PATCH_DIR.parent / "present_lead.hpp"
-        regular(header)
-        with (source / "src/d3d12/present_lead.hpp").open("xb") as dst:
-            dst.write(header.read_bytes())
+        # Only these local headers are new. Keep the patch parser restricted
+        # to edits of existing files and never replace an upstream file here.
+        for name in ("present_lead.hpp", "shader_cache.hpp"):
+            header = PATCH_DIR.parent / name
+            regular(header)
+            with (source / "src/d3d12" / name).open("xb") as dst:
+                dst.write(header.read_bytes())
 
 
 def runtime_msl(source, bundled_bridge):

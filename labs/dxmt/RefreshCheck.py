@@ -168,6 +168,9 @@ class Refresh(unittest.TestCase):
     def test_refresh_0194_before_older_slots_and_restore(self):
         self.refresh_previous("b724c41cf68da2a90b3cd0bef594b0abf858990e5ae166ae0e0da878b9c5e01a")
 
+    def test_refresh_0195_before_older_slots_and_restore(self):
+        self.refresh_previous("75457afe74d0eb6cc6dfda9a90c3a09a879fc5b91a15aa2a0b7b948585a83689")
+
     def refresh_previous(self, inputs):
         previous = dict(OLD, inputs=inputs)
         key = u.sha(p.encode(previous))

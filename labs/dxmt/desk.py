@@ -129,28 +129,45 @@ def call(action, *args):
 
 
 TIMING = ("standard", "responsive", "smooth")
+SHADERS = ("off", "reuse", "verify")
+
+
+def preference_file(folder, item, kind):
+    need(kind in ("timing", "shaders"), "Unknown preference.")
+    # Bind to both the approved profile path and the exact driver stamp.
+    return folder / (kind + "-" + hashlib.sha256(encode(item)).hexdigest() + ".json")
 
 
 def timing_file(folder, item):
-    # Bind to both the approved profile path and the exact driver stamp.
-    return folder / ("timing-" + hashlib.sha256(encode(item)).hexdigest() + ".json")
+    return preference_file(folder, item, "timing")
+
+
+def selected_setting(path, modes, error):
+    if not os.path.lexists(path):
+        return modes[0]
+    raw = load_record(path)
+    for mode in modes:
+        if raw == encode(mode):
+            return mode
+    raise ValueError(error)
 
 
 def selected_timing(path):
-    if not os.path.lexists(path):
-        return "standard"
-    raw = load_record(path)
-    for mode in TIMING:
-        if raw == encode(mode):
-            return mode
-    raise ValueError("Unknown frame timing. Choose Timing to reset it.")
+    return selected_setting(path, TIMING, "Unknown frame timing. Choose Timing to reset it.")
 
 
-def verify_or_play(item, start=False, timing="standard"):
+def selected_shaders(path):
+    return selected_setting(path, SHADERS, "Unknown shader mode. Choose H to reset it.")
+
+
+def verify_or_play(item, start=False, timing="standard", shaders="off"):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
     need(timing in TIMING, "Choose a listed frame timing.")
+    need(shaders in SHADERS, "Choose a listed shader mode.")
     extra = [] if timing == "standard" else ["--timing", timing]
+    if shaders != "off":
+        extra += ["--shaders", shaders]
     call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"], *extra)
 
 
@@ -274,7 +291,7 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "check", "timing"):
+        if args.action in ("start", "check", "timing", "shaders"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
@@ -286,7 +303,15 @@ def perform(folder, args):
                 durable(folder)
                 print("Saved frame timing for this renderer and profile.", args.mode.capitalize())
                 return
-            return verify_or_play(slots[0], args.action == "start", selected_timing(pref))
+            shader_pref = preference_file(folder, slots[0], "shaders")
+            if args.action == "shaders":
+                verify_or_play(slots[0], shaders=args.mode)
+                save(shader_pref, args.mode)
+                durable(folder)
+                print("Saved shader mode for this renderer and profile.", args.mode.capitalize())
+                return
+            return verify_or_play(slots[0], args.action == "start", selected_timing(pref),
+                                  selected_shaders(shader_pref))
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -361,6 +386,7 @@ def menu():
     print("PoE 2  •  DXMT source preview")
     print("G  Check game folder before setup     See labs/dxmt/Inputs.md for build instructions")
     print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
+    print("H  Shader reuse  (experimental)")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
@@ -371,6 +397,15 @@ def menu():
     if choice == "g":
         game = pick("Your installed standalone Windows x64 game folder")
         return argparse.Namespace(action="check-client", game=game, grid_76=choose_grid())
+    if choice == "h":
+        print("1  Off      Compile each pipeline normally (default)")
+        print("2  Reuse    Keep matching vertex and pixel shaders in memory for this run")
+        print("3  Verify   Compile fresh and check the cache for mismatches")
+        number = input("Choose 1, 2 or 3, or press Return to cancel  ").strip()
+        if not number:
+            raise SystemExit(0)
+        need(number in ("1", "2", "3"), "Choose one of the listed numbers.")
+        return argparse.Namespace(action="shaders", mode=SHADERS[int(number)-1])
     if choice == "t":
         print("1  Standard     Original timing, default on every new build")
         print("2  Responsive   Reduce how far ahead the CPU runs on grid 76")
@@ -421,6 +456,8 @@ def main():
     refresh.add_argument("--inputs", type=Path, required=True)
     for name in ("check", "start", "previous", "restore", "original", "recover"):
         actions.add_parser(name)
+    shaders = actions.add_parser("shaders", allow_abbrev=False, help="Set the current profile's shader mode")
+    shaders.add_argument("mode", choices=SHADERS)
     timing = actions.add_parser("timing", allow_abbrev=False, help="Save the current profile's frame timing")
     timing.add_argument("mode", choices=TIMING)
     use = actions.add_parser("use", allow_abbrev=False)

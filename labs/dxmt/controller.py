@@ -15,6 +15,7 @@ REPO = HERE.parents[1]
 # Only reviewed, previously installed recipes. Never take keys from a package or CLI.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
 PREDECESSORS = (
+    "8444c64b154d459be1d5adeb37fff9261d5344fb38439fb37b74b7ee6be849d6",  # 0.19.5
     "55972da915383acebac30d06fbb6479d75d1be7eda1cb99c0bb340dbf84bebe8",  # 0.19.4
     "b470ae794283e3907bd26499514923f06e135802a4cf4cb3e72ea0c3e78947d6",  # 0.19.0 through 0.19.3
     LEGACY,  # 0.17 and 0.18
