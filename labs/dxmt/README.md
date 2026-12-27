@@ -4,6 +4,10 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Faster shader experiments in 0.19.1
+
+[Reuse the native compiler objects](Iteration.md#rebuild-one-native-shader-test) to check a shader edit on the Mac GPU without opening the game. In one M5 Pro run, all 22 fixtures took 24.6 seconds cold and 13.6 seconds warm. A warm run of just the bounds fixture took 3.0 seconds and reports its limited scope. These numbers measure developer turnaround. The renderer and play settings are unchanged.
+
 ## Motion and input timing in 0.19.0
 
 Try **T · Timing** in [the Finder menu](Desk.md#frame-timing-on-grid-76) after refreshing a grid 76 profile. **Standard** keeps the original behavior. **Responsive** limits CPU lead when there is headroom. **Smooth** asks Metal to schedule each eligible frame with the current host timestamp and adjusts the CPU wait after Metal accepts the request.

@@ -14,6 +14,32 @@ python3 -IB labs/dxmt/quick.py
 
 The result includes workspace tests, synthetic trace checks and the C++ pacing tests with a fake clock and undefined-behavior checks. The small native compiler cache defaults to `~/.poe2-quick`. To move it, pass `--cache` with a new leaf directory under an existing parent or an owned directory with mode 700 on a local volume.
 
+## Rebuild one native shader test
+
+With the [native toolchain](README.md#reproduce-the-source-build) in place, keep a private compiler cache and use a fresh output directory for each change. Run this shell function from the repository root. Replace the DXC path with the path to your native compiler.
+
+```sh
+native_shader_check() {
+  local output="$1"
+  shift
+  python3 -IB labs/dxmt/native.py --upstream dxmt-upstream \
+    --llvm llvm-arm/prefix --dxc /path/to/native/bin/dxc \
+    --output "$output" --object-cache "$HOME/.dxmt-native" "$@"
+}
+
+native_shader_check metal-first
+native_shader_check metal-edited --fixture loop --fixture loop-fixed
+native_shader_check metal-final
+```
+
+The first and final commands check all 22 fixtures. The middle command compares a loop the compiler can expand with a fixed loop it must leave alone. Repeat `--fixture` to select more cases. Focused runs print their count and names. Only those shaders are built and run. Add `--time` for fixtures that support GPU timing.
+
+On this Mac the cold and warm builds linked identical executables. Editing one translator source recompiled one of 26 objects and matched a clean build in two offline trials. Caching saves compile time. Both paths still verify the upstream checkout, apply the patches to a fresh copy, rebuild the selected HLSL and relink the Metal harness.
+
+Use a new directory under an existing parent or a private directory you own with mode 700. Keep it outside the source, toolchain and output directories. Only use objects built locally by you. A writer with access to the cache could replace both an object and its digest. The cache checks the compiler, flags, SDK build, include filenames, dependency contents and object bytes. Use a new cache after changing a toolchain in place. Omit `--object-cache` for an independent clean build. A second writer to the same cache fails immediately.
+
+`python3 -IB labs/dxmt/NativeObjectCheck.py` exercises dependency changes, identical timestamps, header shadowing, corruption, and cache ownership without Wine or a game.
+
 ## Compile only the affected files
 
 Use the [pinned DXMT checkout, LLVM prefix and toolchain](README.md#reproduce-the-source-build). For the [optional display grid](Grid.md#build-and-check), substitute `grid-wine` for `wine-build` in both paths. Keep the SDK, dependencies and environment stable while reusing a workspace.

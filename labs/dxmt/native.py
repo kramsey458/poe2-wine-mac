@@ -53,7 +53,7 @@ def arm(path, env):
     require("arm64" in result.split(), f"Expected arm64 at {path}")
 
 
-def compile_metal(root, prefix, output, jobs, env):
+def compile_metal(root, prefix, output, jobs, env, cache=None):
     archives = [prefix / "lib" / f"lib{name}.a" for name in LLVM["COMPONENTS"]]
     config = prefix / "include/llvm/Config/llvm-config.h"
     require('#define LLVM_VERSION_STRING "15.0.7"' in config.read_text().splitlines(),
@@ -65,11 +65,14 @@ def compile_metal(root, prefix, output, jobs, env):
               "-I", root / "include", "-I", root / "libs", "-I", prefix / "include",
               "-I", root / "include/native/windows", "-I", root / "include/native/directx"]
 
-    def build(file):
-        path = output / (file.stem + ".o")
-        flags = [] if file.stem in PARSER else [
+    def flags_for(file):
+        return [] if file.stem in PARSER else [
             "-fno-exceptions", "-funwind-tables", "-fno-rtti", "-D_FILE_OFFSET_BITS=64",
             "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS"]
+
+    def build(file):
+        path = output / (file.stem + ".o")
+        flags = flags_for(file)
         # Keep diagnostics from the pinned upstream headers in one file per TU.
         log = path.with_suffix(".log")
         with log.open("w") as stream:
@@ -80,8 +83,14 @@ def compile_metal(root, prefix, output, jobs, env):
 
     sources = [root / "libs/DXBCParser" / f"{name}.cpp" for name in PARSER]
     sources += [root / "src/airconv" / f"{name}.cpp" for name in AIR]
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        objects = list(pool.map(build, sources))
+    if cache is None:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            objects = list(pool.map(build, sources))
+    else:
+        helper = runpy.run_path(str(HERE / "native_objects.py"))
+        units = [(file, [*common, *flags_for(file)]) for file in sources]
+        objects, rebuilt = helper["build"](cache, output, prefix, units, env, jobs)
+        print(f"Translator recompiled {len(rebuilt)} of {len(objects)} objects", flush=True)
     exe = output / "material"
     subprocess.run(["/usr/bin/clang++", "-arch", "arm64", "-fobjc-arc", "-std=c++20", "-O2",
                     "-Wall", "-Wextra", "-Wno-ignored-attributes", "-Wno-unknown-attributes",
@@ -98,9 +107,13 @@ def main():
     p.add_argument("--llvm", type=Path, required=True, help="LLVM prefix built with --arch arm64")
     p.add_argument("--dxc", type=Path, required=True, help="Trusted local native DXC executable")
     p.add_argument("--output", type=Path, required=True, help="New directory for isolated local builds")
+    p.add_argument("--object-cache", type=Path, help="Private trusted cache outside inputs and output")
     p.add_argument("--jobs", type=int, default=5)
+    p.add_argument("--fixture", choices=FIXTURES, action="append",
+                   help="Run only this fixture. Repeat for a focused edit cycle.")
     p.add_argument("--time", action="store_true", help="Measure GPU time after checking the pixels")
     args = p.parse_args()
+    names = list(dict.fromkeys(args.fixture)) if args.fixture else list(FIXTURES)
     require(os.uname().machine == "arm64", "Run from a native Apple silicon shell")
     require(1 <= args.jobs <= 32, "Choose 1 to 32 compiler jobs")
     dxc, prefix, upstream = (path.resolve(strict=True) for path in (args.dxc, args.llvm, args.upstream))
@@ -109,17 +122,21 @@ def main():
     require(upstream not in output.parents and prefix not in output.parents, "Keep build inputs separate")
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=os.environ["HOME"], LC_ALL="C",
                MACOSX_DEPLOYMENT_TARGET="26.0", CLANG_MODULE_CACHE_PATH=str(output / "modules"))
+    if args.object_cache is not None:
+        helper = runpy.run_path(str(HERE / "native_objects.py"))
+        args.object_cache = helper["cache_path"](args.object_cache, output, prefix, upstream, HERE, dxc)
     arm(dxc, env)
     output.mkdir(mode=0o700, parents=True)
     source = output / "experiment"
     DXMT["copy_pinned"](upstream, source, DXMT["DXMT"])
     DXMT["apply_series"](source, from_source=True)
-    for name, (file, root, flags) in FIXTURES.items():
+    for name in names:
+        file, root, flags = FIXTURES[name]
         for target, entry, ext in (("ps_6_0", "ps", "bin"), ("rootsig_1_1", root, "sig")):
             subprocess.run([dxc, "-T", target, "-E", entry, "-O3", *flags, HERE / file,
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
-    exe = compile_metal(source, prefix, output, args.jobs, env)
-    for name in FIXTURES:
+    exe = compile_metal(source, prefix, output, args.jobs, env, args.object_cache)
+    for name in names:
         exclusion = name in ("wave", "early", "depth")
         verify_only = exclusion or name in ("bounds", "sparse", "edges") or (
             name.startswith("loop") and name not in ("loop", "loop-strict"))
@@ -155,7 +172,10 @@ def main():
             require(not expanded, f"Unexpected loop expansion in {name}")
         if name in ("bounds", "sparse"):
             require(int(counts[0][0]) > 0, "Missing two-word reads")
-    print("Native shader checks passed")
+    if len(names) == len(FIXTURES):
+        print("Native shader checks passed")
+    else:
+        print(f"Focused native checks passed ({len(names)}/{len(FIXTURES)}): {', '.join(names)}")
 
 
 if __name__ == "__main__":
