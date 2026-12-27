@@ -1,0 +1,190 @@
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -269,6 +269,12 @@
+
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+
++  // Written only before the device is published. PSOs hold a device reference.
++  WMT::Reference<WMT::DepthStencilState> plain_depth[16];
++  bool plain_depth_ready = false, measure_plain_depth = false;
++  uint64_t plain_setup_ns = 0;
++  std::atomic<uint64_t> plain_slow{0}, plain_total_ns{0}, plain_max_ns{0}, plain_served{0};
++
+   bool mesh_icb_supported;
+ #if UINTPTR_MAX == UINT64_MAX
+   ShaderCachePtr graphics_cache = MakeShaderCache();
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -73,8 +73,14 @@
+                                    " totalNs=", timing.ns.load(), " maxNs=", timing.longest.load()));
+       }
+     }
++    if (measure_plain_depth)
++      Logger::info(str::format("LABDSS ready=", unsigned(plain_depth_ready), " setupNs=", plain_setup_ns,
++                               " slow=", plain_slow.load(), " totalNs=", plain_total_ns.load(),
++                               " maxNs=", plain_max_ns.load(), " served=", plain_served.load()));
+     clear_programs.compute = {};
+     clear_programs.graphics = {};
++    for (auto &state : plain_depth)
++      state = nullptr;
+ #if UINTPTR_MAX == UINT64_MAX
+     // The adapter and its Metal device still exist here.
+     graphics_cache.reset();
+@@ -94,6 +100,31 @@
+     WMTDepthStencilInfo info{};
+     info.depth_compare_function = WMTCompareFunctionAlways;
+     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
++
++    measure_plain_depth = env::getEnvVar("DXMT_LAB_DEPTH_TIME") == "1";
++    if (default_depth_stencil_state && env::getEnvVar("DXMT_LAB_STAGE_CACHE") == "reuse") {
++      using namespace std::chrono;
++      const auto start = measure_plain_depth ? steady_clock::now() : steady_clock::time_point{};
++      static_assert(WMTCompareFunctionNever == 0 && WMTCompareFunctionAlways == 7);
++      for (unsigned i = 0; i < 16; ++i) {
++        WMTDepthStencilInfo preset{};
++        preset.depth_compare_function = static_cast<WMTCompareFunction>(i / 2);
++        preset.depth_write_enabled = (i & 1) != 0;
++        if (i == 2 * WMTCompareFunctionAlways)
++          plain_depth[i] = default_depth_stencil_state;
++        else
++          plain_depth[i] = GetMTLDevice().newDepthStencilState(preset);
++        if (!plain_depth[i]) {
++          // A partial table is unusable. Keep per-PSO creation for this device.
++          for (auto &state : plain_depth)
++            state = nullptr;
++          break;
++        }
++      }
++      plain_depth_ready = plain_depth[0] != nullptr;
++      if (measure_plain_depth)
++        plain_setup_ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++    }
+
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -26,6 +26,8 @@
+ #include "sha1/sha1_util.hpp"
+ #include "DXBCParser/BlobContainer.h"
+ #include "DXBCParser/DXBCUtils.h"
++#include <chrono>
++#include <cstring>
+
+ #if UINTPTR_MAX == UINT64_MAX
+ #include "shader_cache.hpp"
+@@ -286,12 +288,15 @@
+   MTL_SHADER_REFLECTION ref_vs{};
+   MTL_SHADER_REFLECTION ref_ps{};
+
+-  WMT::Reference<WMT::DepthStencilState> dsso;
+-  WMT::Reference<WMT::DepthStencilState> dsso_depth_readonly;
+-  WMT::Reference<WMT::DepthStencilState> dsso_stencil_readonly;
+-  WMT::Reference<WMT::DepthStencilState> dsso_readonly;
+-  WMT::Reference<WMT::DepthStencilState> dsso_no_stencil;
+-  WMT::Reference<WMT::DepthStencilState> dsso_readonly_no_stencil;
++  // Bindings borrow from this PSO's fallback array or its retained device.
++  // Selecting a state at draw time needs no new branch or retain.
++  WMT::Reference<WMT::DepthStencilState> owned_depth_[6];
++  WMT::DepthStencilState dsso;
++  WMT::DepthStencilState dsso_depth_readonly;
++  WMT::DepthStencilState dsso_stencil_readonly;
++  WMT::DepthStencilState dsso_readonly;
++  WMT::DepthStencilState dsso_no_stencil;
++  WMT::DepthStencilState dsso_readonly_no_stencil;
+
+   WMT::Reference<WMT::RenderPipelineState> pso;
+
+@@ -407,7 +412,7 @@
+
+   void
+   InitializeDSSO(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+-    WMTDepthStencilInfo info;
++    WMTDepthStencilInfo info{};
+     info.depth_compare_function = WMTCompareFunctionAlways;
+     info.depth_write_enabled = false;
+     info.front_stencil.enabled = false;
+@@ -436,12 +441,24 @@
+       info.back_stencil.read_mask = pDesc->DepthStencilState.StencilReadMask;
+     }
+
++    using namespace std::chrono;
++    const bool plain = !info.front_stencil.enabled && !info.back_stencil.enabled;
++    const bool measure = plain && device_->measure_plain_depth;
++    if (plain && device_->plain_depth_ready) {
++      const unsigned base = 2 * unsigned(info.depth_compare_function);
++      dsso = dsso_stencil_readonly = dsso_no_stencil = device_->plain_depth[base + unsigned(info.depth_write_enabled)];
++      dsso_depth_readonly = dsso_readonly = dsso_readonly_no_stencil = device_->plain_depth[base];
++      if (measure)
++        device_->plain_served.fetch_add(1, std::memory_order_relaxed);
++      return;
++    }
++    const auto start = measure ? steady_clock::now() : steady_clock::time_point{};
+     auto metal = device_->GetMTLDevice();
+-    dsso = metal.newDepthStencilState(info);
++    dsso = owned_depth_[0] = metal.newDepthStencilState(info);
+     {
+       auto info_depth_readonly = info;
+       info_depth_readonly.depth_write_enabled = false;
+-      dsso_depth_readonly = metal.newDepthStencilState(info_depth_readonly);
++      dsso_depth_readonly = owned_depth_[1] = metal.newDepthStencilState(info_depth_readonly);
+     }
+     {
+       auto info_stencil_readonly = info;
+@@ -451,7 +468,7 @@
+       info_stencil_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
+       info_stencil_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
+       info_stencil_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
+-      dsso_stencil_readonly = metal.newDepthStencilState(info_stencil_readonly);
++      dsso_stencil_readonly = owned_depth_[2] = metal.newDepthStencilState(info_stencil_readonly);
+     }
+     {
+       auto info_readonly = info;
+@@ -462,20 +479,27 @@
+       info_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
+       info_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
+       info_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
+-      dsso_readonly = metal.newDepthStencilState(info_readonly);
++      dsso_readonly = owned_depth_[3] = metal.newDepthStencilState(info_readonly);
+     }
+     {
+       auto info_nostencil = info;
+       info_nostencil.back_stencil.enabled = false;
+       info_nostencil.front_stencil.enabled = false;
+-      dsso_no_stencil = metal.newDepthStencilState(info_nostencil);
++      dsso_no_stencil = owned_depth_[4] = metal.newDepthStencilState(info_nostencil);
+     }
+     {
+       auto info_nostencil = info;
+       info_nostencil.depth_write_enabled = false;
+       info_nostencil.back_stencil.enabled = false;
+       info_nostencil.front_stencil.enabled = false;
+-      dsso_readonly_no_stencil = metal.newDepthStencilState(info_nostencil);
++      dsso_readonly_no_stencil = owned_depth_[5] = metal.newDepthStencilState(info_nostencil);
++    }
++    if (measure) {
++      const uint64_t ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++      device_->plain_slow.fetch_add(1, std::memory_order_relaxed);
++      device_->plain_total_ns.fetch_add(ns, std::memory_order_relaxed);
++      auto peak = device_->plain_max_ns.load(std::memory_order_relaxed);
++      while (peak < ns && !device_->plain_max_ns.compare_exchange_weak(peak, ns, std::memory_order_relaxed)) {}
+     }
+   }
+
+@@ -1345,6 +1369,16 @@
+     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+ ) {
+   InitReturnPtr(ppPipelineState);
++  if (!pDesc)
++    return E_INVALIDARG;
++  if (pDesc->DepthStencilState.DepthEnable) {
++    // Validate before the comparison map and the shared depth table, including GS and tessellation.
++    unsigned func;
++    static_assert(sizeof(func) == sizeof(pDesc->DepthStencilState.DepthFunc));
++    std::memcpy(&func, &pDesc->DepthStencilState.DepthFunc, sizeof(func));
++    if (func < D3D12_COMPARISON_FUNC_NEVER || func > D3D12_COMPARISON_FUNC_ALWAYS)
++      return E_INVALIDARG;
++  }
+   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
+   if (pDesc->GS.pShaderBytecode)
+     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));

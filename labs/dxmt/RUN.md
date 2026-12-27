@@ -86,6 +86,21 @@ The probe exercises COPY, COMPUTE and DIRECT allocators with one, four and eight
 
 When using [hitch diagnostics](Play.md#investigating-pauses), normal device destruction can also emit one `LABALLOCLOAD` row per active type. Values 0, 1, 2 and 3 mean DIRECT, BUNDLE, COMPUTE and COPY. `calls`, `totalNs` and `maxNs` count successful creations, cumulative time and longest call. Concurrent calls overlap. Totals cover the device lifetime and cannot identify which frame stalled. An absent row can also mean the device was never destroyed.
 
+## Depth state reuse
+
+After a [source build](Play.md#build-and-prove-the-local-combination) with patch 45, use the same local toolchain, DXC archive and bridge digest as for the graphics pipeline checks. Choose a new scratch directory.
+
+```sh
+export PATH="$PWD/grid-wine/llvm/bin:$PATH"
+python3 -IB labs/dxmt/run.py --lab-grid --engine grid-wine/engine \
+  --build grid-launch/driver --bridge-sha256 "${BRIDGE_SHA256:?use your local bridge digest}" \
+  --dxc "${DXC_ZIP:?path to your pinned DXC archive}" --scratch depth-trial --case dss
+```
+
+The test runs 16 fresh processes interleaving Off and Reuse. Each draws 543 triangles across 37 pipeline states and compares 2,560 pixels with a CPU model. It covers all depth comparisons, writes, read-only views and stencil operations. The driver must count 35 eligible pipelines per process. Each uses six native depth states on the ordinary path. Reuse builds 15 states per device and shares the existing default as the sixteenth. The two stencil pipelines keep the ordinary path.
+
+The timer covers creation of the eligible native states, including table setup in Reuse. The reported medians exclude shader translation, later state lookup and drawing. See the [results and limitations](../../docs/Performance.md#repeated-depth-states).
+
 ## Wine and Metal probes
 
 Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+
