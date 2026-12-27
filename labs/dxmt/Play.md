@@ -62,6 +62,10 @@ python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURC
 
 To try translating new stages concurrently, pass `--shaders parallel`. To reuse exact matches and try pairing eligible misses, choose `--shaders reuse-parallel`. These options can make an already parallel workload slower. The default is `--shaders off`. Only the selected game receives the requested flags. Preparation and the three required build probes keep their existing defaults. [Run the optional tests](RUN.md#graphics-pipeline-reuse).
 
+## Early frame handoff
+
+If companion tools or other windows sit above the game, try `--early-handoff` with **check** and **play**. It works on both display modes and with any timing choice. Pair it with `--timing responsive` on grid 76 to limit how far the CPU gets ahead. Omit the flag to return to normal. [Why this matters under Rosetta](README.md#early-frame-handoff).
+
 ## Optional file read experiment
 
 With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).
