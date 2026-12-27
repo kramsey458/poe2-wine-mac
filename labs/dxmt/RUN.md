@@ -278,6 +278,16 @@ Use `--case views --case viewthreads --case companion` with a source build and a
 
 The diagnostic control combines `DXMT_LAB_VIEWS=eager` and `DXMT_LAB_VIEW_INDEX=off`. It still synchronizes access to the old list. The default creates views on demand and uses an index starting at the 65th unique key on a texture. Small groups keep linear lookup. The index always checks the full descriptor and falls back to a scan on allocation failure.
 
+## Typed buffer views
+
+With [patch 50](patches/50-buffer-views.patch) applied, pass `--case typed --case typed-sm5 --case companion` to a fresh grid run with `--dxc`. Use just `--case typed-sm5` without DXC for a shorter run. Older drivers may race during the concurrent test.
+
+Both paths run the same compute shaders. The first builds DXIL with the pinned compiler. The second uses the runtime SM5 compiler. Each runs one and four workers with and without typed clears. Workers target distinct slots. The GPU gets each completed table once the workers join. Readback includes every word in both outputs, including the ranges that must stay untouched.
+
+The three cohorts use separate pages, a shared page and a shared page with the first format already registered. Each writes one cold staging table, repeats the staging writes, then writes the shader-visible table directly. `LABTYPED` timing rows give workers, cohort, phase, descriptor kind (raw control, typed read, typed write), sample count, calls per sample, ticks per second, sum, median, p95 and maximum ticks. A `LABTYPED check` row gives both mismatch counts for a cohort and phase. Both must be zero.
+
+For the CPU test run `python3 -IB labs/dxmt/tests/check50.py /path/to/patched/src` on a Mac. It uses real lookup code with a synthetic allocation, holding a new format in construction while other threads reuse earlier keys. It also checks retry and allocation lifetime.
+
 ## Metal render pass setup
 
 For a CPU measurement with real Metal texture handles on an Apple silicon Mac, run `python3 -IB labs/dxmt/tests/check47.py /path/to/patched/src` from the repository root. The default is the x86-64 process used by this Wine build. Add `--arch arm64` for the native control. The check compares both sides of the patch on fresh Metal descriptors. It binds depth and stencil, varies the color mask, and deliberately changes one native default to exercise the fallback.

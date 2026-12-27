@@ -38,6 +38,7 @@ SOURCE_PATCHES = (
     "44-allocator-reuse", "45-depth-reuse", "46-texture-layout", "47-empty-attachments",
     "48-draw-bindings",
     "49-texture-views",
+    "50-buffer-views",
 )
 
 

@@ -162,6 +162,9 @@ class Refresh(unittest.TestCase):
         self.menu("s")
         self.assertEqual(self.calls, ["build","play","play"])
 
+    def test_refresh_texture_views_then_restore(self):
+        self.refresh_previous("907cc8b81e681a8b50de792fc341e66aaa6ccec55117f731b19973dc951e25a0")
+
     def test_refresh_bindings_then_restore(self):
         self.refresh_previous("f3a0555aa798edd9fd6f02ca977d671db87862fd39f817eb0be0d893821beed0")
 

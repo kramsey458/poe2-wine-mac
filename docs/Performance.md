@@ -131,6 +131,20 @@ These are median CPU times for registration and initial binding in an [offscreen
 
 Sparse sets saved the most. When every view was bound, setup took a little longer for 24 and 512 views. These results measure one setup operation. They do not establish a frame rate increase or show that PoE uses such large arrays. The [optional texture counts](../labs/dxmt/Play.md#interpreting-texture-counts) can check that assumption in a real session.
 
+## Sharing typed buffer views
+
+[Patch 50](../labs/dxmt/patches/50-buffer-views.patch) lets a reader use an existing Metal view while another thread creates a different format for the same buffer. The allocation publishes its newest view after construction. Each view points to its predecessor. Lookup can take longer with many formats, especially for an older key.
+
+On one M5 Pro the previous serial path took **39.26 ns** per warm descriptor. A test that paused list growth between two reads showed why the old implementation was unsafe to benchmark with concurrent writers. We compared three synchronized versions.
+
+| Implementation | One worker | Four workers |
+| --- | ---: | ---: |
+| Lock registration and lookup separately | 53.52 ns | 219.75 ns |
+| Combine both under one lock | 34.08 ns | 79.96 ns |
+| Publish stable views | 25.02 ns | 36.23 ns |
+
+Each number is a median of 48 means from [offscreen DX12 tests](../labs/dxmt/RUN.md#typed-buffer-views) with two shader compilers, both clear settings, three layouts, two warm phases and two typed descriptor kinds. Each mean covers 64 batches of 32 calls. This measures worker time including contention. It excludes barriers, GPU work and readback. Cold construction still pays for Metal objects. With four workers the combined lock took 7.72 µs per cold descriptor and the published path took 8.49 µs. We have no evidence that the old race caused a particular game freeze.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

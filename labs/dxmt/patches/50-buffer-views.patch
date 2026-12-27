@@ -1,0 +1,167 @@
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -65,7 +65,7 @@
+
+     if (validate_only)
+       return S_FALSE;
+-    buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
++    buffer = new Buffer(desc_.Width, device_->GetMTLDevice(), /* concurrent_views */ true);
+
+     Flags<BufferAllocationFlag> flags;
+     if (pHeap) {
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -26,6 +26,7 @@
+ #include "thread.hpp"
+ #include "util_flags.hpp"
+ #include "util_svector.hpp"
++#include <atomic>
+
+ namespace dxmt {
+
+@@ -79,6 +80,12 @@
+   uint64_t suballocation_texel;
+   DXMT_RESOURCE_RESIDENCY_STATE residency{};
+
++  // Only updated before publication. The owning allocation pins the
++  // entire chain until all of its readers are finished.
++  BufferView *previous = nullptr;
++  uint32_t ordinal = 0;
++  WMTPixelFormat format = WMTPixelFormatInvalid;
++
+   BufferView(WMT::Reference<WMT::Texture> &&texture, uint64_t gpu_resource_id, uint64_t suballocation_texel) :
+       texture(std::move(texture)),
+       gpu_resource_id(gpu_resource_id),
+@@ -162,6 +169,8 @@
+   uint32_t version_ = 0;
+   Flags<BufferAllocationFlag> flags_;
+   small_vector<std::unique_ptr<BufferView>, 1> cached_view_;
++  std::atomic<BufferView *> latest_{nullptr};
++
+   void *mappedMemory_;
+   uint64_t gpuAddress_;
+   uint32_t current_suballocation_ = 0;
+@@ -188,7 +197,8 @@
+
+   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+
+-  Buffer(uint64_t length, WMT::Device device) : length_(length), device_(device) {}
++  Buffer(uint64_t length, WMT::Device device, bool concurrent_views = false) :
++      length_(length), device_(device), concurrent_views_(concurrent_views) {}
+
+   WMT::Texture view(BufferViewKey key);
+   WMT::Texture view(BufferViewKey key, BufferAllocation *allocation);
+@@ -205,11 +215,16 @@
+   };
+
+   WMTPixelFormat pixelFormat(BufferViewKey view) const {
++    if (concurrent_views_) {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      return viewDescriptors_[view.index].format;
++    }
+     return viewDescriptors_[view.index].format;
+   }
+
+ private:
+-  void prepareAllocationViews(BufferAllocation *allocation);
++  BufferView &resolveView(BufferViewKey key, BufferAllocation *allocation);
++  void prepareAllocationViewsLocked(BufferAllocation *allocation);
+
+   uint64_t length_;
+
+@@ -218,8 +233,9 @@
+   std::atomic<uint32_t> refcount_ = {0u};
+
+   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
+-  dxmt::mutex mutex_;
++  mutable dxmt::mutex mutex_;
+   WMT::Device device_;
++  const bool concurrent_views_;
+ };
+
+ struct BufferSlice {
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -96,10 +96,7 @@
+
+ BufferView const &
+ Buffer::view_(BufferViewKey key, BufferAllocation *allocation) {
+-  if (unlikely(allocation->version_ != version_)) {
+-    prepareAllocationViews(allocation);
+-  }
+-  return *allocation->cached_view_[key.index];
++  return resolveView(key, allocation);
+ };
+
+ DXMT_RESOURCE_RESIDENCY_STATE &
+@@ -109,15 +106,30 @@
+
+ DXMT_RESOURCE_RESIDENCY_STATE &
+ Buffer::residency(BufferViewKey key, BufferAllocation *allocation) {
+-  if (unlikely(allocation->version_ != version_)) {
+-    prepareAllocationViews(allocation);
+-  }
+-  return allocation->cached_view_[key.index]->residency;
+-}
+-
+-void
+-Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+-  std::unique_lock<dxmt::mutex> lock(mutex_);
++  return resolveView(key, allocation).residency;
++}
++
++BufferView &
++Buffer::resolveView(BufferViewKey key, BufferAllocation *allocation) {
++  if (concurrent_views_) {
++    // The vector of owners can move while a different recorder registers
++    // a format. Read the stable objects directly, newest to oldest.
++    for (auto *v = allocation->latest_.load(std::memory_order_acquire); v; v = v->previous)
++      if (v->ordinal == key.index)
++        return *v;
++  } else if (allocation->version_ == version_) {
++    return *allocation->cached_view_[key.index];
++  }
++
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (unlikely(allocation->version_ != version_))
++    prepareAllocationViewsLocked(allocation);
++  // Growth can move the unique_ptr, never the allocation-owned BufferView.
++  return *allocation->cached_view_[key.index];
++}
++
++void
++Buffer::prepareAllocationViewsLocked(BufferAllocation *allocation) {
+   for (unsigned version = allocation->version_; version < version_; version++) {
+     auto format = viewDescriptors_[version].format;
+     auto texel_size = MTLGetTexelSize(format);
+@@ -150,12 +162,27 @@
+     allocation->cached_view_.push_back(std::make_unique<BufferView>(
+         std::move(view), info.gpu_resource_id, allocation->suballocation_size_ / texel_size
+     ));
+-  }
+-  allocation->version_ = version_;
+-};
++    ++allocation->version_;
++    if (concurrent_views_) {
++      auto *v = allocation->cached_view_[version].get();
++      v->ordinal = version;
++      v->format = format;
++      v->previous = allocation->latest_.load(std::memory_order_relaxed);
++      allocation->latest_.store(v, std::memory_order_release);
++    }
++  }
++}
+
+ BufferViewKey
+ Buffer::createView(BufferViewDescriptor const &descriptor) {
++  // Buffer views have one key per format. A hit needs neither a lock
++  // nor a read of the growable descriptor table. Recheck misses below.
++  if (concurrent_views_) {
++    if (auto *allocation = current())
++      for (auto *v = allocation->latest_.load(std::memory_order_acquire); v; v = v->previous)
++        if (v->format == descriptor.format)
++          return BufferViewKey(v->ordinal, std::nullopt);
++  }
+   std::unique_lock<dxmt::mutex> lock(mutex_);
+   unsigned i = 0;
+   for (; i < version_; i++) {
