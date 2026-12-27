@@ -24,6 +24,10 @@ In current source builds, [Reuse](Desk.md#shader-reuse) also cuts the cost of re
 
 The [transfer test](../../docs/Performance.md#creating-copy-allocators) shows where this matters. If the game already keeps a pool of allocators, expect much less benefit. [Patch 44](patches/44-allocator-reuse.patch) and the [offline checks](RUN.md#command-allocator-reuse) are available for inspection.
 
+## Depth state reuse
+
+[Patch 45](patches/45-depth-reuse.patch) shares common depth-test states across graphics pipelines when **H → 2** or **H → 5** is selected. Each device owns its own table. Pipelines with stencil tests and devices with an incomplete table keep their own states. The GPU still runs the same comparisons and writes. [Check the pixels and setup cost](RUN.md#depth-state-reuse).
+
 ## Shader compilation and frame intervals in 0.22.0
 
 [**H → 2 · Reuse**](Desk.md#shader-reuse) allows overlapping requests for already compiled vertex and pixel stages. Each reader pins the matching entry while building its own pipeline. An exclusive writer still owns replacement. The shader key, capacity and eviction policy stay the same. See [the four-worker test](../../docs/Performance.md#simultaneous-requests-in-0220).

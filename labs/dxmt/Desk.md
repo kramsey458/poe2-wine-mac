@@ -59,7 +59,7 @@ Select a profile first, close the client and open **DXMT.command**. **H · Shade
 
 The menu checks the local build before saving. **C** shows the selected mode. **Start DXMT.command** remembers it separately for each profile and renderer. A new build starts with reuse off. This works on Retina and grid 76, independently of **T**. It does not copy the cache to another launch or change graphics quality settings.
 
-On builds with [patch 44](patches/44-allocator-reuse.patch), **2** and **5** also reduce setup work when the game creates command allocators. Use **1** to restore ordinary allocation. **3** and **4** use ordinary allocation too.
+**2** and **5** also reduce [command allocator setup](patches/44-allocator-reuse.patch) and share [common depth-test states](patches/45-depth-reuse.patch) on builds with those changes. Use **1** to restore the defaults. **3** and **4** keep ordinary allocation and depth setup.
 
 [What the offscreen result means](../../docs/Performance.md#repeated-shader-compilation) · [Run the pipeline checks](RUN.md#graphics-pipeline-reuse)
 

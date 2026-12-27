@@ -27,7 +27,7 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
+DXC_CASES = ("dss", "dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -41,7 +41,7 @@ FILTERS = {
 }
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
-SOURCE_CASES = ("allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = ("dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     "allocators": "clear-programs.cpp",
     "companion": "companion.c",
@@ -53,6 +53,7 @@ SOURCES = {
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp",
+    "dss": "dss.cpp",
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
     **{name: "cold.cpp" for name in COLD_CASES},
 }
@@ -215,7 +216,7 @@ def repeated_predecessor(data):
     return False
 
 
-def make_dxil(case, src, drive, env):
+def make_dxil(case, src, drive, env, *, pipeline_tags=4):
     folder = drive / "Compiler"
     shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds"}.get(case, "filter")
     if case in PIPELINE_CASES:
@@ -231,7 +232,7 @@ def make_dxil(case, src, drive, env):
     with (src / (shader + ".dxil.h")).open("x") as header:
         if case in PIPELINE_CASES:
             for stage in ("vs", "ps"):
-                for tag in range(1, 5):
+                for tag in range(1, pipeline_tags + 1):
                     var = f"{stage}{tag}"
                     name = var + ".h"
                     args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", stage + "_6_0", "-E", stage,
@@ -618,6 +619,38 @@ def stop_server(work, identity, env):
         raise ValueError("Scratch wineserver required forced shutdown")
 
 
+def run_dss(work, identity, env, exe):
+    """Interleave runs of one executable. Time only depth state creation."""
+    import statistics
+
+    verdict = "RESULT: PASS: dss psos=37 draws=543 cells=261 pixels=2560"
+    samples = ([], [])
+    for i, flag in enumerate("0110100110010110"):
+        enabled = int(flag)
+        check_prefix(work, identity, env)
+        opts = dict(env, DXMT_LAB_DEPTH_TIME="1")
+        opts.pop("DXMT_LAB_TIMING", None)
+        opts.pop("DXMT_LAB_STAGE_CACHE", None)
+        if enabled:
+            opts["DXMT_LAB_STAGE_CACHE"] = "reuse"
+        log = work / f"dss-{i:02d}-{enabled}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+        text = log.read_text(errors="replace")
+        require(text.splitlines().count(verdict) == text.count("RESULT:") == 1 and
+                not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Invalid depth readback in {log}")
+        rows = re.findall(r"\bLABDSS ready=([01]) setupNs=([0-9]+) slow=([0-9]+) totalNs=([0-9]+) "
+                          r"maxNs=([0-9]+) served=([0-9]+)$", text, re.M)
+        require(len(rows) == text.count("LABDSS") == 1, f"Missing or ambiguous depth report in {log}")
+        ready, setup, slow, total, peak, served = map(int, rows[0])
+        require((ready, slow, served) == ((1, 0, 35) if enabled else (0, 35, 0)) and
+                peak <= total and (total == 0 < setup if enabled else setup == 0 < peak),
+                f"Unexpected depth path in {log}")
+        samples[enabled].append((setup + total) / 1000)
+    off, reuse = map(statistics.median, samples)
+    return ("PASS dss psos=37 eligible=35 pixels=2560 per process, "
+            f"off/reuse median state creation us={off:.2f}/{reuse:.2f}")
+
+
 def run_allocators(work, identity, env, programs):
     """Separate call-count checks from timed processes. Never time log printing."""
     import statistics
@@ -723,6 +756,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
         inputs.add("dispatch.hlsl")
     if "groups" in cases:
         inputs.add("bounds.hlsl")
+    if "dss" in cases:
+        inputs.add("pipelines.cpp")
     for name in sorted(inputs):
         shutil.copyfile(regular(HERE / "tests" / name), src / name)
     programs = {case: compile_probe(case, src, drive, host) for case in cases if case not in DXC_CASES}
@@ -739,6 +774,7 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 continue
             require(digest(drive / "windows/system32" / name) == hashes[name], f"Wrong prefix DLL: {name}")
         pipeline_probe = cold_probe = None
+        pipeline_header = False
         for case in cases:
             print(f"Running {case}", flush=True)
             check_prefix(work, identity, env)
@@ -748,7 +784,13 @@ def run_cases(work, host, env, cases, hashes, dxc):
             elif case in PIPELINE_CASES and pipeline_probe is not None:
                 programs[case] = pipeline_probe  # Only the environment varies.
             elif case in DXC_CASES:
-                make_dxil(case, src, drive, env)
+                if case == "dss" or case in PIPELINE_CASES:
+                    if not pipeline_header:
+                        tags = 4 if set(cases).intersection(PIPELINE_CASES) else 1
+                        make_dxil("pipelines", src, drive, env, pipeline_tags=tags)
+                        pipeline_header = True
+                else:
+                    make_dxil(case, src, drive, env)
                 programs[case] = compile_probe(case, src, drive, host)
                 if case in PIPELINE_CASES:
                     pipeline_probe = programs[case]
@@ -756,6 +798,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case == "dss":
+                results[case] = run_dss(work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
             if case == "allocators":
                 extra = {name: compile_probe(name, src, drive, host) for name in ALLOCATOR_HELPERS}
                 results[case] = run_allocators(work, identity, env, {case: programs[case], **extra})
@@ -829,7 +875,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with dxil, dispatch, switch, groups, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

@@ -80,6 +80,12 @@ Each cell is the median of eight process medians per mode, with launches interle
 
 The fresh-allocator test saved about 2.2 ms. With a pool the difference was small enough to treat as inconclusive. We have yet to measure how often the client creates new allocators during play. These results apply only to the tested operation.
 
+## Repeated depth states
+
+When a scene needs many new graphics pipelines, the same depth-test rules often recur. In [a 37-pipeline test](../labs/dxmt/RUN.md#depth-state-reuse), 35 pipelines could share a small table. Building the relevant Metal states went from **210 creations to 15** beyond the existing default. Median time spent creating these states fell from **126.10 to 25.25 µs** across eight processes per mode. All 40,960 pixels matched the expected result.
+
+This covers one part of pipeline creation. Building the table can cost extra if the device uses fewer than three eligible pipelines. On x64 each pipeline keeps six additional borrowed handles (48 bytes). [Reuse](../labs/dxmt/Desk.md#shader-reuse) remains optional.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.
