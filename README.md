@@ -1,166 +1,84 @@
 # PoE 2 Wine for Mac
 
-**A free, open-source Mac launcher for the standalone Windows version of Path of Exile 2.** Build it once on Apple silicon, then open the game from Finder.
+**A free, open-source project for running the standalone Windows version of Path of Exile 2 on Apple silicon.** We’re building around **[DXMT](labs/dxmt/)**, an open-source renderer that translates DirectX 12 to Metal. You can build this path without CrossOver, a Windows installation or Apple’s Game Porting Toolkit.
 
-[Set up the launcher](#set-up-the-launcher) · [Use a coding agent](#set-up-with-a-coding-agent) · [See the performance results](docs/Performance.md)
+[Start with DXMT](#set-up-the-launcher) · [Use a coding agent](#set-up-with-a-coding-agent) · [See the measurements](docs/Performance.md) · [Already using PoE 2 Wine.app?](docs/Setup.md)
 
-## Why choose this over CrossOver?
+> [!IMPORTANT]
+> **DXMT is the direction of development. It’s still a source preview.** Our development builds have run in Clearfell. The first trial of the public Finder setup reached character selection and stalled entering the area. We haven’t verified a complete play session with that setup yet. Keep a working installation while you try it.
 
-Both use [Wine](https://www.codeweavers.com/wine) to run Windows software on your Mac without installing Windows. [CrossOver](https://www.codeweavers.com/crossover) packages Wine into a [paid app with support](https://www.codeweavers.com/store) for many different programs. This launcher builds Wine directly from its open-source code and sets it up for one game.
+## Why DXMT?
 
-**The launcher is free.** There’s no subscription or CrossOver license to buy. For the standard launcher, supply the game and Apple’s evaluation environment under their own terms. There’s also an [experimental source build using DXMT](#experimental-dx12-renderer) that runs without the evaluation kit.
+Wine lets the Windows game run on macOS. DXMT turns the game’s graphics commands into work the Mac GPU understands. Having the source for both lets us change how draws share GPU work, how shaders compile and when new frames reach the display. The goal is **90 FPS with consistent motion and responsive controls** while keeping fine detail readable.
 
-Choose this project if you want a dedicated PoE 2 app and can build it once from source. It sets up DirectX 12, keeps your game settings separate and fixes a Wine issue that could stop PoE 2 from saving shaders for the next run. You can also [shorten the frame queue](docs/Setup.md#display-and-timing) to reduce how long frames wait to appear. Choose CrossOver if you prefer a ready-made app with vendor support.
-
-## How fast is it?
-
-On one M5 Pro at the same Clearfell checkpoint and 3016 × 1702 settings, **CrossOver averaged 60.9 FPS**. Our Wine setup averaged **67.9 FPS in the fastest test (+11.5%)** and **61.9 FPS after a normal relaunch (+1.7%)**. [See every run and what changed](docs/Performance.md).
-
-The separate [DXMT renderer experiment](labs/dxmt/Grid.md#local-observations) reached **101 FPS, or 99 with the map open**, using a smaller image and less shadow detail. The standard launcher uses Apple’s renderer. We haven’t measured either setup in a busy fight.
+[CrossOver](https://www.codeweavers.com/crossover) is a paid, supported app for many Windows programs. This project focuses on one game. There’s no launcher fee or subscription. You build it locally and supply your own game and account.
 
 ## Set up the launcher
 
-This source preview builds the app locally. You supply the game and Apple’s graphics runtime.
+| What you have | Where to start |
+| --- | --- |
+| An installed standalone **Windows x64** game folder | Follow the DXMT steps below. |
+| An existing DXMT profile | Open [**DXMT.command**](labs/dxmt/Desk.md) and choose **C** to check or **R** to refresh the renderer. |
+| The Windows installer only, or an existing **PoE 2 Wine.app** | The [Apple D3DMetal launcher](docs/Setup.md) supports the installer and has its own requirements. |
+| No game, just an interest in graphics work | Run the [offline renderer checks](labs/dxmt/Iteration.md) without signing in. |
 
 ### 1. Get the prerequisites
 
-- **Mac** — Apple silicon, macOS 26 or later, Rosetta, and Xcode Command Line Tools with Swift 6, the macOS 26 SDK or newer and Python 3.9+. Use a regular account in a native Apple silicon Terminal. Allow space for Wine, the game and future patches.
-- **Game** — Get the standalone Windows installer from [Grinding Gear Games](https://pathofexile2.com/) or use a standalone Windows game folder containing `Content.ggpk` on the same APFS volume as your home folder. Steam and native Mac installations are unsupported.
-- **Graphics** — Download [Evaluation environment for Windows games **4.0 beta 4**](https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games) from Apple. Open the disk image, review the enclosed license and leave the volume mounted. Proceed only if your use is permitted.
+Use an Apple silicon Mac with macOS 26+, Rosetta, Xcode Command Line Tools with the macOS 26+ SDK, Python 3.9+, Git, CMake, Meson and Ninja. The DXMT import needs an installed [standalone Windows client](https://pathofexile2.com/) containing `PathOfExile.exe` and `Content.ggpk`. Steam, the native Mac client and the installer alone won’t work for this path.
 
-### 2. Build the app
+### 2. Prepare the build
 
-Quit the game and its patcher. In Terminal, get the source and open the project folder.
+Open Terminal as a regular user. Use a fresh folder on the same local APFS volume as the installed client and your home directory.
 
 ```sh
 git clone https://github.com/kramsey458/poe2-wine-mac.git
 cd poe2-wine-mac
 ```
 
-Review the [setup steps](docs/Setup.md), then run the following from that folder.
+Follow [**Prepare DXMT inputs**, steps 1 and 2](labs/dxmt/Inputs.md) to get the pinned compiler archives and DXMT source, then build Wine and LLVM. This is the longest part of first setup. The Finder menu checks these inputs and builds the renderer. It doesn’t fetch missing tools.
 
-```sh
-./Setup.command
-```
+### 3. Build once and launch from Finder
 
-Click **Choose files…** and select the mounted Apple volume first. Then choose `PathOfExile2Installer.exe` or your existing game folder. Setup downloads dependencies, builds Wine and reveals **PoE 2 Wine.app** in Finder. The first build takes several minutes. No `sudo` is needed.
+1. Close the game and patcher. In the checkout, open **labs → dxmt → DXMT.command**. Choose **I** and select `~/DXMTInputs` to check your build.
+2. Reopen the menu. Choose **B**, select **DXMTInputs**, then the installed Windows game folder. Press **Return** for normal Retina or see [grid 76](#picture-quality-and-frame-timing) before choosing. Confirm with **y**. Save the printed source digest. This creates an independent profile and game copy.
+3. Double-click **Start DXMT.command** in the same folder. Keep Terminal open. Sign in only inside the game. Use this shortcut again next time.
 
-### 3. Open the game
+For a graphics update use **R**, then **C** to verify. **V** restores the preceding renderer. **B** creates another profile and can require another sign-in. See the [Finder and recovery guide](labs/dxmt/Desk.md) or [terminal instructions](labs/dxmt/Play.md).
 
-Open **PoE 2 Wine** in your home folder’s **Applications** directory. If you chose the installer, keep its default game destination. The game handles patching and sign-in. For later launches, open the same app.
+**Switching from the Apple launcher?** Keep both installations separate. The top-level `Setup.command`, `Update.command` and `Rollback.command` manage only the [Apple launcher](docs/Setup.md). They won’t install or update DXMT. The Apple app’s profile and optional tools don’t transfer to DXMT.
 
-| If you want to… | Do this |
-| --- | --- |
-| Verify the install without starting the game | Run `./Setup.command --check` in the project folder |
-| Try compatibility settings for one launch | Hold **Shift** while opening the app |
-| Choose full screen, Metal timing or optional scripts | Hold **Option** while opening the app |
-| Update or go back one version | Close the game and use [Update.command or Rollback.command](docs/Setup.md#updating-and-rolling-back) |
+## Picture quality and frame timing
+
+Start with **Retina**. If you have a single unmirrored built-in 1512 × 982 point display at 2×, you can choose **76** during profile creation. [Grid 76](labs/dxmt/Grid.md) draws at 2432 × 1368 and reconstructs the picture at 3008 × 1692. This can soften text or shimmer in motion. Use Retina for a TV, an external display or mirroring.
+
+On grid 76, [**T · Timing**](labs/dxmt/Desk.md#frame-timing-on-grid-76) offers **Responsive** to limit how far the CPU runs ahead or **Smooth** to reduce uneven motion at the cost of some extra delay. Choose **Standard** to return to the default.
+
+## How fast is it?
+
+On one M5 Pro, overlapping GPU work in DXMT increased displayed throughput from **70.11 to 72.52 FPS** at 3016 × 1702 in a stationary Clearfell scene. A different profile reached **100.5 FPS with the map closed and 97.1 with it open** using grid 76 and lower screen-space shadow detail. That profile shades 34.6% fewer pixels than the output contains.
+
+These are development measurements. Busy fights, input-to-screen delay and performance on the public Finder build remain open questions. [See the methods and earlier CrossOver comparison](docs/Performance.md).
 
 ## Set up with a coding agent
 
-Copy this prompt into a local coding agent on your Mac. You handle the downloads, license decisions and game sign-in.
+Copy this into a local coding agent on your Mac.
 
 ```text
-Help me set up https://github.com/kramsey458/poe2-wine-mac on this Mac.
-Use an existing clean checkout or clone it into a new folder. Read README.md
-and docs/Setup.md. Check the Mac, Rosetta, compiler, SDK, Python and free space.
-If ~/Applications/PoE 2 Wine.app or ~/Library/Application Support/PoE Wine
-already exists, run ./Setup.command --check and report the result before
-changing anything. Otherwise, wait for me to mount Apple's 4.0 beta 4 image,
-review the terms and choose my standalone Windows game or installer.
-Once I confirm, run ./Setup.command and let me use the two file pickers.
-Finish with ./Setup.command --check and tell me where to open the app.
-Do not use sudo, change security settings, install optional scripts, accept
-agreements, enter credentials or start the game for me. If something fails,
-report the failing step and a redacted error without sharing my logs.
+Help me build the DXMT path from https://github.com/kramsey458/poe2-wine-mac.
+Use a clean checkout. Read README.md, labs/dxmt/Inputs.md and labs/dxmt/Desk.md.
+Check the Mac, tools, free space, APFS volume and installed Windows x64 client.
+If I already have a DXMT profile, use the menu's C check before any changes.
+Keep my existing game and profiles. Prefer R for a renderer refresh.
+For a new build, check existing inputs before downloading or compiling.
+Follow the pinned revisions and hashes. Run the readiness check from step 2 of Inputs.md. Let me choose the client folder and confirm the
+build. Use Retina unless I request grid 76 and my display qualifies.
+Finish with a profile check and show me the Start DXMT.command shortcut.
+Leave sign-in to me. Don't run the root Setup.command, enter credentials,
+use sudo, change Mac security settings or upload my files or logs.
 ```
 
-## What has been verified
+## Project and license
 
-The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official Windows installer reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
+[DXMT renderer changes](labs/dxmt/README.md) · [Wine window and input work](docs/FrameQueue.md) · [Shader cache work](docs/FileViews.md) · [Apple launcher and optional tools](docs/Setup.md)
 
-<details>
-<summary>Launcher changes through 0.6.3</summary>
-
-Version 0.6.3 starts more efficiently, resumes interrupted source downloads and uses less memory to verify the engine and rollback archives. Wine can now [query unused space in a large file mapping](docs/FileViews.md) without scanning every page. These changes apply to the standard build. The experimental DXMT display grid keeps its separate Wine source snapshot.
-
-Version 0.6.2 makes full-screen startup more reliable. If Wine draws a frame before the game has keyboard focus, the driver gives the window a little longer to become active. You can still choose windowed play.
-
-Version 0.6.1 keeps input queued while macOS and Wine exchange window requests. When a game replaces a Metal layer or moves a child window, Wine rechecks which surface owns the next frame. The [driver measurements](docs/FrameQueue.md) cover these transitions and the queue improvements from 0.6.0. Game FPS still depends on the scene and the cost of rendering it.
-
-Version 0.5.0 lets a game enter its full-screen Space as soon as Metal displays a frame. A timer handles slow starts. This build also fixes a race when several threads read a growing cache file at once. The [concurrent file test](docs/FileViews.md#independent-check) reproduces the original failure without a game account.
-
-Version 0.4.0 lets you save a Metal backend for DX12. On macOS 27, use **Use Metal 3 for DX12** in the gamepad menu to try the other backend in the same local graphics installation. You can independently request a shorter queue and a full-screen Space. [Compare settings for one launch](docs/Setup.md#display-and-timing) without editing the game profile.
-
-The launcher now verifies which process took over after a patch and waits for a fresh scene before starting optional tools. The timing summary uses up to 30 seconds of consecutive reports from one display configuration. Failed updates preserve the previous rollback target.
-
-Version 0.3.0 moves a blocking network lookup out of Wine startup. On one Mac, the first client log arrived in 4 seconds on two warm starts, compared with 37 and 39 seconds before the change. This measures startup on that network. It says nothing about frame rate.
-
-The display and timing switches start off. A regular launch keeps your existing window and display settings.
-
-Version 0.2.0 introduced [file-backed memory reservations](docs/FileViews.md) for the game’s shader and pipeline databases. On a previous engine both could fail to open with “Access denied” even in a writable folder. The launcher records the sizes the game reports in `Logs/Session.log`. Hold **Shift** to disable this change for one launch. A working cache can save work on repeat visits. It does not guarantee higher sustained FPS.
-
-</details>
-
-## How it fits together
-
-- Build the Wine engine from pinned sources. The standard build runs the 32-bit Windows installer and the 64-bit client.
-- Add the owner’s Apple graphics files locally for evaluation on an Apple silicon Mac. The engine by itself contains no D3DMetal files.
-- Use an isolated Wine prefix, a dedicated game directory and separate preferences. The standalone client handles login, account prompts and game updates.
-- A companion is an optional, user-selected Windows program. The game must be able to start without a companion.
-
-An existing client is imported using an independent APFS clone of its large archive. Only known client files are copied. The importer excludes saved credentials, user settings, logs and custom tools. Read [setup, verification and recovery](docs/Setup.md) for paths and diagnostic options.
-
-## Optional tools
-
-The [companion manager](launcher/CompanionPanel.swift) supports both Unicode x64 AutoHotkey 1.1 and AutoHotkey v2. Choose a local entry script and an interpreter. Simple AutoHotkey `#Requires` declarations select the matching version automatically. The approval dialog shows the selected interpreter. Reviewing a changed script preserves its enabled or disabled state. The manager asks for approval before installing a missing interpreter from [official AutoHotkey releases](https://github.com/AutoHotkey/AutoHotkey/releases). It verifies both the zip and the executable. Downloads and choices remain on the local Mac. A disabled entry never launches. Removing an entry leaves its files alone.
-
-An AutoHotkey tool runs as the user and may access Mac files. Review the whole tool and [the game's third-party app rules](https://www.pathofexile.com/developer/docs). An edited entry script needs renewed approval. Checking that file does not verify included files or other dependencies. Windows APIs, dependencies, game client versions and the script itself all affect compatibility. No script is preselected. Enabled tools start when the first named game area appears. The opening movie and sign-in screen do not trigger them.
-
-## Rebuild the engine
-
-Use an Apple silicon Mac with macOS 26 or newer, Rosetta for x86-64 processes and the Xcode command line tools. Set aside space for a new build directory and choose a path without spaces. The build runs as your normal user.
-
-```sh
-/usr/bin/python3 -IB engine/build.py "$HOME/poe-wine-build"
-```
-
-The build includes 32-bit PE support for the Windows installer alongside the 64-bit game. Use `--win64-only` to build just the x64 engine for an existing game installation. The output is in `~/poe-wine-build/engine`. Keep it separate from downloaded game files and Apple’s toolkit. Logs are in the build folder. The build pins Wine 12.0-rc3 and applies the Mac driver changes and the [game patch](engine/poe2.patch). It checks both the upstream revisions and the assembled Git tree, and checks archive hashes before extraction. For an offline rebuild, pass `--offline --mirror "$HOME/poe-wine-build/wine"` with a new build directory and the same source cache. `--cache` selects a different archive cache. Only `--offline` prevents fetching missing sources.
-
-To verify just the source assembly without compiling Wine, run
-
-```sh
-/usr/bin/python3 -IB engine/assemble.py "$HOME/poe-source" "$HOME/Library/Caches/PoE Wine/Sources"
-```
-
-## What the patch changes
-
-Wine can avoid repeating work for a stable window. A layout becomes reusable only after Wine acknowledges it. Changes of position, visibility, parent, display, backing scale or surface invalidate the cache. The renderer still requests a fresh drawable. Repeated requests for the same pending layout keep their place in a slow queue. A resize invalidates the request. Run `/usr/bin/python3 -IB tests/QueueCheck.py "$HOME/poe-source"` on the assembled sources to check both cases. The wait implementation fixes cleanup when a thread exits and protects the handoff between waiters. [WaitProbe.c](tests/WaitProbe.c) exercises handoffs and abandoned mutexes independently of the game.
-
-| Per-process setting | Effect when set to 1 |
-| --- | --- |
-| `POE_WINE_SURFACE` | Reuse a confirmed layout for 125 ms, rising to two seconds in stable foreground full screen |
-| `POE_WINE_WAITS` | Use the direct wait path |
-| `POE_WINE_FILE_RESERVE` | Support reserved file views that commit pages as the game cache grows |
-| `POE_WINE_TRACE` | Count Metal display intervals and report drawable timings |
-| `POE_WINE_TWO` | Request two drawables on the game layer when tracing or layout reuse is enabled |
-
-The trace measures the interval from requesting and acquiring a drawable to presentation. It cannot measure physical input latency. Compare runs only with a matching area, display, render settings and power state.
-
-## Experimental DX12 renderer
-
-The [DXMT graphics lab](labs/dxmt/README.md) translates DirectX 12 to Metal using a stack you can build and edit locally. You can run the [offline checks](labs/dxmt/Iteration.md) without a game or account.
-
-**For developers trying the client**, [prepare the inputs](labs/dxmt/Inputs.md) and open **labs → dxmt → DXMT.command**. Choose **I** to check the folder, then **B** to build from it and import your own installed standalone x64 client. After setup, double-click **Start DXMT.command**. Choose **R** in the menu to [refresh the renderer](labs/dxmt/Desk.md#refresh-without-importing-the-game-again) without importing the game again. The [Finder guide](labs/dxmt/Desk.md) explains the menu and [display options](labs/dxmt/Grid.md).
-
-For uneven motion or delayed controls on grid 76, use [T · Timing](labs/dxmt/Desk.md#frame-timing-on-grid-76). Try Responsive for fresher input or Smooth for more regular frame delivery. Both are optional.
-
-This is a separate Wine profile. The first client trial reached character selection, then stalled while loading the area. We have no gameplay FPS result for this standalone launcher. The earlier DXMT measurements above came from a different experimental setup. The standard app remains available.
-
-## Inputs and license
-
-This is an independent project, unaffiliated with Grinding Gear Games, Apple or CodeWeavers. The app is built and signed locally on your Mac. There is no prebuilt installer in this repository.
-
-This repo contains no game, account data or Apple runtime. The user obtains the [official game](https://pathofexile2.com/) and [Apple evaluation environment](https://developer.apple.com/games/game-porting-toolkit/) under their respective terms. Review the license bundled with your exact download. This is a local evaluation project. No permission for general gameplay or redistribution of outside components is implied.
-
-Project source is distributed under the [GNU Lesser General Public License, version 2.1 or later](LICENSE). See [source credits](NOTICE.md) for upstream projects and build inputs.
+The repository contains source and build instructions. It includes no game, account data, prebuilt app or Apple graphics runtime. Project source is [LGPL 2.1 or later](LICENSE). See [source credits and upstream terms](NOTICE.md). This independent project is unaffiliated with Grinding Gear Games, Apple or CodeWeavers.

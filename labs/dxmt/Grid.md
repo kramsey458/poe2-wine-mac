@@ -1,6 +1,8 @@
-# Reconstructing a lower-resolution DX12 frame in 0.14.0
+# Grid 76 and display reconstruction
 
-This opt-in experiment separates the resolution used for shading from the size of the final Metal drawable. The ordinary launcher's build and install paths stay on their pinned source tree. The lab uses a different Wine tree and a separate prefix. Keep the lab engine out of an existing installation.
+This optional DXMT mode separates the resolution used for shading from the size of the final Metal image. For normal Retina rendering, press Return at the display prompt. To try grid 76 on the supported display, follow the [Finder guide](Desk.md#first-use) and choose **76** during profile creation. Both profiles use the DXMT grid build of Wine. The [Apple launcher](../../docs/Setup.md) uses a separate Wine build.
+
+The [performance results](../../docs/Performance.md#dxmt-in-clearfell) include both full-resolution and reconstructed development runs. Frame timing and display mode are independent choices. **T** in the menu changes timing on an existing grid 76 profile. It cannot change that profile’s resolution.
 
 ## How it works
 

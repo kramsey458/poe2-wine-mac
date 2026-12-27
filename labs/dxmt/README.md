@@ -1,8 +1,20 @@
-# DX12 to Metal lab
+# DXMT for PoE 2 on Apple silicon
 
-This is an independent source experiment on Apple silicon. The driver takes Direct3D 12 command lists, translates shaders to Apple IR with LLVM, and submits Metal command buffers. The lab uses a separate Wine directory. It neither changes the launcher nor requires a game, account, evaluation kit or CrossOver bottle for the offline probes.
+DXMT is the project’s main renderer development path. Wine runs the Windows client. This driver turns Direct3D 12 commands into Metal command buffers and translates shaders into Apple IR with LLVM. Both layers can be built and changed locally, without CrossOver or Apple’s evaluation kit.
 
-For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
+**First visit?** [Prepare the inputs](Inputs.md) → [build and launch in Finder](Desk.md) → [refresh or restore a driver](Desk.md#refresh-without-importing-the-game-again). There’s also a [Terminal workflow](Play.md). The top-level [Apple launcher](../../docs/Setup.md) has its own Wine build and profiles.
+
+**Current status.** The public Finder path is experimental. An initial client trial reached character selection and then stalled on area entry. [Clearfell measurements](../../docs/Performance.md) came from separate development builds. The offline tests run without the game or an account.
+
+## Where to start
+
+| Goal | Guide |
+| --- | --- |
+| Keep normal Retina rendering or try the lower-resolution profile | [Display reconstruction and its limits](Grid.md) |
+| Tune input response or smoothness on grid 76 | [Frame timing choices](Desk.md#frame-timing-on-grid-76) |
+| Work on shader translation or Metal presentation | [Incremental builds and motion checks](Iteration.md) |
+| Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
+| Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
 ## Faster shader experiments in 0.19.1
 
@@ -24,7 +36,7 @@ Already have a DXMT lab profile? Open **DXMT.command**, choose **R** and select 
 
 ## Launch from Finder in 0.17.0
 
-[Prepare your local inputs](Inputs.md) once and open **DXMT.command**. The menu can verify the tools and sources before you select a game. Once you build and import an installed standalone Windows x64 client, **Start DXMT.command** checks the saved profile and opens it. Use [the Finder menu](Desk.md) or [the terminal workflow](Play.md). The standard launcher keeps its own settings.
+[Prepare your local inputs](Inputs.md) once and open **DXMT.command**. The menu can verify the tools and sources before you select a game. Once you build and import an installed standalone Windows x64 client, **Start DXMT.command** checks the saved profile and opens it. Use [the Finder menu](Desk.md) or [the terminal workflow](Play.md). The Apple launcher keeps its own settings.
 
 This is an experimental client path. Character selection worked in a local trial. Entering the area stalled, so end-to-end gameplay remains unverified. For renderer work, use the offline checks first.
 
@@ -34,7 +46,7 @@ This is an experimental client path. Character selection worked in a local trial
 
 ## Input pacing in 0.15.0
 
-When a game runs ahead of the GPU, the controls it reads can be several frames old by the time the picture appears. This experiment gives the game a chance to read them later. It delays the return from `Present` **after** submitting the current frame. It does not change the picture or read any input. The ordinary launcher never enables it.
+When a game runs ahead of the GPU, the controls it reads can be several frames old by the time the picture appears. This experiment gives the game a chance to read them later. It delays the return from `Present` **after** submitting the current frame. It does not change the picture or read any input. The Apple launcher has its own queue controls.
 
 Use the [grid build](Grid.md#build-and-check) with the source bridge. Request two drawables with `POE_WINE_TWO=1` and set `DXMT_LAB_INPUT_PACING=1` for the DX12 client alongside `DXMT_LAB_EDGE=1`. Unset the pacing variable and relaunch to go back. It only runs on a reconstructed swapchain with immediate presentation, no waitable frame-latency object and no special flags except optional tearing.
 
@@ -210,6 +222,6 @@ The driver now captures render target and depth views at bind time. Reusing a de
 
 The lab includes a reusable command allocator, queue ordering fixes, a subset of newer device and resource interfaces, and shader translation changes. Unsupported features such as tessellation and protected resource sessions remain unavailable. A passing synthetic result does not establish game compatibility or a gameplay frame rate.
 
-In separate local runs at the Clearfell checkpoint with 3016 × 1702 output, the driver went from 218 render encoders to 136 per frame. It merged 82 of 88 clear passes and saw no repeated bindings. The display measured 47.45 then 50.04 FPS over 569 and 500 intervals with the map closed. With the map open it measured 41.62 then 51.74 FPS over 249 and 465 intervals. The second difference is especially sensitive to changes in system load. These observations do not isolate the speedup from the patch or establish a win over the Apple renderer. The launcher default is unchanged.
+In separate local runs at the Clearfell checkpoint with 3016 × 1702 output, the driver went from 218 render encoders to 136 per frame. It merged 82 of 88 clear passes and saw no repeated bindings. The display measured 47.45 then 50.04 FPS over 569 and 500 intervals with the map closed. With the map open it measured 41.62 then 51.74 FPS over 249 and 465 intervals. The second difference is especially sensitive to changes in system load. These observations do not isolate the speedup from the patch or establish a win over the Apple renderer. The Apple launcher is independent of these changes.
 
 Keep game binaries, shader caches, login information and personal profiles out of this repository.

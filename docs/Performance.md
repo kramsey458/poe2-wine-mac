@@ -1,8 +1,33 @@
 # PoE 2 performance on an M5 Pro
 
-In this Clearfell comparison, the independent Wine setup displayed more frames per second than CrossOver. The lead varied from **1.7% to 11.5%**. The ordinary relaunch is the most useful result for someone deciding what to install.
+[DXMT](../labs/dxmt/) is the focus of current work. Our target is a steady **90 FPS**, or **11.11 ms per frame**, with low input delay. Averages alone can hide hitches. The most useful results separate the cost of the renderer, the image quality settings and the timing of displayed frames.
 
-## Same game settings, different launch paths
+## DXMT in Clearfell
+
+These were game sessions on development builds in a stationary early-game area with two companion overlays active. The public [Finder setup](../labs/dxmt/Desk.md) has separate launch and compatibility checks. We have no end-to-end gameplay result for that setup yet.
+
+| Question | What stayed fixed | Result |
+| --- | --- | --- |
+| Does overlapping geometry with pixel work help? | 3016 × 1702 at the same checkpoint, seven complete off/on/on/off cycles | **70.11 → 72.52 displayed FPS**, about 0.47 ms saved per frame |
+| Can a reduced workload clear 90? | 2432 × 1368 reconstructed to 3008 × 1692, lower screen-space shadow detail | **100.5 FPS** over 4,800 frames with the map closed and **97.1 FPS** over 2,400 frames with the map open |
+
+The first experiment [starts independent vertex work earlier](../labs/dxmt/README.md#texture-aware-vertex-scheduling-in-0130). Each policy had 2,520 measured display intervals. It tests a specific code change. We didn’t change the resolution between its two policies.
+
+The second uses [grid 76](../labs/dxmt/Grid.md#local-observations), a shorter queue and several renderer changes together. The game shades 34.6% fewer pixels than the final image contains. Text and distant detail can look softer. The game used Low screen-space shadows, high sun shadows, high textures, 16× filtering and no dynamic resolution. Earlier shorter samples in the same configuration reached about 101 and 99 presentations per second. **The difference between the two experiments cannot be attributed to a single optimization.**
+
+We still saw occasional 25–32 ms gaps in the longer run. A populated endgame map with combat, movement and particles could behave very differently.
+
+## Frame delivery and input
+
+In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.
+
+This test times synthetic motion from sampling to presentation. It excludes controller hardware, network delay and panel response. For play, judge long frames and how quickly controls respond as well as FPS.
+
+## Earlier Apple D3DMetal and CrossOver comparison
+
+Both paths below used Apple’s renderer. The independent Wine configuration led CrossOver by **1.7% on a normal relaunch** and **11.5% in the fastest run**. Neither result establishes a DXMT advantage over CrossOver. That would require a matched comparison with the same game version, scene, output, internal resolution, shadow settings and background load.
+
+### Same game settings, different launch paths
 
 These are development runs from December 25, 2026. Each row combines two windows from one session. The last row repeats the fastest Wine configuration after reopening the app normally, with the optional Wine trace off.
 
@@ -20,11 +45,4 @@ These are development runs from December 25, 2026. Each row combines two windows
 
 **How we counted.** We used Apple Metal reports for the foreground game process, dropped partial startup and ending reports, and kept complete intervals of the same size and pixel format. Combined FPS is the sum of displayed intervals divided by total seconds. The samples do not measure controller-to-screen delay or combat performance.
 
-## The separate DXMT lab
-
-The launcher above uses Apple’s graphics runtime. The lab experiments with a different DX12 renderer.
-
-- At 3016 × 1702, [overlapping geometry with earlier GPU work](../labs/dxmt/README.md#texture-aware-vertex-scheduling-in-0130) raised displayed FPS from **70.11 to 72.52** across seven complete comparison cycles.
-- In a separate [display reconstruction test](../labs/dxmt/Grid.md#local-observations), the renderer scaled 2432 × 1368 to 3008 × 1692 and used lower screen-space shadow detail. This profile delivered **about 101 FPS with the map closed and 99 with it open**. It drew 34.6% fewer source pixels than the output, so those numbers cannot be compared directly with the table above.
-
-[Return to setup](../README.md#set-up-the-launcher)
+[Try DXMT](../README.md#set-up-the-launcher) · [Use the Apple launcher](Setup.md) · [Check moving detail offscreen](../labs/dxmt/Iteration.md#check-moving-detail-offscreen)

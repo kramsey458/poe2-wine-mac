@@ -1,6 +1,6 @@
-# Independent DX12 launch experiment
+# Launch DXMT from Terminal
 
-This optional terminal path builds DXMT locally and stages one isolated, 64-bit Wine profile. It requires no Apple evaluation environment, installed launcher, private helper or AutoHotkey script. It never installs into the standard launcher or changes its setup, update, rollback, verification or companions. The only D3D11 test runs in the disposable probe prefix. There is no personal tool integration.
+For the simplest source setup, follow [Prepare DXMT inputs](Inputs.md) and [DXMT in Finder](Desk.md). The commands below give direct control over the build and profile directories. They build DXMT locally and stage an isolated 64-bit Wine profile. The [Apple launcher](../../docs/Setup.md), its evaluation runtime and its companions are independent. A D3D11 device check runs only in the disposable probe profile. The game uses DX12.
 
 The initial MacBook trial verified the build and reached character selection. The client then stalled at area entry. Patcher handoff, play and performance remain unverified. Use the [Finder menu](Desk.md) to reuse one prepared profile without retyping build options. Wine programs can access Mac files. Keep local builds, profiles, receipts and logs private.
 

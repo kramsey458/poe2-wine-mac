@@ -1,8 +1,12 @@
-# Prepare the Finder DXMT experiment
+# Prepare DXMT inputs
 
-Use a reviewed source package that includes **DXMT.command**, **Start DXMT.command**, **desk.py**, **play.py** and **check_inputs.py** together in `labs/dxmt`. The Finder scripts first shipped with the `dxmt-lab-v0.17.0` source tag. The main **Setup.command** installs the standard launcher separately. This experiment uses no Apple evaluation kit.
+Follow this guide for a **first build** of [PoE 2 Wine for Mac](../../README.md) with DXMT. You won’t need Apple’s evaluation kit or CrossOver. If you already built a DXMT profile, [refresh the renderer](Desk.md#refresh-without-importing-the-game-again) instead of importing the game again.
 
-Start at the package root in a native Apple silicon Terminal as a regular user. You need macOS 26+, Rosetta, Xcode Command Line Tools with Swift and the macOS 26+ SDK, Python 3.9+, Git, CMake, Meson and Ninja. If you use Homebrew, the three additional formula names are `cmake`, `meson` and `ninja`. Finder searches the standard system paths, `/opt/homebrew/bin` and `/usr/local/bin`.
+Before you start, check that you have an **installed standalone Windows x64 client** from [Grinding Gear Games](https://pathofexile2.com/). The folder must include `PathOfExile.exe` and `Content.ggpk`. The installer alone, Steam and native Mac versions are unsupported. Keep enough free space for Wine, the compiler tools, the imported game and future patches. You can complete steps 1 and 2 without a game.
+
+Use one reviewed checkout that includes **DXMT.command** and **Start DXMT.command** in `labs/dxmt`. If you cloned the project in the [README](../../README.md#2-prepare-the-build), stay in that directory. Leave the top-level `Setup.command` for the [Apple launcher](../../docs/Setup.md).
+
+Run commands from the repository root in a native Apple silicon Terminal as a regular user. You need macOS 26+, Rosetta, Xcode Command Line Tools with Swift and the macOS 26+ SDK, Python 3.9+, Git, CMake, Meson and Ninja. If you use Homebrew, the three additional formula names are `cmake`, `meson` and `ninja`. Finder searches the standard system paths, `/opt/homebrew/bin` and `/usr/local/bin`.
 
 ## 1. Get the original inputs
 
@@ -40,7 +44,7 @@ Both builders need new output directories. After an interruption, keep successfu
 
 ## 3. Build and start in Finder
 
-Open **labs → dxmt → DXMT.command** in Finder. For a check without a game, choose **I** and select the prepared **DXMTInputs** folder. After the host and folder checks, each missing or invalid input group has a **[FIX]** entry and a suggested repair. If you selected the wrong folder, type **R** to try another. Keep any successful builds.
+Open **labs → dxmt → DXMT.command** in Finder. For a check without a game, choose **I** and select the prepared **DXMTInputs** folder. The menu closes after a successful check. Reopen **DXMT.command** for the build. After the host and folder checks, each missing or invalid input group has a **[FIX]** entry and a suggested repair. If you selected the wrong folder, type **R** to try another. Keep any successful builds.
 
 Close the client and patcher. To keep a profile you already use, choose [**R · Refresh renderer**](Desk.md#refresh-without-importing-the-game-again) and select **DXMTInputs**. The check includes the five Wine libraries that the Windows and Metal link steps use.
 
@@ -51,4 +55,4 @@ For a **new profile**, choose **B** and select two folders in order.
 
 Choose **M** if you keep the four build inputs in separate locations. It requests the Wine engine, DXMT checkout, LLVM prefix, DXC ZIP and game individually.
 
-Use **Shift–Command–G** in a picker to enter a path. Press Return for Retina and confirm with **y**. Build compiles DXMT, runs the probes, and imports an independent client copy. Retain the printed `--source-sha256` separately. After verification, open **Start DXMT.command** and keep Terminal open. See [the Finder menu](Desk.md) for existing profiles, upgrades and Terminal alternatives.
+Use **Shift–Command–G** in a picker to enter a path. Press Return for ordinary Retina or enter **76** for [display reconstruction](Grid.md) on a single unmirrored 1512 × 982 point built-in 2× display. Only grid 76 supports the extra [timing choices](Desk.md#frame-timing-on-grid-76). A renderer refresh preserves that selection of display mode. Confirm with **y**. Build compiles DXMT, runs the probes, and imports an independent client copy. Retain the printed `--source-sha256` separately. After verification, open **Start DXMT.command** and keep Terminal open. See [the Finder menu](Desk.md) for existing profiles, upgrades and Terminal alternatives.

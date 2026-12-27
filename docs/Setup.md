@@ -1,14 +1,42 @@
-# Local setup and recovery
+# Apple D3DMetal launcher
 
-The source includes a Mac launcher and a build recipe. It runs on Apple silicon with Rosetta and the Xcode command line tools. The target is the standalone Windows client and a local evaluation with Apple’s 4.0 beta 4 environment. Check the license in the image you downloaded. Use a build and scripts you trust. Wine can reach Mac files outside the Windows drive.
+This guide covers **PoE 2 Wine.app** and the three commands in the repository root. They still use Apple’s evaluation environment. The primary development path is [DXMT](../README.md#set-up-the-launcher), which uses its own Wine build, game copy and start command. You can keep this app installed while trying DXMT.
+
+[Build the app](#build-from-a-checkout) · [Check an installation](#verify-or-diagnose) · [Update or roll back](#updating-and-rolling-back) · [Optional tools](#optional-tools)
+
+## Prerequisites
+
+- **Mac** — Apple silicon, macOS 26 or later, Rosetta, and Xcode Command Line Tools with Swift 6, the macOS 26 SDK or newer and Python 3.9+. Use a regular account in a native Apple silicon Terminal. Allow space for Wine, the game and future patches.
+- **Game** — Get the standalone Windows installer from [Grinding Gear Games](https://pathofexile2.com/) or use a standalone Windows game folder containing `Content.ggpk` on the same APFS volume as your home folder. Steam and native Mac installations are unsupported.
+- **Graphics** — Download [Evaluation environment for Windows games **4.0 beta 4**](https://developer.apple.com/download/all/?q=Evaluation%20environment%20for%20Windows%20games) from Apple. Open the disk image, review the enclosed license and leave the volume mounted. Proceed only if your use is permitted.
+
+Use a checkout you trust. Wine programs can access Mac files outside the Windows drive. This project supplies no Apple graphics files.
 
 ## Build from a checkout
 
-Start with the [prerequisites](../README.md#1-get-the-prerequisites). From the top of a reviewed checkout, run the following to open the two file pickers.
+Quit the game and its patcher. If you need a local copy, run the following in Terminal.
+
+```sh
+git clone https://github.com/kramsey458/poe2-wine-mac.git
+cd poe2-wine-mac
+```
+
+Start setup from the root of the checkout.
 
 ```sh
 ./Setup.command
 ```
+
+Click **Choose files…** and select the mounted Apple volume first. Then select `PathOfExile2Installer.exe` or your existing game folder. Setup downloads dependencies, builds Wine and reveals **PoE 2 Wine.app** in Finder. Open the app in your home folder’s **Applications** directory. If you chose the installer, keep the default game destination. The game handles patching and sign-in.
+
+| Action | How to do it |
+| --- | --- |
+| Check the installation | Run `./Setup.command --check` |
+| Try compatibility settings once | Hold **Shift** while opening the app |
+| Choose full screen, Metal timing or optional scripts | Hold **Option** while opening the app |
+| Update or roll back Wine | Close the client and use [Update.command or Rollback.command](#updating-and-rolling-back) |
+
+**Verification so far.** A standalone import reached the login screen at 2560 × 1440 on Apple silicon with macOS 27. The Windows installer reached its license page. The full installer download and fresh-account sign-in remain unverified.
 
 Builds use a new folder named `~/poe-wine-build` and cache the verified source archives in `~/Library/Caches/PoE Wine/Sources`. The tool will reuse a finished local build in that folder. The receipt binds key files to their build version, and does not establish who built them. Avoid using someone else's build. The setup process never needs sudo.
 
@@ -66,6 +94,12 @@ Close the game before opening another profile. If a patch takes over from the cl
 
 If the first launch fails, try holding Shift during startup. If initialization was interrupted after setup created the profile, reopen Setup.command with no arguments. Existing game data and settings are preserved. If a build stopped before an engine was produced, look at the last build log in the build directory. Move the incomplete folder aside before starting over.
 
+## Optional tools
+
+This app’s [companion manager](../launcher/CompanionPanel.swift) supports both Unicode x64 AutoHotkey 1.1 and AutoHotkey v2. Choose a local entry script and an interpreter. Simple AutoHotkey `#Requires` declarations select the matching version automatically. The approval dialog shows the selected interpreter. Reviewing a changed script preserves its enabled or disabled state. The manager asks for approval before installing a missing interpreter from [official AutoHotkey releases](https://github.com/AutoHotkey/AutoHotkey/releases). It verifies both the zip and the executable. Downloads and choices remain on the local Mac. A disabled entry never launches. Removing an entry leaves its files alone.
+
+An AutoHotkey tool runs as the user and may access Mac files. Review the whole tool and [the game's third-party app rules](https://www.pathofexile.com/developer/docs). An edited entry script needs renewed approval. Checking that file does not verify included files or other dependencies. Windows APIs, dependencies, game client versions and the script itself all affect compatibility. No script is preselected. Enabled tools start when the first named game area appears. The opening movie and sign-in screen do not trigger them.
+
 ## Updating and rolling back
 
 With the game, companion tools and launcher closed, open **Update.command** in the new source checkout. Setup verifies the existing installation, builds the required Wine revision with the same architecture, and reuses your already verified Apple 4.0 beta 4 components. It checks the replacement launcher before switching it into place. Running Update again with the same release and Wine revision leaves the previous engine available.
@@ -89,3 +123,58 @@ After the first DX12 swap chain, look in `Logs/Session.log` for the cache sizes 
 ## Remove
 
 Quit the game and any tools. Back up any data you want to keep, including local settings and scripts. Remove the app and its separate PoE Wine support folder using Finder. Removing that support folder also removes its game installation. The build directory and source cache can be recovered separately. The original game directory used for import is unaffected.
+
+## Rebuild the engine
+
+Use an Apple silicon Mac with macOS 26 or newer, Rosetta for x86-64 processes and the Xcode command line tools. Set aside space for a new build directory and choose a path without spaces. The build runs as your normal user.
+
+```sh
+/usr/bin/python3 -IB engine/build.py "$HOME/poe-wine-build"
+```
+
+The build includes 32-bit PE support for the Windows installer alongside the 64-bit game. Use `--win64-only` to build just the x64 engine for an existing game installation. The output is in `~/poe-wine-build/engine`. Keep it separate from downloaded game files and Apple’s toolkit. Logs are in the build folder. The build pins Wine 12.0-rc3 and applies the Mac driver changes and the [game patch](../engine/poe2.patch). It checks both the upstream revisions and the assembled Git tree, and checks archive hashes before extraction. For an offline rebuild, pass `--offline --mirror "$HOME/poe-wine-build/wine"` with a new build directory and the same source cache. `--cache` selects a different archive cache. Only `--offline` prevents fetching missing sources.
+
+To verify just the source assembly without compiling Wine, run
+
+```sh
+/usr/bin/python3 -IB engine/assemble.py "$HOME/poe-source" "$HOME/Library/Caches/PoE Wine/Sources"
+```
+
+## What the patch changes
+
+Wine can avoid repeating work for a stable window. A layout becomes reusable only after Wine acknowledges it. Changes of position, visibility, parent, display, backing scale or surface invalidate the cache. The renderer still requests a fresh drawable. Repeated requests for the same pending layout keep their place in a slow queue. A resize invalidates the request. Run `/usr/bin/python3 -IB tests/QueueCheck.py "$HOME/poe-source"` on the assembled sources to check both cases. The wait implementation fixes cleanup when a thread exits and protects the handoff between waiters. [WaitProbe.c](../tests/WaitProbe.c) exercises handoffs and abandoned mutexes independently of the game.
+
+| Per-process setting | Effect when set to 1 |
+| --- | --- |
+| `POE_WINE_SURFACE` | Reuse a confirmed layout for 125 ms, rising to two seconds in stable foreground full screen |
+| `POE_WINE_WAITS` | Use the direct wait path |
+| `POE_WINE_FILE_RESERVE` | Support reserved file views that commit pages as the game cache grows |
+| `POE_WINE_TRACE` | Count Metal display intervals and report drawable timings |
+| `POE_WINE_TWO` | Request two drawables on the game layer when tracing or layout reuse is enabled |
+
+The trace measures the interval from requesting and acquiring a drawable to presentation. It cannot measure physical input latency. Compare runs only with a matching area, display, render settings and power state.
+
+## Release notes
+
+<details>
+<summary>Launcher changes through 0.6.3</summary>
+
+Version 0.6.3 starts more efficiently, resumes interrupted source downloads and uses less memory to verify the engine and rollback archives. Wine can now [query unused space in a large file mapping](FileViews.md) without scanning every page. These changes apply to the Apple build. The DXMT display grid keeps its separate Wine source snapshot.
+
+Version 0.6.2 makes full-screen startup more reliable. If Wine draws a frame before the game has keyboard focus, the driver gives the window a little longer to become active. You can still choose windowed play.
+
+Version 0.6.1 keeps input queued while macOS and Wine exchange window requests. When a game replaces a Metal layer or moves a child window, Wine rechecks which surface owns the next frame. The [driver measurements](FrameQueue.md) cover these transitions and the queue improvements from 0.6.0. Game FPS still depends on the scene and the cost of rendering it.
+
+Version 0.5.0 lets a game enter its full-screen Space as soon as Metal displays a frame. A timer handles slow starts. This build also fixes a race when several threads read a growing cache file at once. The [concurrent file test](FileViews.md#independent-check) reproduces the original failure without a game account.
+
+Version 0.4.0 lets you save a Metal backend for DX12. On macOS 27, use **Use Metal 3 for DX12** in the gamepad menu to try the other backend in the same local graphics installation. You can independently request a shorter queue and a full-screen Space. [Compare settings for one launch](Setup.md#display-and-timing) without editing the game profile.
+
+The launcher now verifies which process took over after a patch and waits for a fresh scene before starting optional tools. The timing summary uses up to 30 seconds of consecutive reports from one display configuration. Failed updates preserve the previous rollback target.
+
+Version 0.3.0 moves a blocking network lookup out of Wine startup. On one Mac, the first client log arrived in 4 seconds on two warm starts, compared with 37 and 39 seconds before the change. This measures startup on that network. It says nothing about frame rate.
+
+The display and timing switches start off. A regular launch keeps your existing window and display settings.
+
+Version 0.2.0 introduced [file-backed memory reservations](FileViews.md) for the game’s shader and pipeline databases. On a previous engine both could fail to open with “Access denied” even in a writable folder. The launcher records the sizes the game reports in `Logs/Session.log`. Hold **Shift** to disable this change for one launch. A working cache can save work on repeat visits. It does not guarantee higher sustained FPS.
+
+</details>

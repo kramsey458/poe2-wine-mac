@@ -1,10 +1,12 @@
-# Finder shortcuts for the independent DXMT lab
+# DXMT in Finder
 
-These optional scripts belong beside [play.py](play.py) in `labs/dxmt`. They do not install anything in the standard launcher. The helper never asks for account details. Only the official game handles sign-in. This build requires neither the Apple evaluation kit nor a companion app. Use only a reviewed local checkout with the [independent launch prerequisites](Play.md). Local builds require a previously provisioned grid Wine engine and target, pinned DXMT checkout, x86_64 LLVM prefix, pinned DXC ZIP, build tools and your own installed standalone x64 Windows client. The menu does not download missing dependencies.
+Use this menu to start, check and update one independent DXMT profile. For a first build, [prepare DXMTInputs](Inputs.md) before opening **DXMT.command**. For an existing profile, go straight to [returning to the game](#returning-to-the-game). The Finder workflow is a source preview. [See what has been verified](../../docs/Performance.md#dxmt-in-clearfell).
+
+Keep both shortcuts beside [desk.py](desk.py) and [play.py](play.py) under `labs/dxmt`. The menu checks local inputs and never asks for account details. Only the game handles sign-in. It doesn’t need the Apple evaluation kit, CrossOver or any companion app. The [Apple launcher](../../docs/Setup.md) remains separate.
 
 ## Returning to the game
 
-Use **Start DXMT.command** for daily launches. For a graphics update, use [**R · Refresh renderer**](#refresh-without-importing-the-game-again). **B** makes a separate game profile, which can prompt for a fresh sign-in. If you already have a profile, use **C** to check it or **U** to reselect it. If the game reports that saved credentials are out of date, opening more profiles will not repair that. Sign in inside the game only.
+Use **Start DXMT.command** to open the selected profile. For a graphics update, use [**R · Refresh renderer**](#refresh-without-importing-the-game-again). **B** makes a separate game profile, which can prompt for a fresh sign-in. If you already have a profile, use **C** to check it or **U** to reselect it. If the game reports that saved credentials are out of date, opening more profiles will not repair that. Sign in inside the game only.
 
 ## First use
 
@@ -30,7 +32,7 @@ With a verified grid 76 profile, open **DXMT.command**, press **T** and pick a n
 | 2 · Responsive | Try this first if controls feel delayed. | Lets the CPU start a little later when the GPU consistently has work queued. |
 | 3 · Smooth | Try this if motion hitches while the frame counter looks healthy. | Asks Metal to present on a display tick. Frames can arrive more evenly while carrying slightly older input. |
 
-Select **1** to undo the change. A fresh build starts in Standard. Restoring a previously selected renderer also restores its timing preference for this profile. Changing timing keeps the same profile, render resolution, shaders and game files. The normal launcher is separate.
+Select **1** to undo the change. A fresh build starts in Standard. Restoring a previously selected renderer also restores its timing preference for this profile. Changing timing keeps the same profile, render resolution, shaders and game files. The Apple launcher keeps its own timing preferences.
 
 The command-line equivalent of choosing **2** is `python3 -IB labs/dxmt/desk.py timing responsive`. Other choices are `smooth` and `standard`. The optional modes need a verified grid 76 profile. The checker refuses to apply them to ordinary Retina profiles.
 
