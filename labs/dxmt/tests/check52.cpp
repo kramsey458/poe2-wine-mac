@@ -41,9 +41,10 @@ void *operator new[](size_t bytes, const std::nothrow_t &) noexcept {
     catch (const std::bad_alloc &) { return nullptr; }
 }
 
-static bool track, group, failMap;
+static bool track, group, records, failMap;
 static bool TrackVertexTextures() { return track; }
 static bool UseGroupedBufferReads() { return group; }
+static bool UseWholeRecordReads() { return group && records; }
 enum class TextureAllocationFlag { AllocatedOnHeap };
 struct TextureAllocation {
     std::shared_ptr<int> heap_has_buffers;
@@ -132,7 +133,9 @@ static void init(Heap &h, bool visible) {
     assert(h.Initialize(&desc) == S_OK);
     assert(bool(h.vertex_mirror) == (track && visible));
     assert(h.zero_address_ == (visible && group ? 0x61000000ull + Slots * sizeof(Words) : 0));
-    if (h.zero_address_) assert(h.mapped_argument_buffer_[Slots].ZeroFilled == Words{});
+    // One descriptor of zeros, or enough for the longest structured record.
+    for (UINT i = 0; h.zero_address_ && i < (records ? 2048 / sizeof(Words) : 1); ++i)
+        assert(h.mapped_argument_buffer_[Slots + i].ZeroFilled == Words{});
     for (UINT i = 0; i < Slots; ++i) {
         assert(h.GetUAV(i).type == Kind::Null);
         if (h.vertex_mirror) assert(!h.vertex_mirror->entries[i].load());
@@ -340,8 +343,8 @@ static bool unwinds(MTLD3D12Device &dev, bool typed) {
 }
 int main() {
     MTLD3D12Device dev;
-    for (bool identity : {false, true}) for (bool guards : {false, true}) {
-        track = identity; group = guards;
+    for (bool identity : {false, true}) for (bool guards : {false, true}) for (bool whole : {false, true}) {
+        track = identity; group = guards; records = whole;
         for (UINT visible = 0; visible <= 1; ++visible) {
             for (unsigned column = 1; column <= 2u + unsigned(track && !visible); ++column) {
                 Heap h(&dev);

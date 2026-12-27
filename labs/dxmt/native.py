@@ -45,6 +45,12 @@ FIXTURES = {
     "wave": ("native/edges.hlsl", "EDGE_RS", ["-DWAVE=1"]),
     "early": ("native/edges.hlsl", "EDGE_RS", ["-DEARLY=1"]),
     "depth": ("native/edges.hlsl", "EDGE_RS", ["-DDEPTH=1"]),
+    "whole": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "whole-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
+    "rows": ("tests/rows.hlsl", "ROWS_RS", []),
+    "short": ("native/layer.hlsl", "LAYER_RS", []),
+    "overlap": ("native/ember.hlsl", "EMBER_RS", []),
+    "overlap-strict": ("native/ember.hlsl", "EMBER_RS", ["-Gis"]),
 }
 
 
@@ -138,7 +144,7 @@ def main():
     exe = compile_metal(source, prefix, output, args.jobs, env, args.object_cache)
     for name in names:
         exclusion = name in ("wave", "early", "depth")
-        verify_only = exclusion or name in ("bounds", "sparse", "edges") or (
+        verify_only = exclusion or name in ("bounds", "sparse", "edges", "rows", "short") or (
             name.startswith("loop") and name not in ("loop", "loop-strict"))
         flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
@@ -147,6 +153,14 @@ def main():
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
+        overlap, whole = name.startswith("overlap"), name.startswith("whole")
+        require(len(shared) == int(name == "rows" or overlap or whole) and all(shared),
+                f"{name} unexpected record reads")
+        if name in ("rows", "short") or overlap or whole:
+            votes = [("2", "1")] * 2 if overlap else [("3", "3")] * 2 if whole else []
+            require(sites == votes, f"{name} unexpected quad exits")
+            continue
         quads = name.startswith("quad") or name == "edges"
         eligible = "1" if name == "quad-loop" else "3"
         require(sites == ([("3", eligible)] if quads else []), f"{name} unexpected quad exits")
