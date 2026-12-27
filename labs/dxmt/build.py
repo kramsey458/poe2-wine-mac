@@ -36,6 +36,7 @@ SOURCE_PATCHES = (
     "36-frame-signal", "37-input-pacing", "38-direct-present", "39-sampler-detail",
     "40-shader-cache", "41-stable-grid", "42-parallel-stages", "43-frame-intervals",
     "44-allocator-reuse", "45-depth-reuse", "46-texture-layout", "47-empty-attachments",
+    "48-draw-bindings",
 )
 
 

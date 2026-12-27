@@ -96,6 +96,23 @@ With one color texture plus depth and stencil, a CPU-only test of the descriptor
 
 In the [texture probe](../labs/dxmt/Play.md#repeated-texture-sizes-and-mip-levels), 4,096 repeated size and alignment queries took **3.97 ms with the table off and 0.89 ms with reuse**. These are medians of eight interleaved processes per mode. Two verification processes compared 8,216 hits with Metal and found no mismatches. Each of 18 processes checked 3,044,704 bytes across 63 texture subresources. Reusing layouts can help if textures of the same shape repeatedly arrive together. The cache is off by default.
 
+## Recording changing draws
+
+The driver used to bind buffers for Metal's object and mesh stages even on ordinary draws that could never use them. [Patch 48](../labs/dxmt/patches/48-draw-bindings.patch) keeps the latest arguments in the command list and emits those bindings only if a later draw needs them.
+
+One offscreen M5 Pro run used four processes with 16 measured pairs per case in each process. Each image contained 1,036 draws. These times cover CPU recording and submission.
+
+| Draw state | Eager | Deferred | Paired saving |
+| --- | ---: | ---: | ---: |
+| Unchanged | 75.25 µs | 72.25 µs | 2.75 µs |
+| Root arguments change | 210.75 µs | 186.00 µs | 26.88 µs |
+| Vertex buffers, roots and signatures change | 248.75 µs | 207.00 µs | 36.88 µs |
+| Changing state with pass boundaries | 285.00 µs | 239.75 µs | 46.00 µs |
+
+We [alternate the two paths inside one process](../labs/dxmt/RUN.md#draw-bindings) because separate runs showed large GPU timing swings even on the unchanged control. Paired savings are calculated before aggregation. In the changing-state case, the paired saving through the fence was 36.25 µs and GPU execution differed by less than 0.1 µs. We have no gameplay FPS result for this change.
+
+The same tests caught two independent geometry errors. A non-indexed draw could fetch from vertex zero despite a nonzero starting vertex. An indirect draw could fetch 16-bit indices as 32-bit values or vice versa when the command supplied its own index view. The corrected driver passed the pixel checks on both paths.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

@@ -41,7 +41,8 @@ FILTERS = {
 }
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
-SOURCE_CASES = ("textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings-inline": 3}
+SOURCE_CASES = (*BIND_CASES, "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     "textures": "textures.cpp",
     "allocators": "clear-programs.cpp",
@@ -55,6 +56,7 @@ SOURCES = {
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp",
     "dss": "dss.cpp",
+    **{case: "bindings.cpp" for case in BIND_CASES},
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
     **{name: "cold.cpp" for name in COLD_CASES},
 }
@@ -170,8 +172,10 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, "groups") else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
+    if case in BIND_CASES:
+        flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
     if case == "copy-burst":
         flags.append("-DCOPY_BURST")
     if cold_dxc:
@@ -449,9 +453,79 @@ def evaluate_readers(text, mode):
     return expected + " " + samples[0][0]
 
 
+def evaluate_bindings(case, log, report):
+    from statistics import median
+    probe = BIND_CASES[case]
+    modes = [4 + probe] if probe else list(range(5))
+    frames = 2 * 20 * len(modes)
+    rows, text = report.parse(log)
+    verdict = f"PASS bindings arm={probe} frames={frames} draws=1036 bytes={32768 * frames}"
+    require(text.splitlines().count(verdict) == 1 and len(rows) == 2 * frames, "Incomplete binding run")
+    require(re.findall(r"LABMESH (\w+)", text) == ["eager", "lazy"], "Missing binding pair")
+    require(all(row[0] == ("signal" if i % 2 else "execute") and
+                (i % 2 or (row[1] > 0 and row[3] == 1 and row[-1] > row[-2]))
+                for i, row in enumerate(rows)), "Unexpected binding command sequence")
+    require(all(a[1:5] == b[1:5] for a, b in zip(rows[0::4], rows[2::4])), "Different encoders")
+    if case == "bindings-inline":
+        require(text.splitlines().count("LABINLINE 0 0 0 0 0") == text.count("LABINLINE ") == 1,
+                "Invalid inline index view readback matrix")
+    names = ("unchanged", "sparse", "roots", "changing", "boundary", "indirect", "geometry", "inline")
+    timing = [line.split() for line in text.splitlines() if line.startswith("LABBIND ")]
+    require(len(timing) == len(modes) * 32, "Incomplete binding samples")
+    result = {}
+    for j, m in enumerate(modes):
+        samples = [[], []]
+        deltas = [[], []]
+        for i in range(16):
+            # Four warmups. Reverse the mode order on odd rounds. Match each
+            # member of the alternating pair to its own execute interval.
+            r = i + 4
+            bucket = len(modes) - 1 - j if r % 2 else j
+            first = (r ^ (r // 4) ^ m) & 1
+            for arm in range(2):
+                line = timing[j * 32 + i * 2 + arm]
+                require(len(line) == 8 and line[1:4] == [str(m), str(i), str(arm)] and
+                        all(re.fullmatch(r"[0-9]{1,12}", t) for t in line[4:]), "Invalid binding sample")
+                frame = 2 * (r * len(modes) + bucket) + (first ^ arm)
+                row = rows[frame * 2]
+                reset, record, execute, drain = map(int, line[4:])
+                cpu = record + execute
+                samples[arm].append((cpu, cpu + drain, (row[-1] - row[-2]) / 1000))
+            deltas[first].append(tuple(a - b for a, b in zip(samples[0][-1], samples[1][-1])))
+        # First compute differences within each matched pair, then give the
+        # two orders equal weight. A difference of medians can invert the sign.
+        require(all(len(group) == 8 for group in deltas), "Unbalanced binding order")
+        a, b, ab, ba = (tuple(median(v) for v in zip(*group)) for group in (*samples, *deltas))
+        result[names[m]] = a, b, tuple((x + y) / 2 for x, y in zip(ab, ba))
+    return result
+
+
+def run_bindings(case, work, identity, env, exe, report):
+    """Use two command lists in the same process and verify both readbacks."""
+    from statistics import median
+    runs = []
+    for i in range(4 if case == "bindings" else 2):
+        check_prefix(work, identity, env)
+        opts = dict(env, DXMT_LAB_BIND_PAIR="1")
+        log = work / f"{case}-{i:02d}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+        runs.append(evaluate(case, log, report))
+    output = [f"PASS {case} draws=1036 processes={len(runs)}",
+              "median us eager/lazy/paired saving (record+execute, through fence, execute GPU)"]
+    for mode in runs[0]:
+        pair = []
+        for group in zip(*(run[mode] for run in runs)):
+            data = zip(*group)
+            pair.append(",".join(f"{median(v):.2f}" for v in data))
+        output.append(mode + " " + "/".join(pair))
+    return " ".join(output)
+
+
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case in BIND_CASES:
+        return evaluate_bindings(case, log, report)
     if case in READER_CASES:
         return evaluate_readers(text, READER_CASES[case])
     if case in PIPELINE_CASES:
@@ -845,6 +919,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 # v0.81 can crash in the host shader compiler on this input.
                 bridge = work / "Wine/lib/wine/x86_64-unix/winemetal.so"
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
+            if case in BIND_CASES:
+                results[case] = run_bindings(case, work, identity, env, programs[case], report)
+                print(results[case], flush=True)
+                continue
             if case == "textures":
                 results[case] = run_textures(work, identity, env, programs[case])
                 print(results[case], flush=True)

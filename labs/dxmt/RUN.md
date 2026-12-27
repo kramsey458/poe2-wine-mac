@@ -65,6 +65,31 @@ out="$(mktemp -d)" &&
   "$out/shader-cache"
 ```
 
+## Draw bindings
+
+Use a build with [patch 48](patches/48-draw-bindings.patch) on Apple silicon and an unused scratch path. These offscreen tests do not require DXC or the game.
+
+```sh
+export PATH="$PWD/grid-wine/llvm/bin:$PATH"
+python3 -IB labs/dxmt/run.py --lab-grid --engine grid-wine/engine \
+  --build grid-launch/driver --bridge-sha256 "${BRIDGE_SHA256:?use your local bridge digest}" \
+  --scratch draw-trial --case bindings --case bindings-indirect --case bindings-gs --case bindings-inline
+```
+
+The [probe](tests/bindings.cpp) records 1,036 draws per image. It checks every byte after the fence, including untouched pixels. The direct case varies root constants, vertex buffers, root signatures and pass boundaries. The indirect case inherits state. The geometry cases exercise direct draws, indirect draws, vertex IDs, both index widths, nonzero start offsets and a negative base. Inline index views deliberately differ from the index buffer set on the list. Even a wrong width lands inside a valid buffer.
+
+Each process compares two command lists on one queue using identical inputs. Both lists include the geometry corrections. Only the timing of object and mesh bindings differs. Four warmup pairs exercise all geometry variants. The next 16 pairs balance the two orders for each variant.
+
+The report gives eager, deferred and paired savings in microseconds for three durations.
+
+- CPU recording through return from `ExecuteCommandLists`, excluding reset.
+- The same work through signal and fence completion, before image validation.
+- The GPU execution interval for that submission.
+
+For each process the first two groups are medians per arm. For the third group the reader subtracts the two samples in each pair, then averages the two order-specific medians. The final report takes the median across processes. The [measured savings](../../docs/Performance.md#recording-changing-draws) belong to these fixtures.
+
+The runner sets `DXMT_LAB_BIND_PAIR=1` in test processes. For an independent diagnostic run, set `DXMT_LAB_NO_LAZY_MESH=1` in the driver environment before launch to keep eager emission. This leaves the corrected geometry addressing intact.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

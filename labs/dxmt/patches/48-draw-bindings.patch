@@ -1,0 +1,210 @@
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -362,6 +362,49 @@
+   bool packet_exhausted_ = false;
+   TileEdges before_first_draw_;
+
++  // Select once per list, never read the environment in the draw path.
++  // A paired probe can compare two lists on one queue without relaunching.
++  static bool
++  DeferMeshBindings() {
++    static const bool paired = env::getEnvVar("DXMT_LAB_BIND_PAIR") == "1";
++    if (paired) {
++      const bool defer = env::getEnvVar("DXMT_LAB_NO_LAZY_MESH") != "1";
++      Logger::info(defer ? "LABMESH lazy" : "LABMESH eager");
++      return defer;
++    }
++    static const bool lazy = env::getEnvVar("DXMT_LAB_NO_LAZY_MESH") != "1";
++    return lazy;
++  }
++  const bool lazy_mesh_ = DeferMeshBindings();
++
++  // An ordinary direct draw cannot read object or mesh buffers. Borrow its
++  // immutable vertex commands until a consumer needs those same arguments.
++  // Command storage stays live across CPU heap spills until allocator reset.
++  struct PendingMesh {
++    const wmtcmd_render_setbuffer *vertex = nullptr, *arguments = nullptr, *samplers = nullptr;
++  } pending_mesh_;
++
++  void
++  BindMeshTable(const wmtcmd_render_setbuffer &src, bool mesh) {
++    auto bind = [&](WMTRenderCommandType stage) {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++      cmd.type = stage;
++      cmd.buffer = src.buffer;
++      cmd.offset = src.offset;
++      cmd.index = src.index;
++    };
++    bind(WMTRenderCommandSetObjectBuffer);
++    if (mesh) bind(WMTRenderCommandSetMeshBuffer);
++  }
++
++  void
++  FlushMeshTables() {
++    if (pending_mesh_.vertex) BindMeshTable(*pending_mesh_.vertex, false);
++    if (pending_mesh_.arguments) BindMeshTable(*pending_mesh_.arguments, true);
++    if (pending_mesh_.samplers) BindMeshTable(*pending_mesh_.samplers, true);
++    pending_mesh_ = {};
++  }
++
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+
+@@ -518,8 +561,11 @@
+     assert(!allocator_->encoder_current || allocator_->encoder_current->type == list_current_encoder_type_);
+
+     if (list_current_encoder_type_ != EncoderType::Null) {
+-      if (list_current_encoder_type_ == EncoderType::Render)
++      if (list_current_encoder_type_ == EncoderType::Render) {
++        // No later mesh consumer in this pass. The next pass dirties all three.
++        pending_mesh_ = {};
+         vro_state_.endEncoder();
++      }
+       list_current_encoder_type_ = EncoderType::Null;
+       allocator_->InvalidateCurrentPass();
+     }
+@@ -567,8 +613,10 @@
+     return {offset, stride};
+   }
+
++  enum class DrawSource { Direct, Indirect };
++
+   DrawCallStatus
+-  PreDraw(bool SkipResourceBinding = false) {
++  PreDraw(DrawSource source, bool SkipResourceBinding = false) {
+     if (!pso_graphics_) return DrawCallStatus::Invalid;
+     if (list_current_encoder_type_ != EncoderType::Render) {
+
+@@ -633,6 +681,13 @@
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+     }
+
++    // Indirect draws can supply their own bindings. Flush first, including
++    // when SkipResourceBinding is set, and keep those draws on the old path.
++    const bool defer_mesh = lazy_mesh_ && source == DrawSource::Direct &&
++                            !pso_graphics_->is_geometry && !pso_graphics_->is_tess;
++    if (!defer_mesh)
++      FlushMeshTables();
++
+     if (pso_graphics_->is_geometry && dirty_state_.test(DirtyState::Topology)) {
+       dirty_state_.set(DirtyState::GraphicsPipelineState);
+       dirty_state_.clr(DirtyState::Topology);
+@@ -675,11 +730,10 @@
+         cmd_vsvb.buffer = allocator_->gpu_heap_buffer_;
+         cmd_vsvb.offset = Offset;
+         cmd_vsvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+-        auto &cmd_osvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_osvb.type = WMTRenderCommandSetObjectBuffer;
+-        cmd_osvb.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_osvb.offset = Offset;
+-        cmd_osvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
++        if (defer_mesh)
++          pending_mesh_.vertex = &cmd_vsvb;
++        else
++          BindMeshTable(cmd_vsvb, false);
+       }
+       dirty_state_.clr(DirtyState::VertexBuffer);
+     }
+@@ -697,16 +751,10 @@
+         cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+         cmd_fsargbuf.offset = Offset;
+         cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+-        auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+-        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_osargbuf.offset = Offset;
+-        cmd_osargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+-        auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+-        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_msargbuf.offset = Offset;
+-        cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
++        if (defer_mesh)
++          pending_mesh_.arguments = &cmd_vsargbuf;
++        else
++          BindMeshTable(cmd_vsargbuf, true);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootArguments);
+     }
+@@ -724,16 +772,10 @@
+         cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+         cmd_fsargbuf.offset = Offset;
+         cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+-        auto &cmd_osargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_osargbuf.type = WMTRenderCommandSetObjectBuffer;
+-        cmd_osargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_osargbuf.offset = Offset;
+-        cmd_osargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+-        auto &cmd_msargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_msargbuf.type = WMTRenderCommandSetMeshBuffer;
+-        cmd_msargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_msargbuf.offset = Offset;
+-        cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
++        if (defer_mesh)
++          pending_mesh_.samplers = &cmd_vsargbuf;
++        else
++          BindMeshTable(cmd_vsargbuf, true);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootSignature);
+     }
+@@ -811,7 +853,7 @@
+     uint32_t cp_count;
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
+-    DrawCallStatus status = PreDraw();
++    DrawCallStatus status = PreDraw(DrawSource::Direct);
+     if (status == DrawCallStatus::Invalid)
+       return;
+
+@@ -823,7 +865,9 @@
+       draw_argument->VertexOrIndexCountPerInstance = VertexCountPerInstance;
+       draw_argument->InstanceCount = InstanceCount;
+       draw_argument->StartInstanceLocation = StartInstanceLocation;
+-      draw_argument->BaseVertexLocation = 0;
++      // Dynamic IA fetch adds field 3 even for a non-indexed draw.
++      // Keep the shader's vertex ID local to this draw.
++      draw_argument->BaseVertexLocation = static_cast<INT>(StartVertexLocation);
+       draw_argument->IndexFormat = DXGI_FORMAT_UNKNOWN;
+       draw_argument->IndexBuffer = 0;
+
+@@ -894,7 +938,7 @@
+     uint32_t cp_count;
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
+-    DrawCallStatus status = PreDraw();
++    DrawCallStatus status = PreDraw(DrawSource::Direct);
+     if (status == DrawCallStatus::Invalid)
+       return;
+
+@@ -2128,7 +2172,7 @@
+     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
+                           pso_graphics_->is_geometry || pso_graphics_->is_tess;
+     if (encode_binding && !rootsig_graphics_) return;
+-    DrawCallStatus status = PreDraw(encode_binding);
++    DrawCallStatus status = PreDraw(DrawSource::Indirect, encode_binding);
+     if (status == DrawCallStatus::Invalid)
+       return;
+     auto *indirect = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -262,7 +262,7 @@
+                   "  dyn_ib_args->vertex_per_instance = arg.draw.vertex_count_per_instance;\n"
+                   "  dyn_ib_args->instance_count = arg.draw.instance_count;\n"
+                   "  dyn_ib_args->start_vertex = arg.draw.start_vertex_location;\n"
+-                  "  dyn_ib_args->base_vertex = 0;\n"
++                  "  dyn_ib_args->base_vertex = is_geometry ? arg.draw.start_vertex_location : 0u;\n"
+                   "  dyn_ib_args->start_instance = arg.draw.start_instance_location;\n"
+                   "  dyn_ib_args->index_format = 0;\n"
+                   "  dyn_ib_args->index_buffer = 0;\n"
+@@ -306,7 +306,10 @@
+                   "  dyn_ib_args->start_vertex = arg.draw_indexed.start_index_location;\n"
+                   "  dyn_ib_args->base_vertex = arg.draw_indexed.base_vertex_location;\n"
+                   "  dyn_ib_args->start_instance = arg.draw_indexed.start_instance_location;\n"
+-                  "  dyn_ib_args->index_format = command_data.index_buffer_format;\n"
++                  "  dyn_ib_args->index_format = "
++               << (ib_index == ~0u ? "command_data.index_buffer_format"
++                                   : "is_geometry ? arg.ib.format : command_data.index_buffer_format")
++               << ";\n"
+                   "  dyn_ib_args->index_buffer = ib;\n"
+                   "}\n"
+                   "if (is_geometry) {\n"
