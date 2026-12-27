@@ -151,7 +151,7 @@ The trace measures the interval from requesting and acquiring a drawable to pres
 
 The [DXMT graphics lab](labs/dxmt/README.md) translates DirectX 12 to Metal using a stack you can build and edit locally. You can run the [offline checks](labs/dxmt/Iteration.md) without a game or account.
 
-**For developers trying the client**, [prepare the inputs](labs/dxmt/Inputs.md) and open **labs → dxmt → DXMT.command**. Choose **I** to check the folder, then **B** to build from it and import your own installed standalone x64 client. After setup, double-click **Start DXMT.command**. The [Finder guide](labs/dxmt/Desk.md) explains the menu and [display options](labs/dxmt/Grid.md).
+**For developers trying the client**, [prepare the inputs](labs/dxmt/Inputs.md) and open **labs → dxmt → DXMT.command**. Choose **I** to check the folder, then **B** to build from it and import your own installed standalone x64 client. After setup, double-click **Start DXMT.command**. Choose **R** in the menu to [refresh the renderer](labs/dxmt/Desk.md#refresh-without-importing-the-game-again) without importing the game again. The [Finder guide](labs/dxmt/Desk.md) explains the menu and [display options](labs/dxmt/Grid.md).
 
 This is a separate Wine profile. The first client trial reached character selection, then stalled while loading the area. We have no gameplay FPS result for this standalone launcher. The earlier DXMT measurements above came from a different experimental setup. The standard app remains available.
 

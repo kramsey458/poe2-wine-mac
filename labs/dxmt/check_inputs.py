@@ -27,12 +27,22 @@ def archive(play, path, expected):
     play.require(play.probe.digest(path) == expected, "Wrong SHA-256.")
 
 
+WINE_LIBRARIES = ("target/libs/winecrt0/x86_64-windows/libwinecrt0.a",
+                  "target/dlls/ntdll/x86_64-windows/libntdll.a",
+                  "target/dlls/dbghelp/x86_64-windows/libdbghelp.a",
+                  "target/dlls/winemac.drv/winemac.so", "target/dlls/ntdll/ntdll.so")
+
+
 def wine_tools(play, root):
     play.require(root.resolve() == root, "Use the original grid-wine folder.")
     tools = ("target/tools/winebuild/winebuild", "llvm/bin/x86_64-w64-mingw32-clang",
              "llvm/bin/x86_64-w64-mingw32-clang++")
     missing = [tool for tool in tools if not ((root / tool).is_file() and os.access(root / tool, os.X_OK))]
-    play.require(not missing, "Missing or non-executable " + ", ".join(missing) + ".")
+    for name in WINE_LIBRARIES:
+        path = root / name
+        if not (path.is_file() and path.resolve() == path and path.stat().st_size):
+            missing.append(name)
+    play.require(not missing, "Missing or unusable Wine build inputs " + ", ".join(missing) + ".")
 
 
 def llvm_files(play, prefix, components):

@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Switch only the DX12 graphics modules of one existing, approved lab session."""
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+# One reviewed predecessor. Never add keys discovered in a package or CLI argument.
+LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
+
+
+def local_module(name):
+    path = HERE / (name + ".py")
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("Expected the local renderer controller sources.")
+    spec = importlib.util.spec_from_file_location("renderer_" + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+desk, play, upgrade = (local_module(n) for n in ("desk", "play", "upgrade"))
+generations = local_module("generations")
+for name in ("assemble", "receipt"):
+    if name in sys.modules:
+        desk.need(Path(sys.modules[name].__file__).resolve() == REPO / "engine" / (name + ".py"),
+                  "Another engine checkout is loaded.")
+play.bind(REPO)
+
+
+def recipe_key():
+    return upgrade.sha(play.encode(play.recipe()))
+
+
+def select(folder, key, root, digest, *, check_only=False):
+    """Publish under the winning recipe. Previous remains a different profile."""
+    path = folder / (key + ".json")
+    old = desk.read(path)
+    item = desk.entry(str(root), digest)
+    wanted = [item] + [i for i in old if i["profile"] != str(root)][:1]
+    desk.need(len(desk.encode(wanted)) <= 16384, "Choose a shorter profile path.")
+    if not check_only and old != wanted:
+        desk.save(path, wanted)
+
+
+def attest_idle(folder, root, expected):
+    """Verify the installed grid Wine host before using its wait-only server."""
+    engine, prefix = root / "Wine", root / "Prefix"
+    for directory in (engine, prefix):
+        play.directory(directory)
+    for path in ("lib/external", "lib/wine/i386-windows",
+                 "lib/wine/x86_64-windows/nvapi64.dll", "lib/wine/x86_64-windows/nvngx.dll"):
+        desk.need(not os.path.lexists(engine / path), "Only an unmodified x64 grid runtime is eligible.")
+    receipt = play.receipt
+    # Never use paths, module names, executables or tree selection from JSON.
+    manifest = receipt.manifest(engine, receipt.LAB_GRID_TREE)
+    desk.need(manifest == expected and manifest["wow64"] is False,
+              "Installed Wine or its signed host differs from the approved build.")
+    server = engine / "bin/wineserver"
+    desk.need(server.stat().st_uid == os.getuid() and server.stat().st_nlink == 1
+              and not server.stat().st_mode & 0o022 and os.access(server, os.X_OK)
+              and play.probe.digest(server) == manifest["files"]["bin/wineserver"],
+              "Unexpected Wine server.")
+    identity = prefix.stat()
+    # Same prefix identity as launch, without reading the account's Home or setup files.
+    with tempfile.TemporaryDirectory(prefix=".idle-", dir=folder) as scratch:
+        env = dict(PATH=play.probe.SYSTEM, HOME=scratch, CFFIXED_USER_HOME=scratch,
+                   TMPDIR=scratch + "/", LANG="en_US.UTF-8", WINESERVER=str(server),
+                   WINEPREFIX=str(prefix), WINEMSYNC="1", WINEDEBUG="-all")
+        play.wait_idle(root, env, 10)
+    desk.need(os.path.samestat(identity, prefix.lstat()) and
+              play.probe.digest(server) == manifest["files"]["bin/wineserver"],
+              "Session changed during the idle check.")
+    return manifest, True
+
+
+def dispatch_locked(folder, args):
+    """Call from Desk while holding its menu lock. The helper owns session.lock."""
+    root = upgrade.canonical(args.profile)
+    desk.need(play.probe.local(root) == root, "Select a canonical lab session.")
+    current = recipe_key()
+    allowed = {current, LEGACY}
+    engine = None
+    pending = desk.choice(folder, desk.PENDING)
+    desk.need(not pending or (args.action == "recover" and pending["profile"] == str(root)),
+              "Recover the interrupted profile first.")
+
+    def unchanged():
+        desk.need(recipe_key() == current, "Checkout changed during the renderer operation.")
+
+    def saved(key, digest):
+        return desk.entry(str(root), digest) in desk.read(folder / (key + ".json"))
+
+    def authorize(role, ref, data, key):
+        nonlocal engine
+        unchanged()
+        desk.need(key in allowed and (role != "update" or key == current),
+                  "Unrecognized or stale renderer recipe.")
+        # Only this checkout's code is loaded. The legacy recipe is an exact,
+        # independently reviewed data digest, restricted to prior installations.
+        wine = data["wine"]
+        desk.need(wine["tree"] == play.receipt.LAB_GRID_TREE and wine["wine"] == play.receipt.VERSION
+                  and wine["wow64"] is False and data["dxc"] == play.probe.DXC
+                  and data["cases"] == list(play.CASES), "Unsupported build proof.")
+        if key == current and role != "update":
+            verified = play.verify_stamp(Path(ref["path"]) / upgrade.STAMP, ref["digest"])
+            desk.need(verified == data, "Current build proof changed.")
+        if role in ("register", "active") or (key == LEGACY and key != current):
+            approved = saved(key, ref["digest"])
+            # On a rollback the journal chooses an already approved generation.
+            # A same-profile rebuild can rotate its older digest out of the menu.
+            # Never apply this exception to an external or newly registered build.
+            if not approved and role in ("original", "restore", "recovery"):
+                retained = folder / "renderer-packages" / ref["digest"]
+                same = any(item["profile"] == str(root) for item in desk.read(folder / (key + ".json")))
+                finishing = pending == desk.entry(str(root), ref["digest"])
+                approved = (Path(ref["path"]) == retained and
+                            (finishing if role == "recovery" else same))
+            desk.need(approved, "No matching retained Desk approval.")
+        if engine is None:
+            engine = wine
+        desk.need(wine == engine, "A renderer update cannot change Wine.")
+
+    def attest(target):
+        unchanged()
+        desk.need(target == root and engine is not None, "Unbound engine.")
+        return attest_idle(folder, root, engine)
+
+    def prepare_switch(key, target, digest):
+        unchanged()
+        desk.need(target == root and key in allowed, "Unknown renderer destination.")
+        # Validate the destination before changing any live file.
+        select(folder, key, target, digest, check_only=True)
+        desk.choice(folder, desk.CURRENT)
+        desk.save(folder / desk.PENDING, [desk.entry(str(target), digest)])
+        desk.durable(folder)
+
+    def publish(key, target, digest):
+        unchanged()
+        desk.need(target == root and key in allowed, "Invalid Desk publication.")
+        select(folder, key, target, digest)
+        desk.save(folder / desk.CURRENT, [desk.entry(str(root), digest)])
+
+    options = {}
+    if args.action in ("register", "update"):
+        digest = args.source_sha256
+        desk.need(upgrade.valid(digest), "Supply the retained builder digest.")
+        package = upgrade.canonical(args.build)
+        with ExitStack() as stack:
+            _, data, key, _ = upgrade.package(stack, root, dict(path=str(package), digest=digest))
+            authorize(args.action, dict(path=str(package), digest=digest), data, key)
+        options.update(trusted=digest)
+        if args.action == "register":
+            matches = [k for k in allowed if saved(k, digest)]
+            desk.need(len(matches) == 1, "Select the session's independently approved Desk build.")
+            options["approved_recipe"] = matches[0]
+        else:
+            options["verify_current"] = play.verify_stamp
+
+        options["package_path"] = generations.keep_package(folder, root, package, digest)
+
+    result = upgrade.transact(folder, root, args.action, attest=attest, publish=publish,
+                              authorize=authorize, prepare_switch=prepare_switch, **options)
+    if args.action in ("update", "restore", "original", "recover"):
+        (folder / desk.PENDING).unlink(missing_ok=True)
+        desk.durable(folder)
+    return result
+
+
+def dispatch(folder, args):
+    with desk.locked(folder):
+        return dispatch_locked(folder, args)
+
+
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("register", "update", "restore", "original", "recover"):
+        item = sub.add_parser(action, allow_abbrev=False)
+        item.add_argument("--profile", type=Path, required=True)
+        if action in ("register", "update"):
+            item.add_argument("--build", type=Path, required=True)
+            item.add_argument("--source-sha256", required=True)
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse()
+    desk.need(sys.flags.isolated and sys.platform == "darwin" and os.uname().machine == "arm64"
+              and os.getuid() != 0, "Use python3 -IB in a native macOS session.")
+    folder = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".poe2-dxmt-lab"
+    result = dispatch(folder, args)
+    print("Renderer operation completed.", args.action, result)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise SystemExit("Renderer stopped. " + str(exc)) from None

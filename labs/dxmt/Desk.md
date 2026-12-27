@@ -4,7 +4,7 @@ These optional scripts belong beside [play.py](play.py) in `labs/dxmt`. They do 
 
 ## Returning to the game
 
-Use **Start DXMT.command** for daily launches. **B** makes a separate game profile, which can prompt for a fresh sign-in. If you already have a profile, use **C** to check it or **U** to reselect it. If the game reports that saved credentials are out of date, opening more profiles will not repair that. Sign in inside the game only.
+Use **Start DXMT.command** for daily launches. For a graphics update, use [**R · Refresh renderer**](#refresh-without-importing-the-game-again). **B** makes a separate game profile, which can prompt for a fresh sign-in. If you already have a profile, use **C** to check it or **U** to reselect it. If the game reports that saved credentials are out of date, opening more profiles will not repair that. Sign in inside the game only.
 
 ## First use
 
@@ -20,13 +20,42 @@ Double-click **DXMT.command** in Finder. It opens a Terminal menu. Press a lette
 
 Build and Use never start the game. A check validates the local runtime and client layout. It cannot establish game compatibility. The profile contains its own installation and settings. This lab covers x64 imports and DX12. Keep personal scripts, helpers and credentials out of build inputs.
 
-## Upgrades and recovery
+## Refresh without importing the game again
 
-Keep the previous reviewed checkout while trying a new release. Each launcher recipe gets its own pair of remembered profiles. A recipe change requires a matching build. To return to the older recipe, open the older checkout’s shortcut. Reusing the same directory for a new checkout requires restoring the corresponding source version to run its older profile. The menu never executes a path to a script stored in its settings.
+**R · Refresh renderer** is for an existing profile. Close the game and patcher. Choose the prepared **DXMTInputs** folder. The menu builds and tests a driver separately and then replaces only the DX12 modules in the same Wine installation. Your game files, registry, display selection and documents stay in place. A refresh does not open the game. Use **Start DXMT.command** when you want to play.
 
-An upgrade creates a new trial and leaves previous files untouched. Close running clients first. A failed or interrupted build may leave a partial trial directory. It will not be selected. No profiles, builds or imported files are removed automatically.
+- **V · Restore previous renderer** swaps the last two drivers for this profile.
+- **O · Restore original renderer** returns to the first registered driver even after multiple refreshes.
+- **X · Recover** completes an interrupted switch. Until recovery finishes, the menu blocks new launches. Keep the files in place, free space if needed and repeat **X**. If the problem was a moved directory, return it to its original path.
+- **P · Previous profile** changes which installation you use. Choose **V** to undo a graphics update in your current installation.
 
-Use **Go → Go to Folder** in Finder and enter `~/.poe2-dxmt-lab` to inspect the private folder. Its settings store just the profile paths and retained digests. Each generated trial has a `driver-build` and a `session` directory. Keep them and any logs private. Back up valuable game changes before deleting a trial. Keep the original digest separately for recovery. If settings are damaged, move the affected settings file aside and use **U** with the independently retained digest. No value in these files is a publisher signature. A program with access to your account can modify private files.
+The first refresh of a menu-built trial expects the matching `driver-build` folder next to `session`. The driver must match your saved build digest and the same x64 grid Wine engine. A different Wine build needs its own trial. A renderer update keeps the profile but cannot renew an expired sign-in. Enter account details only in the game.
+
+Keep the matching source checkout for each driver you may restore. Each source recipe has its own two profile selections. A restored older renderer may require opening the older checkout’s shortcut. The menu will tell you when the selected version differs. No saved setting selects a script to execute.
+
+### Storage and interruption
+
+In Finder use **Go → Go to Folder** and enter `~/.poe2-dxmt-lab`. The private folder stores your profiles, build digests, the selected profile and the progress of an interrupted update. The `renderer-packages` directory retains a checked copy of each driver and its receipt, independent of temporary build folders. A driver contains five files. The companion test DLL stays in this directory. The updater installs the three DX12 DLLs in two places and one Metal bridge.
+
+Keep these records private. They establish continuity with your approved local build. They cannot authenticate a third-party binary. Never delete or edit a journal to get past a failed check. An incomplete update blocks launch by replacing the profile receipt while the driver is mixed. Recovery uses the last committed driver. Keep enough space for the temporary build and rollback. Retained packages are not removed automatically.
+
+### External profiles
+
+For a profile originally selected with **U**, register its original package once before the first refresh. Use the digest printed by the builder and kept separately. The command below assumes you already selected this exact profile and digest with **U**.
+
+```sh
+python3 -IB labs/dxmt/controller.py register --profile "$PROFILE" \
+  --build "$ORIGINAL_BUILD" --source-sha256 "$SOURCE_SHA"
+```
+
+For a profile created with **B**, skip registration. The following commands refresh the active renderer and check it without launching the game.
+
+```sh
+python3 -IB labs/dxmt/desk.py refresh --inputs "$HOME/DXMTInputs"
+python3 -IB labs/dxmt/desk.py check
+```
+
+Use `desk.py restore`, `desk.py original` or `desk.py recover` for the corresponding menu actions.
 
 ## Terminal use
 

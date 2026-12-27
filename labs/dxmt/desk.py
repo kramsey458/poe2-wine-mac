@@ -124,12 +124,88 @@ def verify_or_play(item, start=False):
     call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"])
 
 
+
+PENDING = "renderer-switch.json"
+CURRENT = "renderer-selection.json"
+
+
+def durable(folder):
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def choice(folder, name):
+    items = read(folder / name)
+    need(len(items) <= 1, "Invalid renderer selection.")
+    return items[0] if items else None
+
+
+def controller():
+    path = HERE / "controller.py"
+    need(path.resolve(strict=True) == path and path.is_file(), "Use the local renderer controller.")
+    spec = importlib.util.spec_from_file_location("lab_controller", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def switch(folder, args, recipe, slots, pending):
+    # Keep recovery reachable even if publication of this recipe was interrupted.
+    control = controller()
+    target = pending or choice(folder, CURRENT) or next(iter(slots), None)
+    if target is None and recipe != control.LEGACY:
+        older = read(folder / (control.LEGACY + ".json"))
+        target = next(iter(older), None)
+    need(target, "No saved profile. Choose Build or Use first.")
+    root = Path(target["profile"])
+
+    def change(action, **kw):
+        need(key() == recipe, "The checkout changed. Stop and retry with the original checkout.")
+        a = argparse.Namespace(action=action, profile=root, **kw)
+        return control.dispatch_locked(folder, a)
+
+    print("Selected profile", root, flush=True)
+    if args.action == "refresh":
+        if not os.path.lexists(folder / control.upgrade.record_name(root)):
+            need(root.name == "session" and root.parent.parent == folder
+                 and root.parent.name.startswith("trial-"),
+                 "Use controller.py register with the original external build first.")
+            change("register", build=root.parent / "driver-build", source_sha256=target["sha256"])
+        else:
+            need(change("recover") == target["sha256"], "The saved build changed. Check the selected profile.")
+        # Never re-import the client. Building and testing happens away from
+        # the selected profile. The controller keeps only the verified driver.
+        source = from_inputs(args.inputs, None)
+        with tempfile.TemporaryDirectory(prefix="refresh-", dir=folder) as job:
+            built = Path(job) / "driver-build"
+            digest = build_driver(source, built)
+            if digest == target["sha256"]:
+                print("This renderer is already installed.")
+                return
+            winner = change("update", build=built, source_sha256=digest)
+    else:
+        winner = change(args.action)
+    print("Verified renderer", winner)
+    available = read(folder / (recipe + ".json"))
+    if not available or available[0] != entry(str(root), winner):
+        print("To play with the restored renderer, use its matching source version.")
+    else:
+        print("Start will reuse this profile.")
+
+
+def build_driver(args, built):
+    return call("build", "--engine", args.engine, "--upstream", args.upstream,
+                "--llvm", args.llvm, "--dxc", args.dxc, "--output", built)
+
+
 def make(folder, args):
     trial = Path(tempfile.mkdtemp(prefix="trial-", dir=folder))
     built, profile = trial / "driver-build", trial / "session"
     print("New private trial", trial, flush=True)
-    source = call("build", "--engine", args.engine, "--upstream", args.upstream,
-                  "--llvm", args.llvm, "--dxc", args.dxc, "--output", built)
+    source = build_driver(args, built)
     item = entry(str(profile), source)
     call("prepare", "--engine", args.engine, "--build", built, "--game", args.game,
          "--profile", profile, "--source-sha256", source, *(["--grid-76"] if args.grid_76 else []))
@@ -138,11 +214,21 @@ def make(folder, args):
 
 def perform(folder, args):
     with locked(folder):
+        pending = choice(folder, PENDING)
+        need(not pending or args.action == "recover",
+             "A renderer switch was interrupted. Choose Recover before continuing.")
         recipe = key()
         path = folder / (recipe + ".json")
+        if args.action == "recover" and pending:
+            return switch(folder, args, recipe, [], pending)
         slots = read(path)
+        if args.action in ("refresh", "restore", "original", "recover"):
+            return switch(folder, args, recipe, slots, None)
         if args.action in ("start", "check"):
-            need(slots, "No profile for this recipe. Choose Build or Use in the menu.")
+            chosen = choice(folder, CURRENT)
+            need(not chosen or (slots and chosen == slots[0]),
+                 "This renderer belongs to another source version. Use its checkout or choose Refresh.")
+            need(slots, "No profile for this recipe. Choose Refresh to reuse a previous build, Build or Use.")
             return verify_or_play(slots[0], args.action == "start")
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
@@ -155,7 +241,9 @@ def perform(folder, args):
         verify_or_play(target)
         need(key() == recipe, "The checkout changed during setup. Review it before retrying.")
         if not slots or slots[0] != target:
-            save(path, [target] + slots[:1])
+            save(path, [target] + [item for item in slots if item["profile"] != target["profile"]][:1])
+        (folder / CURRENT).unlink(missing_ok=True)
+        durable(folder)
         print("Verified. Start will use", target["profile"])
 
 
@@ -206,12 +294,20 @@ def choose_inputs():
 
 def menu():
     print("DXMT source lab   •   separate from the installed launcher")
-    print("S  Start     C  Check     B  Build     U  Use existing     P  Previous")
+    print("S  Start     C  Check     R  Refresh renderer in place")
+    print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
+    print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
     print("B needs the prepared DXMTInputs folder, then the installed standalone game folder.")
     choice = input("Choose a letter or press Return to cancel  ").strip().lower()
     if not choice:
         raise SystemExit(0)
+    if choice == "r":
+        print("Refresh keeps the current game and profile. Close the client and patcher first.")
+        return argparse.Namespace(action="refresh", inputs=choose_inputs())
+    if choice in ("v", "o", "x"):
+        action = {"v": "restore", "o": "original", "x": "recover"}[choice]
+        return argparse.Namespace(action=action)
     if choice == "i":
         choose_inputs()
         print("Ready. Choose B in DXMT.command when you want to build.")
@@ -243,7 +339,9 @@ def menu():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action")
-    for name in ("check", "start", "previous"):
+    refresh = actions.add_parser("refresh", allow_abbrev=False, help="Rebuild the driver in the current profile")
+    refresh.add_argument("--inputs", type=Path, required=True)
+    for name in ("check", "start", "previous", "restore", "original", "recover"):
         actions.add_parser(name)
     use = actions.add_parser("use", allow_abbrev=False)
     use.add_argument("--profile", type=Path, required=True)
@@ -259,11 +357,12 @@ def main():
     bundle.add_argument("--grid-76", action="store_true")
     args = parser.parse_args()
     need(sys.platform == "darwin" and os.getuid() != 0, "Run in your own macOS account.")
-    if args.action == "bundle":
+    if args.action in ("bundle", "refresh"):
         try:
             preflight(args.inputs)
         except subprocess.CalledProcessError:
             raise SystemExit(1) from None
+    if args.action == "bundle":
         grid = args.grid_76
         args = from_inputs(args.inputs, args.game)
         args.grid_76 = grid

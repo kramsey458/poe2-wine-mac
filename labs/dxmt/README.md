@@ -4,6 +4,10 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Update graphics in place in 0.18.0
+
+Already have a DXMT lab profile? Open **DXMT.command**, choose **R** and select **DXMTInputs**. The [refresh command](Desk.md#refresh-without-importing-the-game-again) rebuilds and checks the graphics driver while keeping the game and settings in place. **V** restores the previous driver. **X** recovers an interrupted update. Use **B** only for a fresh profile.
+
 ## Launch from Finder in 0.17.0
 
 [Prepare your local inputs](Inputs.md) once and open **DXMT.command**. The menu can verify the tools and sources before you select a game. Once you build and import an installed standalone Windows x64 client, **Start DXMT.command** checks the saved profile and opens it. Use [the Finder menu](Desk.md) or [the terminal workflow](Play.md). The standard launcher keeps its own settings.

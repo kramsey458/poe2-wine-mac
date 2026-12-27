@@ -59,6 +59,8 @@ class Inputs(unittest.TestCase):
             self.llvm.SHA256 = self.probe.digest(write(self.archive))
             return
         (self.wine / "engine").mkdir(parents=True)
+        for name in check_inputs.WINE_LIBRARIES:
+            write(self.wine / name)
         for name in ("target/tools/winebuild/winebuild", "llvm/bin/x86_64-w64-mingw32-clang",
                      "llvm/bin/x86_64-w64-mingw32-clang++"):
             write(self.wine / name).chmod(0o700)
@@ -138,6 +140,17 @@ class Inputs(unittest.TestCase):
         self.dxc.symlink_to(self.prefix / "lib/libLLVMCore.a")
         self.failed("linked checkout", self.dxc.name)
         self.driver.git.assert_not_called()
+
+    def test_partial_wine_target(self):
+        self.files()
+        crt, nt, debug, mac, native = [self.wine / name for name in check_inputs.WINE_LIBRARIES]
+        crt.unlink()
+        nt.write_bytes(b"")
+        debug.rename(debug.with_suffix(".moved"))
+        debug.symlink_to(debug.with_suffix(".moved"))
+        mac.unlink()
+        native.write_bytes(b"")
+        self.failed(crt.name, nt.name, debug.name, mac.name, native.name)
 
     def test_linked_engine_cannot_reach_receipt_or_tools(self):
         self.files()

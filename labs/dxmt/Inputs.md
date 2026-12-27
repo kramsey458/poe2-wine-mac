@@ -42,7 +42,9 @@ Both builders need new output directories. After an interruption, keep successfu
 
 Open **labs → dxmt → DXMT.command** in Finder. For a check without a game, choose **I** and select the prepared **DXMTInputs** folder. After the host and folder checks, each missing or invalid input group has a **[FIX]** entry and a suggested repair. If you selected the wrong folder, type **R** to try another. Keep any successful builds.
 
-To build, close the client and patcher. Choose **B** and select two folders in order.
+Close the client and patcher. To keep a profile you already use, choose [**R · Refresh renderer**](Desk.md#refresh-without-importing-the-game-again) and select **DXMTInputs**. The check includes the five Wine libraries that the Windows and Metal link steps use.
+
+For a **new profile**, choose **B** and select two folders in order.
 
 1. The **DXMTInputs** parent containing `grid-wine`, `llvm-local`, `dxmt-upstream` and `dxc_2026_11_26.zip`. The menu checks these together before asking for the game.
 2. Your installed [official standalone Windows x64 client](https://pathofexile2.com/) folder containing `PathOfExile.exe` and `Content.ggpk`. The installer, Steam and native Mac versions are unsupported.
