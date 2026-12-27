@@ -73,6 +73,22 @@ class Recipe(unittest.TestCase):
         with self.assertRaises(ValueError):
             play.environment(root, "tester", True, game=True, timing="off-menu")
 
+    def test_shader_reuse_must_be_enabled_for_the_game_explicitly(self):
+        key = "DXMT_LAB_STAGE_CACHE"
+        with patch.dict(os.environ, {key: "reuse"}):
+            for scaled in (False, True):
+                for game in (False, True):
+                    base = play.environment(Path("trial"), "tester", scaled, game=game)
+                    self.assertNotIn(key, base)
+                    for mode in ("reuse", "verify", "unexpected"):
+                        if game and mode != "unexpected":
+                            selected = play.environment(Path("trial"), "tester", scaled, game=True, shaders=mode)
+                            self.assertEqual(selected.pop(key), mode)
+                            self.assertEqual(base, selected)
+                        else:
+                            with self.assertRaises(ValueError):
+                                play.environment(Path("trial"), "tester", scaled, game=game, shaders=mode)
+
     def test_source_inputs(self):
         with patch.object(play.probe, "digest", wraps=play.probe.digest) as observe:
             play.recipe()
@@ -81,7 +97,8 @@ class Recipe(unittest.TestCase):
                          "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
                          "display-readers.patch", "frame-queue.patch", "activation.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
-                         "companion.c", "37-input-pacing.patch", "38-direct-present.patch"} <= names)
+                         "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
+                         "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

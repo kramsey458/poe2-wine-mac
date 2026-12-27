@@ -33,6 +33,7 @@
 !/labs/dxmt/*.md
 !/labs/dxmt/wine-grid.patch
 !/labs/dxmt/present_lead.hpp
+!/labs/dxmt/shader_cache.hpp
 !/labs/dxmt/patches/
 !/labs/dxmt/patches/*.patch
 !/labs/dxmt/native/

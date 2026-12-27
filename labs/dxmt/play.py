@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
+SHADERS = ("off", "reuse", "verify")
 SHA = re.compile("[a-f0-9]{64}")
 
 
@@ -45,7 +46,7 @@ def bind(root):
 
 def recipe():
     files = [HERE / name for name in ("run.py", "report.py", "build.py", "llvm.py",
-                                      "wine-grid.patch", "present_lead.hpp")]
+                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp")]
     # The draw probe includes the pattern and shader headers. The dxil case
     # extracts HLSL from filter-dxil.cpp and compiles it with the pinned DXC.
     fixtures = [probe.SOURCES[case] for case in CASES] + ["pattern.h", "shaders.h"]
@@ -198,7 +199,8 @@ def display_ok():
         cg.CGDisplayModeRelease(mode)
 
 
-def environment(root, account, scaled, *, game=False, timing="standard"):
+def environment(root, account, scaled, *, game=False, timing="standard", shaders="off"):
+    require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
     home, prefix, engine = root / "Home", root / "Prefix", root / "Wine"
@@ -217,6 +219,8 @@ def environment(root, account, scaled, *, game=False, timing="standard"):
         # Keep the boot policy identical to the probes. Restrict the game and
         # its patcher only. The separate D3D11 device probe keeps its own DLL.
         env["WINEDLLOVERRIDES"] += ";nvapi64,nvngx,d3d11,d3d10core=d"
+        if shaders != "off":
+            env["DXMT_LAB_STAGE_CACHE"] = shaders
         if scaled:
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
@@ -346,9 +350,10 @@ def launch(args, account):
         if mode == "76/47\n":
             display_ok()
         timing = getattr(args, "timing", "standard")
-        env = environment(root, account, mode == "76/47\n", game=True, timing=timing)
+        shaders = getattr(args, "shaders", "off")
+        env = environment(root, account, mode == "76/47\n", game=True, timing=timing, shaders=shaders)
         if args.action == "check":
-            print(f"Verified the local lab runtime and staged client layout. Timing {timing}. No launch.")
+            print(f"Verified the local lab runtime and staged client layout. Timing {timing}. Shader reuse {shaders}. No launch.")
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -378,6 +383,8 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--shaders", choices=SHADERS, default="off",
+                           help="Reuse exact graphics stages, verify against a fresh compile, or leave off")
             p.add_argument("--timing", choices=("standard", "responsive", "smooth"), default="standard",
                            help="Optional grid 76 frame delivery policy")
         if action == "prepare":

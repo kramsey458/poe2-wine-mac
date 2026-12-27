@@ -12,9 +12,18 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | --- | --- |
 | Keep normal Retina rendering or try the lower-resolution profile | [Display reconstruction and its limits](Grid.md) |
 | Tune input response or smoothness on grid 76 | [Frame timing choices](Desk.md#frame-timing-on-grid-76) |
+| Try reusing shaders within one run | [Shader reuse](Desk.md#shader-reuse) |
 | Work on shader translation or Metal presentation | [Incremental builds and motion checks](Iteration.md) |
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
+
+## Shader reuse in 0.20.0
+
+Many effects can use the same vertex or pixel program with a different blend or write mask. Compiling that same program again can cost more than building the new pipeline. [Shader reuse](Desk.md#shader-reuse) lets the 64-bit DXMT device keep recent Metal functions in memory for one run. It’s experimental and off by default. [See the timing results and limitations](../../docs/Performance.md#repeated-shader-compilation).
+
+[Patch 40](patches/40-shader-cache.patch) and the [cache header](shader_cache.hpp) cover ordinary DX12 graphics pipelines. Compute, tessellation and geometry paths stay separate. A hash is a lookup hint. A match requires the shader bytes, root signature, stage, compiler flags and stage arguments to agree. The vertex stage restores texture reads. Each request still validates its input layout and builds its own Metal render pipeline. On contention the driver compiles normally.
+
+The cache keeps at most 128 entries and 8 MiB of retained byte payload per device. Verification keeps compiled bytes for comparison. Reuse keeps native functions instead. These limits exclude temporary copies, bookkeeping and the Metal objects themselves. Detected disagreement disables reuse on that device. [Run the checks](RUN.md#graphics-pipeline-reuse) before experimenting.
 
 ## Texture detail in 0.19.5
 

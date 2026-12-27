@@ -143,7 +143,8 @@ def identity(llvm, wine):
         path = driver.PATCH_DIR / (name + ".patch")
         driver.regular(path)
         note(name, path)
-    note("present_lead.hpp", HERE / "present_lead.hpp")
+    for name in ("present_lead.hpp", "shader_cache.hpp"):
+        note(name, HERE / name)
     return dict(version=3, dxmt=driver.DXMT, headers=driver.DIRECTX, tools=tools, env=env)
 
 

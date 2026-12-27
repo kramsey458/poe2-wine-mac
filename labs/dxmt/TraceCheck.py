@@ -30,6 +30,32 @@ class Synthetic(unittest.TestCase):
         del policies[120]
         with self.assertRaises(ValueError): present.compare(markers, policies, 0, 1)
 
+    def test_shader_counters(self):
+        parts = []
+        for order in ("create", "evict", "resident"):
+            parts.append(f"PIPELINES BEGIN model=dxil order={order} hz=10000000 calls=256")
+            groups = (dict(first=1, fresh=3, cross=12, state=112, repeat=128) if order == "create" else
+                      dict(first=1, fresh=127, older=64, recent=64))
+            for group, n in groups.items():
+                parts.append(f"PIPELINES GROUP order={order} group={group} n={n} total_us=820.46 "
+                             "p50_us=6.52 p95_us=8.50 max_us=9.92")
+        result = "RESULT: PASS: pipelines model=dxil order=all psos=768 pixels=49152"
+        text = "\n".join(parts + [result]) + "\n"
+        self.assertEqual(run.evaluate_pipelines(text, "off"), result)
+        raw = text + "info:  LABSTAGES reuse 1536 316 316 632 0 904 776 0 562012 0\n"
+        self.assertIn("hits=632", run.evaluate_pipelines(raw, "reuse"))
+        verify = raw.replace("reuse", "verify").replace("632 0 904", "0 632 904")
+        self.assertIn("hits=632", run.evaluate_pipelines(verify, "verify"))
+        with self.assertRaises(ValueError):
+            run.evaluate_pipelines(raw, "off")
+        for bad in (text, verify, raw + result + "\n", raw.replace("group=recent", "group=older"),
+                    raw.replace("316 316 632", "0 0 0"), raw.replace("1536", "1535"),
+                    raw.replace("562012", "8388609"), raw.replace(" 776 ", " 0 "),
+                    raw.replace("562012 0", "562012 1"), raw.replace("49152", "49151"),
+                    raw + raw[raw.rfind("info:"):], raw.replace("632 0 904", "0 632 904")):
+            with self.assertRaises(ValueError):
+                run.evaluate_pipelines(bad, "reuse")
+
     def test_reports(self):
         path = self.path
         copied = "PASS color-copy formats=9 pixels=589824"

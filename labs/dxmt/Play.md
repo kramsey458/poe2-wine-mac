@@ -47,6 +47,17 @@ Check verifies the stamped key Wine files, DXMT modules, prefix DLLs, mappings a
 
 For a grid 76 profile, add `--timing responsive` or `--timing smooth` to a single `play.py check` or `play.py play` command. The flag applies to that invocation only. Omit it to keep the original behavior. See [frame timing](Desk.md#frame-timing-on-grid-76) for the persistent Finder preference.
 
+## Optional shader reuse
+
+Add `--shaders reuse` to `check` or `play` for one invocation. Both display modes support it. Choose `--shaders verify` to compare hits against fresh translations without using a cached result. Omitting the option leaves the cache off. The [Finder preference](Desk.md#shader-reuse) only applies to launches through that menu and its shortcuts.
+
+```sh
+python3 -IB labs/dxmt/play.py check --profile "$PROFILE" --source-sha256 "$SOURCE_SHA" --shaders reuse
+python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURCE_SHA" --shaders reuse
+```
+
+The selected game process gets `DXMT_LAB_STAGE_CACHE` only for reuse or verification. Profile preparation and the three required build probes keep their existing defaults. See [the optional workload](RUN.md#graphics-pipeline-reuse) for the counter format.
+
 ## Offline checks
 
 ```sh

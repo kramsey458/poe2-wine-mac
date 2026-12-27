@@ -9,6 +9,38 @@ out="$(mktemp -d)" &&
   "$out/present-lead"
 ```
 
+## Graphics pipeline reuse
+
+Use a trusted [source build](Play.md#build-and-prove-the-local-combination) to run these optional checks from the repo root. Set `BRIDGE_SHA256` to the bridge digest printed **during** that build. This differs from the final `--source-sha256` used for launching. The scratch path must be new.
+
+```sh
+export PATH="$PWD/grid-wine/llvm/bin:$PATH"
+python3 -IB labs/dxmt/run.py --lab-grid --engine grid-wine/engine \
+  --build grid-launch/driver --bridge-sha256 "${BRIDGE_SHA256:?use your local bridge digest}" \
+  --dxc dxc_2026_11_26.zip --scratch pipeline-trial \
+  --case pipelines-verify --case pipelines --case pipelines-reuse
+```
+
+Each case starts a separate process using the same executable and eight locally compiled DXIL shaders. Each creates 768 graphics pipelines and checks all four channels of 49,152 offscreen pixels against a CPU reference. The runner rotates through distinct root layouts and places different data in unused bindings so a stale offset changes the image.
+
+- `pipelines-verify` compiles every stage, compares the outputs and catches inconsistent entries.
+- `pipelines` gives the ordinary uncached path.
+- `pipelines-reuse` uses cached functions and metadata on exact matches.
+
+Read the three `.out` files under the scratch directory. `PIPELINES GROUP` reports total, median, 95th percentile and maximum creation time in microseconds, excluding rendering and readback. The **state** group makes 112 different pipelines after warming the individual shaders. **Repeat** replays 128 descriptors using independent copies of the shader bytes. **Evict** deliberately cycles past capacity. **Resident** revisits the most recent half first. Timing varies with machine activity and driver caches.
+
+The two enabled cases must report 316 hits per stage, 776 evictions and zero mismatches. In order, the fields after `LABSTAGES` are mode, lookup attempts, vertex hits, pixel hits, reuses, verified hits, stores, evictions, bypasses, retained bytes and mismatches. The counts are per device and cumulative. Concurrent workers can finish in a different order.
+
+To check cache ownership and contention with synthetic handles, build this CPU test against the source tree produced above. Repeat with `-fsanitize=thread,undefined` for race detection.
+
+```sh
+out="$(mktemp -d)" &&
+  xcrun clang++ -std=c++20 -O1 -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Ilabs/dxmt -Igrid-launch/driver/experiment/src/airconv \
+  labs/dxmt/tests/shader_cache.cpp -o "$out/shader-cache" &&
+  "$out/shader-cache"
+```
+
 ## Wine and Metal probes
 
 Run from the repository root on Apple silicon macOS with Rosetta, Python 3.9+
