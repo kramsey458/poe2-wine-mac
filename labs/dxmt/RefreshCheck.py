@@ -162,6 +162,21 @@ class Refresh(unittest.TestCase):
         self.menu("s")
         self.assertEqual(self.calls, ["build","play","play"])
 
+    def test_refresh_attachments_then_restore(self):
+        self.refresh_previous("e91f677e5850152b4c57bccacadeebcfdaaf12032b3842a250c76bd27d671600")
+
+    def test_refresh_layouts_then_restore(self):
+        self.refresh_previous("adf70f8a51fe9de3a3962f7de2881ecd723797eec014aba95cde68f52a1576a2")
+
+    def test_refresh_depth_then_restore(self):
+        self.refresh_previous("9306b9f49bf66656199cff17547a8c70270f40bab80529e1323f4e888b69824f")
+
+    def test_refresh_allocators_then_restore(self):
+        self.refresh_previous("ad0db3c68280b125f3027003f0dc48929e61910e74ab7e0e08cbca96cb5135b7")
+
+    def test_refresh_0220_then_restore(self):
+        self.refresh_previous("2f1db538b178822a3332f2bd9beabfde424810c3fedeba111b0882c9e06e6491")
+
     def test_refresh_019_before_older_slots_and_restore(self):
         self.refresh_previous("3071c819da8dda00262311b94cfa08b8d7d60cc9dda398fb8e4c9af589dd5621")
 

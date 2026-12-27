@@ -72,7 +72,7 @@ The menu checks the local build before saving. **C** shows the selected mode. **
 - **X · Recover** completes an interrupted switch. Until recovery finishes, the menu blocks new launches. Keep the files in place, free space if needed and repeat **X**. If the problem was a moved directory, return it to its original path.
 - **P · Previous profile** changes which installation you use. Choose **V** to undo a graphics update in your current installation.
 
-**Updating to 0.22.0 from 0.17 through 0.21?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. The menu checks the current selection first. When there is no selection or current build, it searches for a compatible prior profile starting with the most recent recognized recipe. Check the path it prints before rebuilding.
+**Updating to 0.23.0 from 0.17 through 0.22?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. The menu checks the current selection first. When there is no selection or current build, it searches for a compatible prior profile starting with the most recent recognized recipe. Check the path it prints before rebuilding.
 
 The first refresh of a menu-built trial expects the matching `driver-build` folder next to `session`. The driver must match your saved build digest and the same x64 grid Wine engine. A different Wine build needs its own trial. A renderer update keeps the profile but cannot renew an expired sign-in. Enter account details only in the game.
 

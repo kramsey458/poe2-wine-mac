@@ -86,6 +86,16 @@ When a scene needs many new graphics pipelines, the same depth-test rules often 
 
 This covers one part of pipeline creation. Building the table can cost extra if the device uses fewer than three eligible pipelines. On x64 each pipeline keeps six additional borrowed handles (48 bytes). [Reuse](../labs/dxmt/Desk.md#shader-reuse) remains optional.
 
+## Render pass setup
+
+The 0.23.0 bridge checks the platform defaults on a fresh Metal pass descriptor. When an unused color attachment exactly matches those defaults, the bridge skips the calls that would write those same values. Active or nonstandard attachments still use the full setup path.
+
+With one color texture plus depth and stencil, a CPU-only test of the descriptor setup took **2.43 µs before and 0.60 µs after** per pass in the x64 process. An arm64 control went from 0.84 to 0.24 µs. These are times for one step on the CPU. We have no gameplay FPS measurement for this change.
+
+## Texture layout requests
+
+In the [texture probe](../labs/dxmt/Play.md#repeated-texture-sizes-and-mip-levels), 4,096 repeated size and alignment queries took **3.97 ms with the table off and 0.89 ms with reuse**. These are medians of eight interleaved processes per mode. Two verification processes compared 8,216 hits with Metal and found no mismatches. Each of 18 processes checked 3,044,704 bytes across 63 texture subresources. Reusing layouts can help if textures of the same shape repeatedly arrive together. The cache is off by default.
+
 ## Frame delivery and input
 
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.

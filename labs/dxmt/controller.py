@@ -15,6 +15,11 @@ REPO = HERE.parents[1]
 # Only reviewed, previously installed recipes. Never take keys from a package or CLI.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
 PREDECESSORS = (
+    "a1630a2b1cb42e2274a7d3819cc7dd37e077f5134bf528bd4ed234f1fb193e11",  # empty Metal attachments
+    "58c5913df3ee7e4247198278584003fd544d3c287f107094fb0e66f0a7ddc6bb",  # texture layouts
+    "0ee6a9f09f85e28491b15aa171b3dcc741573917e1200cf78cc4bf00dde4043e",  # depth states
+    "54480df8dfede4a110b932d4aa04084f5f3dfd5340a8aefd442dd1edda91e88e",  # command allocators
+    "c0b41b31f0ce3cba63fc29f135da2bf19819ea9872a3e8c495592a2bac4f8809",  # 0.22.0
     "1dcb1c1ab3c06535a095191338cebb095903de300012174e92472e66e2a39823",  # shared shader readers
     "baa051815a5bba206bc9a1625a4457cee981f5b661d8789c4cf98c411a5b2d92",  # vertex dependency probes
     "3aeae631d11d80eeb9a758e5b431d5b8ca4acd8447a233eda71d319d51d2e864",  # 0.21.0

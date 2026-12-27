@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include <assert.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -13,7 +14,14 @@ static bool h_all_rows, enabled = true;
 static _Thread_local uint64_t clock_us;
 static bool h_on(void) { return enabled; }
 static double CACurrentMediaTime(void) { return clock_us * .000001; }
+static void h_post(void);
 #include "core.inc"
+static bool hold;
+static unsigned posted;
+static void h_post(void) {
+  if (hold) ++posted;
+  else h_drain(NULL);
+}
 
 static int event(unsigned kind, uint64_t duration, bool paired) {
   H_TIMER(kind);
@@ -29,6 +37,10 @@ static void *other(void *state) {
 }
 
 static void reset(void) {
+  h_builds=(struct h_build){0}; h_mark=0;
+  hold=h_printing=false;
+  posted=0;
+  wake_count=wake_lost=0;
   h_seen=(struct h_gpu){0}; h_prev=(struct h_frame){0};
   h_total=h_local=(struct h_cpu){0};
   h_counter=h_seq=h_lost=h_drop=h_busy=h_flags=h_caller=0;
@@ -38,7 +50,11 @@ static void reset(void) {
 static void mark(uint64_t t,uint64_t shown,uint64_t start,uint64_t end) {
   uint64_t i=h_reserve(t);
   struct h_frame *f=&h_slots[i%H_CAP];
-  f->got_show=true; f->shown=shown; h_complete(i,start,end);
+  f->got_show=true; f->shown=shown;
+  bool printing=h_printing;
+  h_printing=true; // manual consumer exercises h_take directly
+  h_complete(i,start,end);
+  h_printing=printing;
 }
 static void anchor(void) {
   reset();
@@ -85,7 +101,23 @@ static void negatives(void) {
   anchor();h_complete(0,0,0);
   mark(110000,118000,111000,116000);assert(h_take(&r) && r.flags==H_PARTIAL);
   anchor();h_complete(0,112000,114000);h_complete(0,108000,110000);
-  mark(115000,119000,115000,116000);assert(h_take(&r) && r.flags==H_PARTIAL);
+  mark(115000,119000,115000,116000);assert(h_take(&r) && !r.flags && r.curr.busy==5000);
+  // An overlap with the prior displayed buffer only contributes its tail.
+  anchor();h_complete(0,102000,108000);h_complete(0,102000,108000);
+  mark(110000,118000,111000,116000);assert(h_take(&r) && !r.flags && r.curr.busy==7000);
+  // A later start fills a hole preceding an invisible frame. The union
+  // is [115,210] and [220,225], not [200,205], [205,210] and [220,225].
+  anchor();
+  mark(110000,0,200000,205000);
+  h_complete(0,115000,210000);
+  mark(215000,228000,220000,225000);
+  assert(h_take(&r) && r.flags==H_DROP && r.dropped==1 && r.gpu_gap==119000 && r.curr.busy==100000);
+
+  // Exhaust the interval table. The next anchor must still recover.
+  anchor();
+  for (unsigned j=0;j<H_WINDOWS+1;++j) h_complete(0,106000+2*j,106001+2*j);
+  mark(110000,118000,111000,116000);assert(h_take(&r) && r.flags==H_PARTIAL);
+  mark(120000,128000,121000,126000);assert(h_take(&r) && !r.flags && r.curr.busy==5000);
   anchor();h_complete(0,108000,116500);mark(110000,118000,111000,116000);
   assert(h_take(&r) && r.flags==H_PARTIAL);
   mark(120000,128000,121000,126000);assert(h_take(&r) && r.flags==H_PARTIAL);
@@ -107,6 +139,32 @@ static void negatives(void) {
   mark(129999,137999,130999,135999);assert(!h_take(&r));
   mark(149999,157999,150999,155999);assert(h_take(&r) && r.gap==20000);
 }
+static void late(void) {
+  anchor();
+  hold=true;
+  h_reserve(200000);
+  h_shown(2,.208);
+  assert(!posted && !h_printing);
+  h_complete(2,201000,206000);
+  assert(posted==1 && h_printing && h_pending.curr.ticket==2 && h_pending.gap==100000);
+  // Leave one more complete batch while the writer is parked.
+  for (unsigned i=3;i<=66;++i) {
+    uint64_t t=180000+i*10000+(i==66 ? 90000 : 0);
+    h_reserve(t);
+    h_complete(i,t+1000,t+6000);
+    h_shown(i,(t+8000)*.000001);
+  }
+  assert(!h_lost && posted==1);
+  h_drain(NULL);
+  assert(h_printing && h_pending.curr.ticket==66 && h_pending.gap==100000 && posted==2);
+  h_drain(NULL);
+  assert(!h_printing && h_next==67);
+  h_all_rows=false;
+  wake_span(3,800,33000,false);
+  assert(posted==3 && h_printing && !h_pending.curr.ticket);
+  h_drain(NULL);
+  assert(!wake_count && !h_printing);
+}
 static void randomized(void) {
   srand(159);
   for (unsigned n=0;n<4096;n++) {
@@ -114,7 +172,7 @@ static void randomized(void) {
     bool bit[100]={false};
     unsigned start=0;
     for (int j=0;j<10;j++) {
-      start+=rand()%7;
+      start=rand()%67;
       unsigned end=start+rand()%24;
       h_complete(0,106000+start,106000+end);
       if (j%3==0) h_complete(0,106000+start,106000+end);
@@ -155,6 +213,7 @@ static void asynchronous(void) {
 }
 int main(void) {
   assert(h_us(NAN)==0 && h_us(-1.)==0 && h_us(INFINITY)==0);
+  if (getenv("TEST_LATE")) { late(); return 0; }
   callbacks();negatives();randomized();asynchronous();
   puts("PASS paired return, second thread, drops, callback order, missing/corrupt timings, 4096 GPU unions, 48 reverse-order presentations on a second thread");
 }

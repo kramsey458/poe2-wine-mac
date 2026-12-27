@@ -29,29 +29,89 @@ def parse(*data, limit=5):
 
 
 class HitchCheck(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "darwin", "Requires the native unfair lock")
-    def test_native_writer(self):
+    def native_rows(self, source, *, late=False):
         # Exercise the exact recorder from the patch with manual clocks. A
         # drawable, a window server, a game installation and Metal are unnecessary.
         here = Path(__file__).resolve().parent
         patch = (here / "patches/43-frame-intervals.patch").read_text()
-        body = patch.split("+// Begin interval accounting\n")[1].split("+// End interval accounting")[0]
+        ranges = patch.split("+// Begin exact GPU intervals\n")[1].split("+// End exact GPU intervals")[0]
+        body = ranges + patch.split("+// Begin interval accounting\n")[1].split("+// End interval accounting")[0]
         self.assertTrue(all(s.startswith("+") for s in body.splitlines()))
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             (folder / "core.inc").write_text("".join(s[1:] for s in body.splitlines(True)))
             exe = folder / "intervals"
             subprocess.run(["/usr/bin/clang", "-std=c11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra",
-                            "-Werror", "-O2", "-I", name, here / "tests/frame_intervals.c",
+                            "-Werror", "-O2", "-I", name, here / "tests" / source,
                             "-o", exe], check=True, timeout=30)
-            result = subprocess.run([exe], capture_output=True, check=True, timeout=10)
-        data = parse(result.stderr)
+            env = {"TEST_LATE": "1"} if late else {}
+            result = subprocess.run([exe], capture_output=True, check=True, timeout=10, env=env)
+        return parse(result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires the native unfair lock")
+    def test_late_writer(self):
+        data = self.native_rows("frame_intervals.c", late=True)
+        self.assertEqual((data["rows"], data["gaps_ge_50ms"], data["reported_lost"]), (65, 2, 0))
+        self.assertEqual(data["wakeups"]["command_buffer"]["longest"]["total"], 32200)
+        self.assertNotIn("invalid_wait_records", data)
+
+    @unittest.skipUnless(sys.platform == "darwin", "The native recorder uses an unfair lock")
+    def test_native_writer(self):
+        data = self.native_rows("frame_intervals.c")
         self.assertEqual((data["rows"], data["malformed"], data["reported_drops"]), (2, 0, 1))
         first, second = data["largest"]
         self.assertEqual((first["n"], first["gap"], first["queue"]["busy"]), (2, 40000, 25000))
         self.assertEqual(first["presenting_thread"]["rest"], 13000)
         self.assertEqual(first["all_threads"]["allGfx"], 21000)
         self.assertEqual((second["n"], second["drop"], second["gap"]), (4, 1, 20000))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires the native unfair lock")
+    def test_build_boundaries(self):
+        data = self.native_rows("build_intervals.c")
+        self.assertEqual(data["wake_drains"]["reported_lost"], 3)
+        self.assertEqual(data["wakeups"]["async_signal"]["max_after_callback"], 4000)
+        self.assertEqual(data["wakeups"]["command_buffer"]["samples"], 61)
+        self.assertEqual(data["wakeups"]["gpu_observed"]["longest"]["total"], 8000)
+        self.assertEqual((data["rows"], data["malformed"]), (5, 0))
+        by_req = {r["req"]: r for r in data["largest"]}
+        first, second = by_req[425000], by_req[435000]
+        self.assertEqual(first["all_threads"]["allGfx"], 0)
+        self.assertEqual(second["all_threads"]["allGfx"], 331000)
+        self.assertEqual(first["builds"]["covered"], 325000)
+        self.assertEqual(first["builds"]["pso"], 325000)
+        self.assertEqual(first["builds"]["active1"], 1)
+        self.assertEqual(second["builds"]["active0"], 1)
+        self.assertEqual(second["builds"]["covered"], 5000)
+        self.assertEqual(by_req[470000]["builds"]["covered"], 13000)
+        self.assertEqual(by_req[515000]["builds"]["covered"], 0)
+
+    def test_numeric_companions(self):
+        info = b"LABBUILD n=2 req=30000 calls=20000 covered=3000 pso=2500 active0=1 active1=0\n"
+        alloc = b"info:  LABALLOCLOAD type=3 calls=52 totalNs=400 maxNs=320\n"
+        data = parse(line(), info, alloc, alloc, alloc.replace(b"320", b"888"))
+        event, = data["largest"]
+        self.assertEqual(event["builds"]["before_request_without_build_min"], 7000)
+        self.assertEqual(event["display_interval"], dict(before_request=10000, request_to_gpu_end=7000,
+                                                        after_gpu_end=3000))
+        self.assertEqual(data["allocator_totals"], dict(copy=dict(
+            reports=2, calls=104, total_ns=800, max_ns=320)))
+        for bad in (info.replace(b"n=2", b"n=3"), info.replace(b"req=30000", b"req=40000"),
+                    info.replace(b"pso=2500", b"pso=5000"), info.replace(b"covered=3000", b"covered=30000"),
+                    info.replace(b"calls=20000", b"calls=10000"), info[:-1], info[:-1] + b"x"*5000 + b"\n"):
+            report = parse(line(), bad)
+            self.assertNotIn("builds", report["largest"][0])
+            self.assertEqual(report["invalid_build_records"], 1)
+        for sample in (line(), line() + b"unrelated\n" + info, info + line(), line(flags=16) + info):
+            self.assertNotIn("builds", parse(sample)["largest"][0])
+
+    def test_display_partition(self):
+        for row in (line(gap=9000, gpuGap=10000), line(flags=1), line(flags=16),
+                    line(gap=1800, gpuGap=8000, rest=160, busy=8000)):
+            event, = parse(row)["largest"]
+            pieces = event["display_interval"]
+            self.assertEqual(sum(pieces.values()), event["gap"])
+            self.assertTrue(all(n >= 0 for n in pieces.values()))
+            self.assertEqual("after_request_unknown" in pieces, bool(event["flags"] & 1))
 
     def test_sparse_intervals(self):
         out = parse(line(), line(120, 1800000, 100000), line(330, 6000000, 100000), limit=2)
@@ -122,6 +182,106 @@ class HitchCheck(unittest.TestCase):
         stream = Limited(b"x" * 1025 + line() + b"LABHITCH " + b"y" * 50000 + b"\n" + line())
         out = hitches.summarize(stream)
         self.assertEqual((out["rows"], out["malformed"]), (1, 1))
+
+
+    def test_observer_handoff(self):
+        a = b"LABBUILD n=2 req=30000 calls=20000 covered=19000 pso=0 active0=0 active1=1\n"
+        out = parse(line(), a)
+        self.assertTrue(out["largest"][0]["builds"]["coverage_upper_bound"])
+        text = "\n".join(hitches.explain(out))
+        self.assertIn("at most 19.00 ms", text)
+        self.assertIn("delayed observer", text)
+        closed = parse(line(), a.replace(b"active1=1", b"active1=0"))
+        self.assertFalse(closed["largest"][0]["builds"]["coverage_upper_bound"])
+        self.assertNotIn("at most", "\n".join(hitches.explain(closed)))
+
+    def test_queue_retention(self):
+        a = b"info:  LABQWAITC type=0 admitted=100 written=72 lost=28 allocation_failed=0\n"
+        b = b"LABQWAITC type=0 admitted=5 written=0 lost=5 allocation_failed=1\r\n"
+        rep = parse(a, b)
+        self.assertEqual(rep["queue_retention"]["direct"], dict(
+            queues=2, admitted=105, written=72, lost=33, allocation_failed=1, observed=0))
+        self.assertIn("Count mismatch", "\n".join(hitches.explain(rep)))
+        for bad in (a.replace(b"admitted=100", b"admitted=99"), a.replace(b"type=0", b"type=1"),
+                    a.replace(b"72 lost=28", b"73 lost=27"), a.replace(b"failed=0", b"failed=1"),
+                    b.replace(b"failed=1", b"failed=2"), a[:-1], a[:-1] + b"x"*5000 + b"\n"):
+            data = parse(bad)
+            self.assertEqual(data["invalid_wait_records"], 1)
+            self.assertNotIn("queue_retention", data)
+
+    def test_queue_waits(self):
+        a = (b"info:  LABQWAIT type=0 kind=0 next=1 full=1 entry=100 lock=101 slot=80101 ready=80104 "
+             b"present=0 encoded=80112 published=80115 exit=80118 prior=80000 signaled=80000 cleared=80100 "
+             b"semaphore=0\n")
+        b = a.replace(b"lock=101", b"lock=80101")
+        c = (b"LABQWAIT type=0 kind=3 next=120 full=0 entry=1 lock=1 slot=1 ready=2 present=7001 "
+             b"encoded=7002 published=7003 exit=7004 prior=0 signaled=0 cleared=0 semaphore=0\r\n")
+        footer = b"LABQWAITC type=0 admitted=3 written=3 lost=0 allocation_failed=0\n"
+        out = parse(a, b, c, footer)
+        self.assertEqual(out["queue_retention"]["direct"]["observed"], 3)
+        self.assertNotIn("Count mismatch", "\n".join(hitches.explain(out)))
+        self.assertEqual(out["rows"], 0)
+        data = out["submissions"]["direct_execute"]
+        self.assertEqual((data["samples"], data["full"]), (2, 2))
+        self.assertEqual((data["longest"]["slot"], data["longest"]["total"]), (80000, 80018))
+        self.assertEqual(data["prior_release"]["clear"], 100)
+        self.assertEqual(out["submissions"]["direct_present"]["longest"]["prepare_present"], 6999)
+        self.assertNotIn("entry", json.dumps(out))
+        self.assertIn("80.00 ms in slot", "\n".join(hitches.explain(out)))
+        longer = a.replace(b"entry=100 lock=101", b"entry=1 lock=80101")
+        summary = "\n".join(hitches.explain(parse(a, longer)))
+        self.assertIn("80.10 ms in lock", summary)
+        self.assertIn("80.00 ms in a separate submission", summary)
+        bad = [a.replace(b"entry=100", b"entry=0"), a.replace(b"full=1", b"full=3"),
+               a.replace(b"cleared=80100", b"cleared=80200"), a.replace(b"next=1", b"next=18446744073709551616"),
+               a.replace(b"ready=80104", b"ready=79333"), c.replace(b"kind=3", b"kind=7"),
+               c.replace(b"type=0", b"type=1"), c.replace(b"present=7001", b"present=0"),
+               b"info: LABQWAIT not numeric\n", a.replace(b"semaphore=0", b"semaphore=0 token=secret")]
+        out = parse(*bad)
+        self.assertEqual(out["invalid_wait_records"], len(bad))
+        self.assertNotIn("submissions", out)
+        self.assertNotIn("secret", json.dumps(out))
+
+    def test_wake_waits(self):
+        a = b"LABWAKE kind=1 start=100 callback=35001 enqueued=35012 run=40110 end=40117 failed=0\n"
+        b = b"LABWAKE kind=2 start=1 callback=0 enqueued=0 run=0 end=90001 failed=1\n"
+        c = b"LABWAKEC n=120 arms=4 sent=3 sync=2 waits=5 observed=4 registration=4 lost=1\n"
+        d = a.replace(b"callback=35001", b"callback=30000").replace(b"end=40117", b"end=40111")
+        out = parse(c, a, b, c, d, b.replace(b"kind=2", b"kind=4").replace(b"failed=1", b"failed=0"))
+        self.assertEqual(out["wake_drains"]["last"]["arms"], 4)
+        self.assertEqual(out["wake_drains"]["reported_lost"], 2)
+        self.assertEqual(out["wakeups"]["shared_event"], dict(samples=1, failed=1))
+        self.assertEqual(out["wakeups"]["gpu_observed"]["longest"], dict(total=90000))
+        async_sample = out["wakeups"]["async_signal"]
+        self.assertEqual(async_sample["max_after_callback"], 10111)
+        self.assertEqual(async_sample["longest"], dict(total=40017, until_callback=34901, listener=11,
+                                                      dispatch=5098, set_event=7))
+        bad = [a.replace(b"run=40110", b"run=2"), b.replace(b"callback=0", b"callback=4"),
+               b.replace(b"kind=2", b"kind=0"), c.replace(b"lost=1", b"lost=4294967296"),
+               a.replace(b"callback=35001", b"callback=035001"), c.replace(b"sent=3", b"sent=-1"),
+               c.replace(b"arms=4", b"arms=9 extra=yes"), b.replace(b"failed=1", b"failed=2")]
+        out = parse(*bad, a[:-1])
+        self.assertEqual(out["invalid_wait_records"], len(bad))
+        self.assertNotIn("wakeups", out)
+
+    def test_conflicting_builds(self):
+        a = b"LABBUILD n=2 req=30000 calls=20000 covered=3000 pso=0 active0=0 active1=0\n"
+        b = a.replace(b"covered=3000", b"covered=15000")
+        for first, second in ((a,b), (b,a), (a,b""), (b"",a)):
+            out = parse(line(), first, line(), second)
+            self.assertEqual(out["invalid_build_records"], 1)
+            self.assertNotIn("builds", out["largest"][0])
+        out = parse(line(), a, line(), a)
+        self.assertEqual(out["largest"][0]["builds"]["covered"], 3000)
+
+    def test_explain(self):
+        build = b"LABBUILD n=2 req=30000 calls=20000 covered=3000 pso=0 active0=0 active1=0\n"
+        out = parse(b"ignore raw information!\n", line(), build)
+        text = "\n".join(hitches.explain(out))
+        self.assertIn("10.00 ms before request", text)
+        self.assertIn("7.00 ms of the visible", text)
+        self.assertNotIn("raw information", text)
+        self.assertEqual(parse(line(), build.replace(b"\n", b"\r\r\n"))["invalid_build_records"], 1)
 
 
 if __name__ == "__main__":

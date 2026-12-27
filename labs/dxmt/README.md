@@ -18,6 +18,12 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Long frames and render setup in 0.23.0
+
+[Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
+
+For a pause during play, use the [one-run timing report](Play.md#investigating-pauses) to separate a late presentation request from a long wait to display it. Use [texture verification](Play.md#repeated-texture-sizes-and-mip-levels) to check whether your run repeats enough layout requests to try the optional cache.
+
 ## Faster setup for bursts of transfers
 
 In current source builds, [Reuse](Desk.md#shader-reuse) also cuts the cost of recording DX12 copies. COPY allocators skip the shaders used to clear render targets. Their CPU storage starts at 16 KiB and the larger GPU argument buffer is allocated only for immediate writes. Other allocators on the same device can share a complete set of immutable clear programs. Recordings, mappings and render pipeline maps stay local to each allocator.

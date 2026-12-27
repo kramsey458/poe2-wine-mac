@@ -59,7 +59,9 @@ On grid 76, [**T · Timing**](labs/dxmt/Desk.md#frame-timing-on-grid-76) offers 
 
 If thin lines shimmer as you move on grid 76, try [**F · Picture filter**](labs/dxmt/Desk.md#picture-filter-on-grid-76) → **2 · Stable**. It uses the same resolution. **1 · Original** restores the default.
 
-**New in 0.22.0** · Try [**H · Shader compilation**](labs/dxmt/Desk.md#shader-reuse) → **2 · Reuse** if new effects cause hitches. Several workers can now read the same compiled shader at once. **4 · Parallel** is a separate experiment for new shaders and can slow some workloads. **1 · Off** is the default. Neither option changes your graphics settings.
+**New in 0.23.0** · DXMT skips redundant setup for unused Metal render targets. [Refresh an existing DXMT profile](labs/dxmt/Desk.md#refresh-without-importing-the-game) to get the change.
+
+Try [**H · Shader compilation**](labs/dxmt/Desk.md#shader-reuse) → **2 · Reuse** if new effects cause hitches. It shares compiled shaders and depth settings and skips unused work when preparing texture transfers. **4 · Parallel** is a separate experiment for new shaders and can slow some workloads. **1 · Off** is the default. Neither option changes your graphics settings.
 
 ## How fast is it?
 

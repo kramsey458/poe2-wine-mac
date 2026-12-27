@@ -67,15 +67,25 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 Append `--hitches` to one `play` command to log sparse timing counters. Omit the option on the next launch to turn it off. The extra callbacks can add overhead. Close the game, then read the largest recorded intervals locally.
 
 ```sh
-python3 -IB labs/dxmt/hitches.py --limit 5 "$PROFILE/Logs/Game.log"
+python3 -IB labs/dxmt/hitches.py --explain --limit 5 "$PROFILE/Logs/Game.log"
 ```
 
-The log can include previous launches and other private information. Keep it local. The reader prints only matching numeric timing fields. Each row relates two displayed frames. It samples occasional normal frames and includes request or display gaps of at least 20 ms, drops and lost observations. A hidden or sleeping display can produce no usable rows. Use these sparse rows to investigate a pause. They cannot give an overall FPS or percentile.
+Omit `--explain` for JSON. The log can include previous launches and other private information. Keep it local. The reader prints only matching numeric timing fields. Each row relates two displayed frames. It samples occasional normal frames and includes request or display gaps of at least 20 ms, drops and lost observations. A hidden or sleeping display can produce no usable rows. Use these sparse rows to investigate a pause. They cannot give an overall FPS or percentile.
 
 - `gap` measures the time between two Metal presentation timestamps in microseconds. `calls` measures the interval between presentation requests. A positive `request_minus_previous_show` means the second request followed the previous display.
 - `queue.busy` adds the observed command buffer intervals on the presenting queue without counting overlaps twice. `queue.lag` measures time from the end of that GPU work to presentation. Queue coverage omits other GPU clients.
 - `presenting_thread` reports time in shader translation, library creation, graphics and compute pipelines, drawable acquisition and an unclassified remainder. `all_threads` counts completed operations across threads, so these durations can overlap. They do not establish which operation blocked the game.
 - Prefer rows with zero `flags`, `drop` and `lost`. The reader omits incomplete GPU or CPU groups and stops attributing rows if the renderer detects multiple presentation sources. Missing callbacks may leave the last interval unreported. These counters cannot measure controller-to-screen latency.
+
+### Reading a pause in 0.23.0
+
+First look at the longest gap. The reader splits the time between two visible frames into time before the new request, time from the request through the observed GPU completion, and the remaining wait for display. If GPU evidence is incomplete, the reader leaves that portion unsplit. Other queues, presentation pacing and other software can all affect these numbers.
+
+- A long **before request** interval means the next request arrived late. When available, `LABBUILD` reports the union of recorded shader and pipeline build scopes between requests. It counts overlapping calls once. A scope still open at the second request gives an upper bound because the worker recording completion can be delayed. Overlap alone does not prove a build blocked the game.
+- A long **request to GPU end** interval can include queued work and synchronization. `LABQWAIT` reports individual DX12 queue submissions that waited for the submit lock or a busy slot, spent time encoding, or met a sampling threshold. It also samples some ordinary presents. The queue keeps the latest 64 qualifying samples and up to eight earlier peaks. It prints them on normal queue destruction. `LABQWAITC` counts retained and omitted records. A forced exit can lose the whole queue report.
+- A long **after GPU end** interval means delivery followed completion of the observed work. `LABWAKE` records sampled event notifications, synchronous waits, command buffer waits and delays in observing completion. `LABWAKEC` reports missed samples. A zero frame number means a batch was drained independently of display callbacks.
+
+Queue submissions and native callbacks use different clocks. Compare durations within each sample. Do not add them to one another or assign them to a particular displayed frame. A hidden display can still produce queue and callback samples.
 
 ## Offline checks
 
