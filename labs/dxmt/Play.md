@@ -67,7 +67,7 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 Append `--hitches` to one `play` command to log sparse timing counters. Omit the option on the next launch to turn it off. The extra callbacks can add overhead. Close the game, then read the largest recorded intervals locally.
 
 ```sh
-python3 -IB labs/dxmt/hitches.py --explain --limit 5 "$PROFILE/Logs/Game.log"
+python3 -IB labs/dxmt/hitches.py --explain --lag-change --limit 5 "$PROFILE/Logs/Game.log"
 ```
 
 Omit `--explain` for JSON. The log can include previous launches and other private information. Keep it local. The reader prints only matching numeric timing fields. Each row relates two displayed frames. It samples occasional normal frames and includes request or display gaps of at least 20 ms, drops and lost observations. A hidden or sleeping display can produce no usable rows. Use these sparse rows to investigate a pause. They cannot give an overall FPS or percentile.
@@ -83,7 +83,7 @@ After normal exit, a source build with [on-demand views](RUN.md#texture-views) c
 
 `textures` counts resources, `keys` counts registered views, and `made` counts the wrappers created. `unused` sums the difference on textures that used at least one view. It can include a base view that only refers to the original texture. These counts help tell whether a sparse workload occurs in the game. They cannot measure avoided Metal calls or attribute a particular pause. A missing row after closing the game abruptly is inconclusive.
 
-### Reading a pause in 0.23.0
+### Reading a pause
 
 First look at the longest gap. The reader splits the time between two visible frames into time before the new request, time from the request through the observed GPU completion, and the remaining wait for display. If GPU evidence is incomplete, the reader leaves that portion unsplit. Other queues, presentation pacing and other software can all affect these numbers.
 
@@ -91,7 +91,21 @@ First look at the longest gap. The reader splits the time between two visible fr
 - A long **request to GPU end** interval can include queued work and synchronization. `LABQWAIT` reports individual DX12 queue submissions that waited for the submit lock or a busy slot, spent time encoding, or met a sampling threshold. It also samples some ordinary presents. The queue keeps the latest 64 qualifying samples and up to eight earlier peaks. It prints them on normal queue destruction. `LABQWAITC` counts retained and omitted records. A forced exit can lose the whole queue report.
 - A long **after GPU end** interval means delivery followed completion of the observed work. `LABWAKE` records sampled event notifications, synchronous waits, command buffer waits and delays in observing completion. `LABWAKEC` reports missed samples. A zero frame number means a batch was drained independently of display callbacks.
 
-Queue submissions and native callbacks use different clocks. Compare durations within each sample. Do not add them to one another or assign them to a particular displayed frame. A hidden display can still produce queue and callback samples.
+The independent `LABQWAIT` and `LABWAKE` reports use different clocks. Compare durations within each sample. Do not add them to one another or assign them to a particular displayed frame. A hidden display can still produce queue and callback samples.
+
+### When did Metal receive the work?
+
+Since 0.24.0 the optional `LABFEED` line and its immediately following display record share a clock. The report splits **the interval between GPU completions** on the presenting queue. This interval can start earlier than the visible pause. It includes the union of measured GPU work and three kinds of time outside those measurements.
+
+| Where time accumulated | What to investigate |
+| --- | --- |
+| Before the next commit call | A gap in the commands reaching Metal. Check when the game requested the frame and whether build scopes were open. |
+| Inside a commit call | A slow return or descheduling around submission. Time that overlaps GPU work is counted only in GPU coverage. |
+| After a commit returned | Submitted work had yet to start. Other queues, scheduling and synchronization can affect this interval. |
+
+The split covers only the observed queue. It cannot establish that the GPU was idle. The recorder uses 64 fixed slots and drops the split on overflow or out-of-order reads. Missing, discarded or incomplete frames can still have a basic interval without this split. JSON reports the total inside calls as `inside` plus `tail` because an earlier call may have returned after its GPU work ended.
+
+With `--lag-change`, a positive change means the picture waited longer after GPU completion than the previous visible frame did. Both endpoints come from the same interval, even when the log skips ordinary frames. The reader omits this comparison when it cannot trust the sequence. Physical input delay requires a separate measurement.
 
 ## Offline checks
 

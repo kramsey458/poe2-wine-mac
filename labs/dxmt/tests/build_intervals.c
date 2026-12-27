@@ -19,6 +19,10 @@ static double CACurrentMediaTime(void) {
 }
 static void h_post(void);
 #include "core.inc"
+// These fixtures simulate GPU timestamps only, without commit clocks.
+static void h_complete(uint64_t i, uint64_t a, uint64_t b) {
+  h_complete_timed(i, a, b, (struct h_stamp){0});
+}
 static void h_post(void) { h_drain(NULL); }
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;

@@ -18,6 +18,12 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## What changes in 0.24.0
+
+This build fixes geometry draws, handles simultaneous requests for buffer views and cuts setup work on the CPU. These changes are automatic. Resolution, filtering, queue depth and shader reuse settings stay as you left them. The [measurements](../../docs/Performance.md#recording-changing-draws) cover isolated tasks. They cannot predict a fight’s frame rate.
+
+The optional [pause report](Play.md#investigating-pauses) now measures when the renderer actually submits work to Metal. If you see a freeze, it can help distinguish late commands from a frame that finished rendering but waited to appear.
+
 ## Texture views on demand
 
 When a game describes hundreds of ways to draw into one texture, DX12 now builds the Metal views as it uses them. It can also register large groups of views faster. [The measurements](../../docs/Performance.md#building-texture-views) show when this helps and when it costs a little more. The [recorder tests](RUN.md#texture-views) also cover multiple CPU threads recording draws against the same texture.

@@ -16,6 +16,10 @@ static bool h_on(void) { return enabled; }
 static double CACurrentMediaTime(void) { return clock_us * .000001; }
 static void h_post(void);
 #include "core.inc"
+// These fixtures simulate GPU timestamps only, without commit clocks.
+static void h_complete(uint64_t i, uint64_t a, uint64_t b) {
+  h_complete_timed(i, a, b, (struct h_stamp){0});
+}
 static bool hold;
 static unsigned posted;
 static void h_post(void) {

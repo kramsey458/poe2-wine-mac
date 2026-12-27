@@ -28,6 +28,10 @@ def timing_pattern(prefix, fields):
         k.encode() + rb"=(0|[1-9][0-9]{0,19})" for k in names)))
 
 
+FEED = b"LABFEED "
+FEED_SPEC = timing_pattern(FEED, "n req end prior buffers empty first enter leave start before inside tail")
+VIEWS = timing_pattern(rb"(?:info: +)?LABVIEWS ", "bin textures keys made unused")
+VIEW_BINS = ((1, 8), (9, 64), (65, 512), (513, None))
 WAKE = timing_pattern(b"LABWAKE ", "kind start callback enqueued run end failed")
 DRAIN = timing_pattern(b"LABWAKEC ", "n arms sent sync waits observed registration lost")
 SUBMIT = timing_pattern(rb"(?:info: +)?LABQWAIT ",
@@ -153,16 +157,44 @@ def timing_row(raw, out):
         out["invalid_wait_records"] = out.get("invalid_wait_records", 0) + 1
 
 
+def texture_views(raw, out):
+    # Renderer lifetime counts on resource destruction, independent of display time.
+    d = read_numbers(VIEWS, raw)
+    if not d or d["bin"] >= len(VIEW_BINS) or not d["textures"]:
+        return False
+    lo, hi = VIEW_BINS[d["bin"]]
+    n, keys = d["textures"], d["keys"]
+    if (keys < n * lo or (hi is not None and keys > n * hi)
+            or d["made"] + d["unused"] > keys or (not d["made"] and d["unused"])):
+        return False
+    group = out.setdefault("texture_views", {}).setdefault(
+        str(d["bin"]), dict(reports=0, textures=0, keys=0, made=0, unused=0))
+    group["reports"] += 1
+    for k in ("textures", "keys", "made", "unused"):
+        group[k] += d[k]
+    return True
+
+
 def rows(stream, out):
-    # Only a complete, immediately adjacent build line can describe this row.
-    # Keep at most one header, even on binary or unterminated input.
-    pending = None
+    # Accept at most one commit prefix, interval and following build line.
+    # A missing or malformed companion never erases a valid interval.
+    pending = prefix = attached = None
     while raw := stream.readline(MAX_LINE + 1):
         whole = len(raw) <= MAX_LINE and raw.endswith(b"\n")
         if pending:
             build = raw.startswith(BUILD)
-            yield pending, raw[:-1].removesuffix(b"\r") if whole and build else b"" if build else None
+            yield pending, raw[:-1].removesuffix(b"\r") if whole and build else b"" if build else None, attached
             pending = None
+        # The optional native submission record precedes its header in
+        # the same write. Never seek, skip unrelated output or join by ID.
+        if prefix is not None and not raw.startswith(MARK):
+            out["invalid_feed_records"] = out.get("invalid_feed_records", 0) + 1
+        attached, prefix = prefix, None
+        if raw.startswith(FEED):
+            prefix = raw[:-1].removesuffix(b"\r") if whole else b""
+        if raw.startswith((b"LABVIEWS ", b"info:")) and b"LABVIEWS " in raw:
+            if not whole or not texture_views(raw[:-1].removesuffix(b"\r"), out):
+                out["invalid_view_records"] = out.get("invalid_view_records", 0) + 1
         if not whole:
             header = raw.startswith(MARK)
             if raw.startswith((b"LABQWAITC ", b"info:")) and b"LABQWAITC " in raw:
@@ -170,7 +202,7 @@ def rows(stream, out):
             while raw and not raw.endswith(b"\n"):
                 raw = stream.readline(MAX_LINE + 1)
             if header:
-                yield None, None
+                yield None, None, None
         elif raw.startswith(MARK):
             pending = raw[:-1].removesuffix(b"\r")
         elif b"LABALLOCLOAD " in raw and (match := ALLOC.fullmatch(raw[:-1].removesuffix(b"\r"))):
@@ -185,8 +217,36 @@ def rows(stream, out):
                 device["max_ns"] = max(device["max_ns"], peak)
         else:
             timing_row(raw[:-1].removesuffix(b"\r"), out)
+    if prefix is not None:
+        out["invalid_feed_records"] = out.get("invalid_feed_records", 0) + 1
     if pending:
-        yield pending, None
+        yield pending, None, attached
+
+
+def submission(row, raw):
+    f = read_numbers(FEED_SPEC, raw)
+    if (not f or row["flags"] & (PARTIAL | DROP | CLOCK) or row["lost"]
+            or any(f[k] != row[k] for k in ("n", "req", "end"))):
+        return None
+    prev, first, enter, leave = (f[k] for k in ("prior", "first", "enter", "leave"))
+    start, end, busy = f["start"], row["end"], row["busy"]
+    before, inside = f["before"], f["inside"]
+    rest = row["gpuGap"] - busy - before - inside
+    if (prev != end - row["gpuGap"] or not 0 < f["buffers"] or f["empty"] > f["buffers"]
+            or not row["req"] - row["calls"] <= first <= enter <= start <= end
+            or not row["req"] <= enter <= leave <= 10**18 or before < first - prev or rest < 0 or f["tail"] > before
+            or before > max(0, enter - prev)
+            or before + inside > max(0, min(leave, start) - prev)
+            or inside > max(0, leave - max(first, prev))
+            or end - max(prev, start) > busy or (f["empty"] == f["buffers"] and busy)
+            or (start == end and not f["empty"])):
+        return None
+    # For a single command each piece is determined independently.
+    if f["buffers"] == 1 and (first != enter or busy != end - max(prev, start)
+            or before != max(0, enter - prev) or inside != max(0, min(leave, start) - max(prev, enter))):
+        return None
+    return dict(**f, outside_commit=before-f["tail"], after_return=rest, request_to_commit=enter-row["req"],
+                commit_call=leave-enter, start_minus_return=start-leave)
 
 
 def build_interval(row, raw):
@@ -256,7 +316,7 @@ def event(d, segment, builds):
     return out
 
 
-def summarize(stream, limit=5):
+def summarize(stream, limit=5, *, lag_change=False):
     if not 1 <= limit <= 20:
         raise ValueError("Choose 1 to 20 intervals")
     out = dict(scope="emitted intervals only", time_unit="us", clock="monotonic",
@@ -264,8 +324,8 @@ def summarize(stream, limit=5):
                ambiguous=False, ignored_after_ambiguity=0, sequence_breaks=0, partial_gpu=0,
                changed_caller=0, invalid_cpu=0, reported_drops=0, reported_lost=0, gaps_ge_50ms=0)
     best, previous, segment = [], None, 1
-    previous_span = previous_output = None
-    for raw, span in rows(stream, out):
+    previous_span = previous_feed = previous_output = None
+    for raw, span, feed in rows(stream, out):
         if raw == MARK + b"ambiguous=1":
             out["ambiguous"] = True
             continue
@@ -278,6 +338,10 @@ def summarize(stream, limit=5):
             continue
         if previous and all(d[k] == previous[k] for k in ("n", "req", "show")):
             out["duplicate" if d == previous else "malformed"] += 1
+            if (previous_feed is not None or feed is not None) and (previous_feed != feed or d != previous):
+                out["invalid_feed_records"] = out.get("invalid_feed_records", 0) + 1
+                if previous_output:
+                    previous_output.pop("submission", None)
             if previous_span != span or d != previous:
                 out["invalid_build_records"] = out.get("invalid_build_records", 0) + 1
                 if previous_output:
@@ -288,10 +352,15 @@ def summarize(stream, limit=5):
             step = d["n"] - d["drop"] - 1 - previous["n"]
             a = d["req"] - d["calls"] - previous["req"]
             b = d["show"] - d["gap"] - previous["show"]
+            # Adjacent complete rows must agree on the shared GPU endpoint.
+            # Never estimate a duration from the distance between sparse rows.
+            if (lag_change and step == 0 and not ((d["flags"] | previous["flags"]) & PARTIAL)
+                    and previous["end"] + d["gpuGap"] != d["end"]):
+                lag_change = False
             if d["lost"] or not (step == a == b == 0 or min(step, a, b) > 0):
                 out["sequence_breaks"] += 1
                 segment += 1
-        previous, previous_span, previous_output = d, span, None
+        previous, previous_span, previous_feed, previous_output = d, span, feed, None
         out["rows"] += 1
         out["reported_lost"] += d["lost"]
         out["reported_drops"] += d["drop"]
@@ -303,8 +372,13 @@ def summarize(stream, limit=5):
             builds = build_interval(d, span)
             if builds is None:
                 out["invalid_build_records"] = out.get("invalid_build_records", 0) + 1
+        timing = submission(d, feed) if feed is not None else None
+        if feed is not None and timing is None:
+            out["invalid_feed_records"] = out.get("invalid_feed_records", 0) + 1
         if len(best) < limit or d["gap"] > best[0][0]:
             previous_output = event(d, segment, builds)
+            if timing:
+                previous_output["submission"] = timing
             heapq.heappush(best, (d["gap"], -out["rows"], previous_output))
             if len(best) > limit:
                 heapq.heappop(best)
@@ -312,6 +386,15 @@ def summarize(stream, limit=5):
         totals["observed"] = sum(out.get("submissions", {}).get(name + "_" + kind, {}).get("samples", 0)
                                  for kind in OPERATIONS)
     out["largest"] = [item[2] for item in sorted(best, reverse=True)]
+    if lag_change and not any(out[k] for k in ("ambiguous", "malformed", "sequence_breaks", "reported_lost")):
+        for item in out["largest"]:
+            if item["flags"] or item["drop"] or item["lost"]:
+                continue
+            # valid() checked both GPU endpoints. Both intervals use the
+            # same pair of displayed tickets, even on a sparse stream.
+            queue = item["queue"]
+            change = item["gap"] - queue["gpuGap"]
+            queue.update(previous_lag=queue["lag"] - change, lag_change=change)
     return out
 
 
@@ -324,7 +407,8 @@ def explain(out):
     if not out["rows"]:
         yield "No usable display intervals. Frame rate and display stalls are unknown."
     if (any(out.get(k) for k in ("malformed", "ambiguous", "sequence_breaks", "reported_lost",
-                                 "invalid_wait_records", "invalid_build_records"))
+                                 "invalid_wait_records", "invalid_build_records", "invalid_feed_records",
+                                 "invalid_view_records"))
             or out.get("wake_drains", {}).get("reported_lost")):
         yield "Some records are missing, invalid or from separate runs. Inspect the JSON for details."
     names = dict(before_request="before request", request_to_gpu_end="from request to GPU end",
@@ -333,6 +417,17 @@ def explain(out):
         times = ", ".join(f"{ms(v)} {names[k]}" for k, v in event["display_interval"].items())
         suffix = " (partial or dropped observations)" if event["flags"] or event["lost"] else ""
         yield f'  Gap {ms(event["gap"])}{suffix} · {times}'
+        queue = event.get("queue", {})
+        if "lag_change" in queue:
+            yield (f'    GPU end to display {queue["lag"] / 1000:.3f} ms, '
+                   f'{queue["lag_change"] / 1000:+.3f} ms vs the previous display '
+                   f'({queue["previous_lag"] / 1000:.3f} ms).')
+        if "submission" in event:
+            f = event["submission"]
+            yield (f'    Between GPU ends, {f["buffers"]} command buffers ({f["empty"]} zero-length) '
+                   f'covered {ms(event["queue"]["busy"])}. Uncovered time included {ms(f["outside_commit"])} before commit, '
+                   f'{ms(f["inside"] + f["tail"])} inside commit and {ms(f["after_return"])} after return.')
+            yield "    Other GPU work can overlap. A gap here does not imply an idle GPU."
         if "builds" in event:
             data = event["builds"]
             prefix = ("Build scopes were open for at most " if data["coverage_upper_bound"]
@@ -342,6 +437,12 @@ def explain(out):
                    'wait before the request fell outside those scopes.')
             if data["coverage_upper_bound"]:
                 yield "    A scope was still open. The interval may include a delayed observer."
+    for idx, v in sorted(out.get("texture_views", {}).items()):
+        lo, hi = VIEW_BINS[int(idx)]
+        bounds = f"{lo}–{hi}" if hi else f"{lo}+"
+        yield (f'  {v["textures"]} released textures with {bounds} keys each. '
+               f'{v["made"]} of {v["keys"]} registered views materialized, '
+               f'{v["unused"]} unused on textures with at least one created view.')
     if out.get("submissions") or out.get("wakeups") or out.get("queue_retention"):
         yield "Independent wait samples may overlap and cannot be attributed to a specific display gap."
     for name, totals in out.get("queue_retention", {}).items():
@@ -371,13 +472,15 @@ if __name__ == "__main__":
     parser.add_argument("path", nargs="?", default="-", help="Read a local file or stdin (-)")
     parser.add_argument("--limit", type=int, choices=range(1, 21), default=5)
     parser.add_argument("--explain", action="store_true", help="Print a brief timing breakdown")
+    parser.add_argument("--lag-change", action="store_true",
+                        help="Compare GPU end to display with the previous display for clean intervals")
     args = parser.parse_args()
     try:
         if args.path == "-":
-            result = summarize(sys.stdin.buffer, args.limit)
+            result = summarize(sys.stdin.buffer, args.limit, lag_change=args.lag_change)
         else:
             with open(args.path, "rb") as source:
-                result = summarize(source, args.limit)
+                result = summarize(source, args.limit, lag_change=args.lag_change)
     except OSError:
         parser.error("Cannot read the input")
     if args.explain:

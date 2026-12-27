@@ -161,6 +161,8 @@ Four processes each ran 16 measured pairs per direct case after warmup. Savings 
 
 ## Frame delivery and input
 
+When an FPS counter looks fine during a freeze, use the [one-run timing report](../labs/dxmt/Play.md#investigating-pauses). As of 0.24.0 the renderer can time the actual calls that hand commands to Metal. Check the longest displayed interval first. Compare time between GPU completions with the change in the wait for display. A long interval with only a short GPU workload deserves investigation outside that workload.
+
 In a [standalone DX12 scene](../labs/dxmt/README.md#motion-and-input-timing-in-0190) with bursts of CPU and GPU work, **Responsive** had 36 display intervals over 20 ms out of 528. **Smooth** had 3 out of 528. The mean age of the rendered state when shown rose from 29.2 to 32.9 ms. That tradeoff is why the [timing choice](../labs/dxmt/Desk.md#frame-timing-on-grid-76) stays optional.
 
 This test times synthetic motion from sampling to presentation. It excludes controller hardware, network delay and panel response. For play, judge long frames and how quickly controls respond as well as FPS.

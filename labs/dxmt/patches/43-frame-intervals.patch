@@ -43,21 +43,29 @@
  #define WINEMETAL_IMPORT __declspec(dllimport)
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -117,17 +117,403 @@
+@@ -110,24 +110,535 @@
    return STATUS_SUCCESS;
  }
 
++static void h_commit(id<MTLCommandBuffer> cmd);
+ static NTSTATUS
+ _MTLCommandBuffer_commit(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
+-  [(id<MTLCommandBuffer>)params->handle commit];
++  h_commit((id<MTLCommandBuffer>)params->handle);
+   return STATUS_SUCCESS;
+ }
++
 +static uint64_t wake_start(void);
 +static void wake_span(unsigned kind, uint64_t start, uint64_t end, bool failed);
-+
+
  static NTSTATUS
  _MTLCommandBuffer_waitUntilCompleted(void *obj) {
    struct unixcall_generic_obj_noret *params = obj;
 +  uint64_t entry = wake_start();
    [(id<MTLCommandBuffer>)params->handle waitUntilCompleted];
--  return STATUS_SUCCESS;
 +  if (entry) wake_span(3, entry, wake_start(), false);
-+  return STATUS_SUCCESS;
+   return STATUS_SUCCESS;
 +}
 +
 +// Optional numeric timing. No command, resource or thread identities are emitted.
@@ -100,7 +108,15 @@
 +  if (h_builds.creating) h_builds.pso += now - h_mark;
 +  h_mark = now;
 +}
++// Native microseconds. The PE queue serializes commits and publishes
++// each retained command to one ordered completion worker after return.
++struct h_stamp { uint64_t seq, enter, leave; };
++struct h_feed {
++  uint64_t prior, first, enter, leave, start, before, inside, tail, count, empty;
++  bool bad;
++};
 +struct h_frame {
++  struct h_feed feed;
 +  struct h_build builds;
 +  uint64_t ticket, request, shown, caller, gpu_end, busy;
 +  struct h_cpu local, total;
@@ -236,14 +252,47 @@
 +};
 +static struct h_times h_timeslots[H_CAP], h_visible;
 +struct h_gpu {
++  struct h_stamp previous;
++  struct h_feed feed;
 +  uint64_t ticket, end, busy;
 +  unsigned flags, count;
 +  struct WMTTimeRange windows[H_WINDOWS];
 +};
 +static _Thread_local struct h_gpu h_seen;
-+static void h_complete(uint64_t i, uint64_t a, uint64_t b) {
++// Up to the maximum earlier GPU end, earlier commits can still be
++// outstanding. Beyond it, time before entry cannot cover a later submission.
++// Count the part of this call up to the first of GPU start or commit
++// return. Later GPU starts can arrive out of order, but they cannot
++// precede this return. Subtract the union of GPU windows only once.
++static void h_feed_add(struct h_gpu *g, struct h_stamp s, uint64_t a, uint64_t b) {
++  struct h_feed *f = &g->feed;
++  if (!f->count) { f->first = s.enter; f->prior = g->end; }
++  ++f->count;
++  if (a == b) ++f->empty;
++  f->enter = s.enter;
++  f->leave = s.leave;
++  f->start = a;
++  const uint64_t prior_return = g->previous.leave;
++  const bool valid = s.seq && s.enter && s.enter >= prior_return &&
++                     s.leave >= s.enter && s.enter <= a && a <= b && b != UINT64_MAX;
++  if (!valid || !g->end || !prior_return || s.seq != g->previous.seq + 1) f->bad = true;
++  g->previous = s;
++  if (!valid) g->previous.leave = 0; // No tail can be inferred from an invalid stamp.
++  if (f->bad) return;
++  const uint64_t lo = g->end > s.enter ? g->end : s.enter;
++  const uint64_t hi = a < s.leave ? a : s.leave;
++  // A previous commit may return *after* its own GPU end. Split this
++  // trailing part out of time before the next commit, without adding it twice.
++  f->before += lo - g->end;
++  if (prior_return > g->end) f->tail += prior_return - g->end;
++  if (hi > lo) f->inside += hi - lo;
++}
++static void h_complete_timed(uint64_t i, uint64_t a, uint64_t b, struct h_stamp stamp) {
 +  struct h_gpu *g = &h_seen;
 +  if (i && i == g->ticket) return;
++  // status() may be read more than once for a completed non-present buffer.
++  if (stamp.seq && stamp.seq == g->previous.seq) return;
++  h_feed_add(g, stamp, a, b);
 +  if (a && b >= a && b != UINT64_MAX && b > g->end) {
 +    uint64_t now = wake_start();
 +    if (now) wake_span(4, b, now, now < b);
@@ -264,6 +313,7 @@
 +    dst->count = g->count;
 +    memcpy(dst->windows, g->windows, sizeof(g->windows[0]) * g->count);
 +    f->gpu_end = b;
++    f->feed = g->feed;
 +    f->gpu_anchor = a && b >= a && b == g->end && i > g->ticket;
 +    f->flags |= g->flags;
 +    f->got_gpu = true;
@@ -272,6 +322,7 @@
 +  os_unfair_lock_unlock(&h_lock);
 +  if (schedule) h_post();
 +  g->ticket = i;
++  g->feed = (struct h_feed){0};
 +  g->count = 0;
 +  g->busy = g->flags = 0;
 +}
@@ -356,10 +407,22 @@
 +      now->bad == old->bad && pso <= covered && covered <= r->calls)
 +    snprintf(span, sizeof(span), "\nLABBUILD n=%llu req=%llu calls=%llu covered=%llu pso=%llu active0=%llu active1=%llu",
 +            r->curr.ticket,r->curr.request,r->calls,covered,pso,old->active,now->active);
-+  fprintf(stderr, "\nLABHITCH n=%llu req=%llu show=%llu end=%llu gap=%llu calls=%llu "
++  // A separate prefix leaves both legacy rows intact. No guessing
++  // through a missing callback, lost status or discarded present.
++  char feed[384] = {0};
++  const struct h_feed *f = &r->curr.feed;
++  if (!f->bad && f->count && r->curr.busy <= r->gpu_gap && !(r->flags & (H_PARTIAL | H_DROP | H_CLOCK)) && !r->lost &&
++      f->tail <= f->before && f->prior == r->prev.gpu_end &&
++      f->first >= r->prev.request && f->enter >= r->curr.request &&
++      f->before <= r->gpu_gap - r->curr.busy && f->inside <= r->gpu_gap - r->curr.busy - f->before)
++    snprintf(feed, sizeof(feed), "\nLABFEED n=%llu req=%llu end=%llu prior=%llu buffers=%llu empty=%llu "
++             "first=%llu enter=%llu leave=%llu start=%llu before=%llu inside=%llu tail=%llu",
++             r->curr.ticket,r->curr.request,r->curr.gpu_end,f->prior,f->count,f->empty,
++             f->first,f->enter,f->leave,f->start,f->before,f->inside,f->tail);
++  fprintf(stderr, "%s\nLABHITCH n=%llu req=%llu show=%llu end=%llu gap=%llu calls=%llu "
 +          "gpuGap=%llu busy=%llu lag=%llu air=%llu lib=%llu gfx=%llu cs=%llu acq=%llu rest=%llu "
 +          "gfxN=%llu csN=%llu allAir=%llu allLib=%llu allGfx=%llu allCs=%llu allGfxN=%llu allCsN=%llu flags=%u drop=%llu lost=%llu%s\n",
-+          r->curr.ticket,r->curr.request,r->curr.shown,r->curr.gpu_end,r->gap,r->calls,
++          feed,r->curr.ticket,r->curr.request,r->curr.shown,r->curr.gpu_end,r->gap,r->calls,
 +          r->gpu_gap,r->curr.busy,r->lag,s->us[H_AIR],s->us[H_LIB],s->us[H_RENDER],s->us[H_COMPUTE],
 +          s->us[H_ACQ],r->rest,s->render,s->compute,a->us[H_AIR],a->us[H_LIB],a->us[H_RENDER],a->us[H_COMPUTE],
 +          a->render,a->compute,r->flags,r->dropped,r->lost,span);
@@ -406,7 +469,70 @@
 +}
 +// End interval accounting
 +
++// Begin submission stamps
++// Only the first presenting queue is marked. D3D12 serializes native commit
++// under mutex_commit_, retains each of 32 commands through its terminal
++// status reads, and consumes them in order on a single completion worker.
++// A private cookie compares object identity only while that command is live.
++// No retained Objective-C object per stamp. Never stall the queue on a miss.
++enum { H_STAMP_CAP = 64 };
++struct h_packet {
++  uintptr_t cookie;
++  struct h_stamp stamp;
++};
++struct h_stamps {
++  _Atomic(bool) armed;
++  _Atomic(uint64_t) write, read;
++  struct h_packet slot[H_STAMP_CAP];
++};
++static struct h_stamps h_pipe;
++static bool h_stamp_active(void) {
++  return atomic_load_explicit(&h_pipe.armed, memory_order_acquire);
++}
++static void h_stamp_send(uintptr_t cookie, uint64_t enter, uint64_t leave) {
++  const uint64_t n = atomic_load_explicit(&h_pipe.write, memory_order_relaxed);
++  const uint64_t r = atomic_load_explicit(&h_pipe.read, memory_order_acquire);
++  if (!cookie || n == UINT64_MAX || n - r >= H_STAMP_CAP) {
++    atomic_store_explicit(&h_pipe.armed, false, memory_order_release);
++    return;
++  }
++  h_pipe.slot[n % H_STAMP_CAP] = (struct h_packet){cookie,{n + 1,enter,leave}};
++  atomic_store_explicit(&h_pipe.write, n + 1, memory_order_release);
++}
++static struct h_stamp h_stamp_get(uintptr_t cookie, uint64_t ticket) {
++  static _Thread_local struct h_packet last;
++  static _Thread_local uint64_t last_ticket;
++  if (h_stamp_active()) {
++    const uint64_t r = atomic_load_explicit(&h_pipe.read, memory_order_relaxed);
++    const uint64_t w = atomic_load_explicit(&h_pipe.write, memory_order_acquire);
++    // The same address can be reused immediately after retirement. Match
++    // the pending head before checking for duplicate status observations.
++    if (r != w && h_pipe.slot[r % H_STAMP_CAP].cookie == cookie) {
++      last = h_pipe.slot[r % H_STAMP_CAP];
++      last_ticket = ticket;
++      atomic_store_explicit(&h_pipe.read, r + 1, memory_order_release);
++      return last.stamp;
++    }
++    if (last.stamp.seq && last.cookie == cookie && last_ticket == ticket)
++      return last.stamp;
++    // Untagged commands submitted before the first present can retire
++    // after arming. Any later mismatch invalidates just this diagnostic.
++    if (r || ticket)
++      atomic_store_explicit(&h_pipe.armed, false, memory_order_release);
++  }
++  return (struct h_stamp){0};
++}
++// End submission stamps
 +static char h_layer_key, h_queue_key, h_buffer_key;
++static void h_commit(id<MTLCommandBuffer> cmd) {
++  if (!h_stamp_active() || !objc_getAssociatedObject(cmd.commandQueue, &h_queue_key)) {
++    [cmd commit];
++    return;
++  }
++  uint64_t enter = h_us(CACurrentMediaTime());
++  [cmd commit];
++  h_stamp_send((uintptr_t)cmd, enter, h_us(CACurrentMediaTime()));
++}
 +static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
 +  id layer = [drawable respondsToSelector:@selector(layer)] ? [(id<CAMetalDrawable>)drawable layer] : nil;
 +  id queue = cmd.commandQueue;
@@ -416,6 +542,7 @@
 +  if (!h_stop && layer && queue && !h_seq) {
 +    objc_setAssociatedObject(layer,&h_layer_key,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 +    objc_setAssociatedObject(queue,&h_queue_key,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    atomic_store_explicit(&h_pipe.armed, true, memory_order_release);
 +  }
 +  if (!h_stop && !drawable) {
 +    h_lost += h_seq + 2 - h_next;
@@ -425,7 +552,10 @@
 +  } else if (!h_stop && layer && queue && objc_getAssociatedObject(layer,&h_layer_key) &&
 +             objc_getAssociatedObject(queue,&h_queue_key)) {
 +    i = h_reserve(h_us(CACurrentMediaTime()));
-+  } else if (!h_stop) warn = h_stop = true;
++  } else if (!h_stop) {
++    warn = h_stop = true;
++    atomic_store_explicit(&h_pipe.armed, false, memory_order_release);
++  }
 +  os_unfair_lock_unlock(&h_lock);
 +  if (warn) fprintf(stderr,"\nLABHITCH ambiguous=1\n");
 +  if (!i) return;
@@ -436,8 +566,10 @@
 +  if (status < MTLCommandBufferStatusCompleted || !h_on() ||
 +      !objc_getAssociatedObject(cmd.commandQueue,&h_queue_key)) return;
 +  NSNumber *token = objc_getAssociatedObject(cmd,&h_buffer_key);
++  const uint64_t ticket = token.unsignedLongLongValue;
 +  const bool good = status == MTLCommandBufferStatusCompleted;
-+  h_complete(token.unsignedLongLongValue, good ? h_us(cmd.GPUStartTime) : 0, good ? h_us(cmd.GPUEndTime) : 0);
++  h_complete_timed(ticket, good ? h_us(cmd.GPUStartTime) : 0, good ? h_us(cmd.GPUEndTime) : 0,
++             h_stamp_get((uintptr_t)cmd, ticket));
  }
 
  static NTSTATUS
@@ -448,7 +580,7 @@
    return STATUS_SUCCESS;
  }
 
-@@ -348,6 +734,7 @@
+@@ -348,6 +859,7 @@
 
  static NTSTATUS
  _MTLDevice_newLibrary(void *obj) {
@@ -456,7 +588,7 @@
    struct unixcall_mtldevice_newlibrary *params = obj;
    id<MTLDevice> device = (id<MTLDevice>)params->device;
    NSError *err = NULL;
-@@ -358,6 +745,7 @@
+@@ -358,6 +870,7 @@
 
  static NTSTATUS
  _MTLLibrary_newFunction(void *obj) {
@@ -464,7 +596,7 @@
    struct unixcall_generic_obj_uint64_obj_ret *params = obj;
    id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
    NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
-@@ -382,6 +770,7 @@
+@@ -382,6 +895,7 @@
 
  static NTSTATUS
  _MTLDevice_newComputePipelineState(void *obj) {
@@ -472,7 +604,7 @@
    struct unixcall_mtldevice_newcomputepso *params = obj;
    id<MTLDevice> device = (id<MTLDevice>)params->device;
    const struct WMTComputePipelineInfo *info = params->info.ptr;
-@@ -532,6 +921,7 @@
+@@ -532,6 +1046,7 @@
 
  static NTSTATUS
  _MTLDevice_newRenderPipelineState(void *obj) {
@@ -480,7 +612,7 @@
    struct unixcall_mtldevice_newrenderpso *params = obj;
    const struct WMTRenderPipelineInfo *info = params->info.ptr;
    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
-@@ -597,6 +987,7 @@
+@@ -597,6 +1112,7 @@
 
  static NTSTATUS
  _MTLDevice_newMeshRenderPipelineState(void *obj) {
@@ -488,7 +620,7 @@
    struct unixcall_mtldevice_newmeshrenderpso *params = obj;
    const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
    MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
-@@ -1315,7 +1706,8 @@
+@@ -1315,7 +1831,8 @@
  // Presentation is distinct from command completion. The callbacks report
  // aggregate timings only. They never request drawable or texture contents.
  static void
@@ -498,7 +630,7 @@
    static dispatch_once_t once;
    static bool enabled;
    dispatch_once(&once, ^{
-@@ -1344,7 +1736,7 @@
+@@ -1344,7 +1861,7 @@
  static NTSTATUS
  _MTLCommandBuffer_presentDrawable(void *obj) {
    struct unixcall_generic_obj_obj_noret *params = obj;
@@ -507,7 +639,7 @@
    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
    return STATUS_SUCCESS;
  }
-@@ -1352,7 +1744,7 @@
+@@ -1352,7 +1869,7 @@
  static NTSTATUS
  _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
    struct unixcall_generic_obj_obj_double_noret *params = obj;
@@ -516,7 +648,7 @@
    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
                                     afterMinimumDuration:params->arg1];
    return STATUS_SUCCESS;
-@@ -1644,6 +2036,7 @@
+@@ -1644,6 +2161,7 @@
 
  static NTSTATUS
  _MetalLayer_nextDrawable(void *obj) {
@@ -524,7 +656,7 @@
    struct unixcall_generic_obj_obj_ret *params = obj;
    params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
    return STATUS_SUCCESS;
-@@ -1782,6 +2175,7 @@
+@@ -1782,6 +2300,7 @@
 
  static NTSTATUS
  thunk_SM50Initialize(void *args) {
@@ -532,7 +664,7 @@
    struct sm50_initialize_params *params = args;
 
    params->ret =
-@@ -1880,6 +2274,7 @@
+@@ -1880,6 +2399,7 @@
 
  static NTSTATUS
  thunk_SM50Compile(void *args) {
@@ -540,7 +672,7 @@
    struct sm50_compile_params *params = args;
    struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data = params->args;
  #if defined(__x86_64__) && !defined(DXMT_NATIVE)
-@@ -1936,6 +2331,7 @@
+@@ -1936,6 +2456,7 @@
 
  static NTSTATUS
  thunk_SM50CompileTessellationPipelineHull(void *args) {
@@ -548,7 +680,7 @@
    struct sm50_compile_tessellation_pipeline_hull_params *params = args;
 
    params->ret = SM50CompileTessellationPipelineHull(
-@@ -1947,6 +2343,7 @@
+@@ -1947,6 +2468,7 @@
 
  static NTSTATUS
  thunk_SM50CompileTessellationPipelineDomain(void *args) {
@@ -556,7 +688,7 @@
    struct sm50_compile_tessellation_pipeline_domain_params *params = args;
 
    params->ret = SM50CompileTessellationPipelineDomain(
-@@ -1958,6 +2355,7 @@
+@@ -1958,6 +2480,7 @@
 
  static NTSTATUS
  thunk_SM50CompileGeometryPipelineVertex(void *args) {
@@ -564,7 +696,7 @@
    struct sm50_compile_geometry_pipeline_vertex_params *params = args;
 
    params->ret = SM50CompileGeometryPipelineVertex(
-@@ -1969,6 +2367,7 @@
+@@ -1969,6 +2492,7 @@
 
  static NTSTATUS
  thunk_SM50CompileGeometryPipelineGeometry(void *args) {
@@ -572,7 +704,7 @@
    struct sm50_compile_geometry_pipeline_geometry_params *params = args;
 
    params->ret = SM50CompileGeometryPipelineGeometry(
-@@ -2583,6 +2982,7 @@
+@@ -2583,6 +3107,7 @@
 
  static NTSTATUS
  _MTLLibrary_newFunctionWithConstants(void *obj) {
@@ -580,7 +712,7 @@
    struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
    id<MTLLibrary> library = (id<MTLLibrary>)params->library;
    NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
-@@ -2692,10 +3092,13 @@
+@@ -2692,10 +3217,13 @@
    struct unixcall_mtlsharedevent_setevent *params = obj;
    void *nt_event_handle = (shared_event_listener_t)params->event_handle;
    shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
@@ -594,7 +726,7 @@
                   // NOTE: must ensure no more notification comes after listener been destroyed.
                   while (!atomic_load_explicit(&q->runloop_ref, memory_order_acquire)) {
  #if defined(__x86_64__)
-@@ -2704,11 +3107,16 @@
+@@ -2704,11 +3232,16 @@
            __asm__ __volatile__("yield");
  #endif
                   }
@@ -612,7 +744,7 @@
    return STATUS_SUCCESS;
  }
 
-@@ -2965,8 +3373,10 @@
+@@ -2965,8 +3498,10 @@
  static NTSTATUS
  _MTLSharedEvent_waitUntilSignaledValue(void *obj) {
    struct unixcall_mtlsharedevent_waituntilsignaledvalue *params = obj;
@@ -625,7 +757,7 @@
    return STATUS_SUCCESS;
  }
 
-@@ -3045,7 +3455,7 @@
+@@ -3045,7 +3580,7 @@
      if (!layer || layer.maximumDrawableCount != 2 || layer.displaySyncEnabled ||
          layer.presentsWithTransaction || !drawable.texture)
        break;
@@ -634,7 +766,7 @@
      [cmdbuf presentDrawable:drawable atTime:CACurrentMediaTime()];
      params->ret = 1;
      break;
-@@ -3071,6 +3481,7 @@
+@@ -3071,6 +3606,7 @@
 
  static NTSTATUS
  _MTLDevice_newTileRenderPipelineState(void *obj) {
@@ -642,7 +774,7 @@
    struct unixcall_mtldevice_newrenderpso *params = obj;
    const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
    MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
-@@ -3298,6 +3709,7 @@
+@@ -3298,6 +3834,7 @@
 
  static NTSTATUS
  _MTLDevice_newLibraryWithSource(void *obj) {

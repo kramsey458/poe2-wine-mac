@@ -40,6 +40,9 @@ class HitchCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             (folder / "core.inc").write_text("".join(s[1:] for s in body.splitlines(True)))
+            stamps = patch.split("+// Begin submission stamps\n")[1].split("+// End submission stamps")[0]
+            self.assertTrue(all(s.startswith("+") for s in stamps.splitlines()))
+            (folder / "stamps.inc").write_text("".join(s[1:] for s in stamps.splitlines(True)))
             exe = folder / "intervals"
             subprocess.run(["/usr/bin/clang", "-std=c11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra",
                             "-Werror", "-O2", "-I", name, here / "tests" / source,
@@ -47,6 +50,49 @@ class HitchCheck(unittest.TestCase):
             env = {"TEST_LATE": "1"} if late else {}
             result = subprocess.run([exe], capture_output=True, check=True, timeout=10, env=env)
         return parse(result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires the native unfair lock")
+    def test_submission_clock(self):
+        data = self.native_rows("submission.c")
+        self.assertEqual(data["rows"], 6)
+        rows = {r["n"]: r for r in data["largest"]}
+        entry = rows[2]["submission"]
+        self.assertEqual((entry["buffers"], entry["outside_commit"], entry["inside"],
+                          entry["tail"], entry["after_return"]), (4, 11000, 2200, 7000, 2600))
+        self.assertEqual(rows[3]["submission"]["start_minus_return"], -3900)
+        self.assertIn("builds", rows[2])
+        for n in (4, 5, 7):
+            self.assertNotIn("submission", rows[n])
+
+    def test_feed_rows(self):
+        # An invisible previous GPU end can precede or follow request.
+        f = (b"LABFEED n=2 req=30000 end=37000 prior=17000 buffers=2 empty=0 "
+             b"first=18000 enter=31000 leave=32000 start=33000 before=8000 inside=2000 tail=200\n")
+        build = b"LABBUILD n=2 req=30000 calls=20000 covered=3000 pso=2500 active0=1 active1=0\n"
+        item = parse(f, line(), build)["largest"][0]
+        self.assertEqual(item["submission"]["after_return"], 2000)
+        self.assertEqual(item["builds"]["covered"], 3000)
+        for data in ((f,), (f, b"other\n"), (f, f, line())):
+            self.assertEqual(parse(*data)["invalid_feed_records"], 1)
+        for broken in (f.replace(b"n=2", b"n=3"), f.replace(b"prior=17000", b"prior=16000"),
+                       f.replace(b"empty=0", b"empty=2"), f.replace(b"leave=32000", b"leave=29000"),
+                       f.replace(b"first=18000", b"first=9999"), f.replace(b"before=8000", b"before=10001"),
+                       f.replace(b"inside=2000", b"inside=9999"), f.replace(b"tail=200", b"tail=9000"),
+                       f.replace(b"start=33000", b"start=30000"), f.replace(b"buffers=2", b"buffers=1"),
+                       f.replace(b"first=18000", b"first=29000"),
+                       f.replace(b"before=8000", b"before=10000").replace(b"inside=2000", b"inside=3000"),
+                       f.replace(b"tail=200", b"tail=-1"), f[:-1]+b"z"*1500+b"\n"):
+            out = parse(broken, line(), build)
+            self.assertEqual(out["invalid_feed_records"], 1)
+            self.assertNotIn("submission", out["largest"][0])
+            self.assertIn("builds", out["largest"][0])
+        for data in ((f, b"other\n", line()), (f, line(flags=1)), (f, line(lost=1)),
+                     (f, line(), f.replace(b"tail=200", b"tail=201"), line())):
+            self.assertNotIn("submission", parse(*data)["largest"][0])
+        single = (b"LABFEED n=2 req=30000 end=37000 prior=17000 buffers=1 empty=0 "
+                  b"first=30000 enter=30000 leave=39000 start=31000 before=13000 inside=1000 tail=0\n")
+        self.assertEqual(parse(single, line(busy=6000))["largest"][0]["submission"]["start_minus_return"], -8000)
+        self.assertNotIn("submission", parse(single, line(busy=5000))["largest"][0])
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires the native unfair lock")
     def test_late_writer(self):
@@ -112,6 +158,53 @@ class HitchCheck(unittest.TestCase):
             self.assertEqual(sum(pieces.values()), event["gap"])
             self.assertTrue(all(n >= 0 for n in pieces.values()))
             self.assertEqual("after_request_unknown" in pieces, bool(event["flags"] & 1))
+
+    def test_lag_change(self):
+        # The previous display for each sparse row is absent from the stream.
+        # GPU end can even precede that display. Use unclipped lags.
+        data = line() + line(120, 100000, 25000, show=127226, lag=20226, gpuGap=26377)
+        data += line(200, 200000, 25000, show=235957, lag=28957, gpuGap=12128)
+        out = hitches.summarize(io.BytesIO(data), lag_change=True)
+        text = "\n".join(hitches.explain(out))
+        self.assertIn("-1.377 ms", text)
+        self.assertIn("+12.872 ms", text)
+        for event, previous, change in zip(out["largest"], (21603, 16085, 3000), (-1377, 12872, 0)):
+            queue = event["queue"]
+            self.assertEqual(queue.pop("previous_lag"), previous)
+            self.assertEqual(queue.pop("lag_change"), change)
+        self.assertEqual(out, parse(data))
+        self.assertIn("-0.001 ms", "\n".join(hitches.explain(
+            hitches.summarize(io.BytesIO(line(gpuGap=20001)), lag_change=True))))
+
+    def test_lag_change_requires_trusted_endpoints(self):
+        for raw in (line(flags=1, end=0, gpuGap=0, lag=0), line(flags=2), line(flags=16),
+                    line(4, flags=4, drop=1), line(lost=1), line() + line(flags=8),
+                    line() + line(gpuGap=16999), line() + line(lag=3001),
+                    line() + b"LABHITCH ambiguous=1\n", line() + line(2, 50000),
+                    line() + line(gpuGap=20001), line() + line(3, 50000, gpuGap=20001)):
+            with self.subTest(raw=raw):
+                out = hitches.summarize(io.BytesIO(raw), lag_change=True)
+                self.assertEqual(out, parse(raw))
+                self.assertNotIn("previous display", "\n".join(hitches.explain(out)))
+        pair = line() + line(3, 50000, gap=20000, end=56000, lag=4000, gpuGap=19000)
+        event = hitches.summarize(io.BytesIO(pair), lag_change=True)["largest"][1]
+        self.assertEqual(event["queue"]["lag_change"], 1000)
+
+    def test_texture_lifetimes(self):
+        v = b"LABVIEWS bin=1 textures=7 keys=175 made=92 unused=83\n"
+        sparse = b"LABVIEWS bin=3 textures=12 keys=52236 made=26142 unused=26094\n"
+        out = parse(b"info:  " + v, line(), v, sparse)
+        self.assertEqual(out["texture_views"]["1"], dict(reports=2, textures=14, keys=350, made=184, unused=166))
+        self.assertEqual(out["texture_views"]["3"]["unused"], 26094)
+        self.assertIn("513+ keys", "\n".join(hitches.explain(out)))
+        self.assertNotIn("texture_views", out["largest"][0])
+        for bad in (v.replace(b"bin=1", b"bin=4"), v.replace(b"bin=1", b"bin=0"),
+                    v.replace(b"bin=1", b"bin=2"), v.replace(b"unused=83", b"unused=84"),
+                    v.replace(b"made=92", b"made=0"), v.replace(b"keys=175", b"keys=18446744073709551616"),
+                    v[:-1], v[:-1]+b" "*3000+v):
+            out = parse(bad)
+            self.assertEqual(out["invalid_view_records"], 1)
+            self.assertNotIn("texture_views", out)
 
     def test_sparse_intervals(self):
         out = parse(line(), line(120, 1800000, 100000), line(330, 6000000, 100000), limit=2)
