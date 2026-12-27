@@ -11,6 +11,14 @@ import Foundation
         }
 
         let clean = resolve()
+        precondition(clean.dxmtExperiments(grid: true, supportsTuning: true).isEmpty)
+        for k in [LaunchOptions.reuseStagesKey, LaunchOptions.stableDetailKey, LaunchOptions.smoothTimingKey] {
+            prefs.set(true, forKey: k)
+        }
+        let reuse = ["DXMT_LAB_STAGE_CACHE": "reuse"]
+        let quality = ["DXMT_LAB_STAGE_CACHE": "reuse", "DXMT_LAB_STABLE": "1"]
+        precondition(resolve().dxmtExperiments(grid: true, supportsTuning: true) == quality)
+        precondition(resolve().dxmtExperiments(grid: true, supportsTuning: false).isEmpty)
         precondition(!clean.inputPacing && !resolve(["--queue-2"]).inputPacing)
         prefs.set(true, forKey: LaunchOptions.inputPacingKey)
         precondition(!resolve().inputPacing && resolve(["--queue-2"]).inputPacing)
@@ -22,11 +30,19 @@ import Foundation
             prefs.set(true, forKey: k)
         }
         let saved = resolve()
+        precondition(saved.dxmtExperiments(grid: true, supportsTuning: true) ==
+                     ["DXMT_LAB_INPUT_PACING": "1", "DXMT_LAB_DIRECT_PRESENT": "adaptive",
+                      "DXMT_LAB_STAGE_CACHE": "reuse", "DXMT_LAB_STABLE": "1"])
+        precondition(saved.dxmtExperiments(grid: false, supportsTuning: true) == reuse)
+        precondition(saved.dxmtExperiments(grid: true, supportsTuning: false) == ["DXMT_LAB_INPUT_PACING": "1"])
+        precondition(saved.dxmtExperiments(grid: false, supportsTuning: false).isEmpty)
+        precondition(resolve(["--standard-queue"]).dxmtExperiments(grid: true, supportsTuning: true) == quality)
         precondition(saved.inputPacing && saved.gameSpace && saved.twoSlots && !saved.useMetal4(supported: true, systemVersion: 27))
         let once = resolve(["--windowed", "--standard-queue", "--metal4", "--trace"])
         precondition(!once.inputPacing && !once.gameSpace && !once.twoSlots && once.trace && once.useMetal4(supported: true, systemVersion: 27))
         for safe in [resolve(["--game-space", "--queue-2", "--metal4"], shift: true),
                      resolve(["--compatibility", "--metal4", "--trace"])] {
+            precondition(safe.dxmtExperiments(grid: true, supportsTuning: true).isEmpty)
             precondition(!safe.inputPacing && safe.conservative && !safe.gameSpace && !safe.twoSlots && !safe.useMetal4(supported: true, systemVersion: 27))
         }
         precondition(!resolve().trace && resolve().gameSpace && resolve().twoSlots && resolve().metal3)
@@ -34,6 +50,7 @@ import Foundation
         precondition(!LaunchOptions.accepts(["--standard-queue", "--queue-2"]))
         precondition(!LaunchOptions.accepts(["--unknown"]))
         prefs.set(false, forKey: LaunchOptions.inputPacingKey)
+        precondition(resolve().dxmtExperiments(grid: true, supportsTuning: true) == quality)
         precondition(!resolve().inputPacing && resolve().twoSlots)
         print("Backend, queue, input pacing, display, trace and one-launch overrides passed.")
     }

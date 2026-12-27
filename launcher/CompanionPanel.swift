@@ -21,7 +21,7 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMen
 
     enum Renderer { case apple, dxmt, dxmtGrid }
 
-    func installMenu(renderer: Renderer = .apple) {
+    func installMenu(renderer: Renderer = .apple, supportsTuning: Bool = false) {
         guard item == nil else { return }
         let icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let button = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: title)
@@ -34,8 +34,8 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMen
         menu.addItem(withTitle: "Open logs", action: #selector(logs), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(.sectionHeader(title: "Next game launch"))
-        func option(_ name: String, key: String, tip: String) {
-            let entry = menu.addItem(withTitle: name, action: #selector(toggleOption(_:)), keyEquivalent: "")
+        func option(_ name: String, key: String, tip: String, in destination: NSMenu? = nil) {
+            let entry = (destination ?? menu).addItem(withTitle: name, action: #selector(toggleOption(_:)), keyEquivalent: "")
             entry.target = self
             entry.representedObject = key
             entry.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
@@ -48,6 +48,19 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMen
         if renderer == .dxmtGrid {
             option("Reduce Input Delay (Experimental)", key: LaunchOptions.inputPacingKey,
                    tip: "Requires Shorter Metal Queue. Wait briefly before the game starts another frame. Turn off if motion feels uneven.")
+        }
+        if renderer != .apple && supportsTuning {
+            let experiments = NSMenu()
+            let parent = menu.addItem(withTitle: "DXMT Experiments", action: nil, keyEquivalent: "")
+            parent.submenu = experiments
+            option("Reuse Compiled Shaders", key: LaunchOptions.reuseStagesKey,
+                   tip: "Reuse matching vertex and pixel functions during this session. New combinations may cost more to compile.", in: experiments)
+            if renderer == .dxmtGrid {
+                option("Steadier Fine Detail", key: LaunchOptions.stableDetailKey,
+                       tip: "Reduce shimmer along fine edges. Some details can look softer.", in: experiments)
+                option("Smooth Frame Timing", key: LaunchOptions.smoothTimingKey,
+                       tip: "Requires Shorter Metal Queue and Reduce Input Delay. Align presentation to the display. Input may feel older.", in: experiments)
+            }
         }
         if renderer == .apple && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 {
             option("Use Metal 3 for DX12", key: LaunchOptions.metal3Key,
@@ -68,11 +81,13 @@ final class CompanionControls: NSObject, NSWindowDelegate, NSMenuDelegate, NSMen
     }
 
     func validateMenuItem(_ entry: NSMenuItem) -> Bool {
-        guard entry.representedObject as? String == LaunchOptions.inputPacingKey else { return true }
+        guard let key = entry.representedObject as? String,
+              key == LaunchOptions.inputPacingKey || key == LaunchOptions.smoothTimingKey else { return true }
         let prefs = UserDefaults.standard
-        let shortQueue = prefs.bool(forKey: LaunchOptions.lowLatencyKey)
-        entry.state = shortQueue && prefs.bool(forKey: LaunchOptions.inputPacingKey) ? .on : .off
-        return shortQueue
+        let available = prefs.bool(forKey: LaunchOptions.lowLatencyKey) &&
+            (key == LaunchOptions.inputPacingKey || prefs.bool(forKey: LaunchOptions.inputPacingKey))
+        entry.state = available && prefs.bool(forKey: key) ? .on : .off
+        return available
     }
 
     @objc private func toggleOption(_ sender: NSMenuItem) {

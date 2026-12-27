@@ -5,6 +5,9 @@ struct LaunchOptions {
     static let gameSpaceKey = "RequestGameSpace"
     static let lowLatencyKey = "ShorterMetalQueue"
     static let inputPacingKey = "DXMTInputPacing"
+    static let smoothTimingKey = "DXMTAdaptivePresentation"
+    static let stableDetailKey = "DXMTStableDetail"
+    static let reuseStagesKey = "DXMTReuseStages"
     static let metal3Key = "UseMetal3"
     static let recordTimingsKey = "RecordFrameTimings"
 
@@ -19,6 +22,7 @@ struct LaunchOptions {
     }
 
     let trace, conservative, gameSpace, twoSlots, inputPacing, metal3: Bool
+    private let reuseStages, stableDetail, smoothTiming: Bool
 
     init(_ flags: Set<String>, shift: Bool, defaults: UserDefaults = .standard) {
         conservative = shift || flags.contains("--compatibility")
@@ -28,8 +32,22 @@ struct LaunchOptions {
         twoSlots = !conservative && !flags.contains("--standard-queue") &&
             (flags.contains("--queue-2") || defaults.bool(forKey: Self.lowLatencyKey))
         inputPacing = twoSlots && defaults.bool(forKey: Self.inputPacingKey)
+        smoothTiming = inputPacing && defaults.bool(forKey: Self.smoothTimingKey)
+        stableDetail = !conservative && defaults.bool(forKey: Self.stableDetailKey)
+        reuseStages = !conservative && defaults.bool(forKey: Self.reuseStagesKey)
         metal3 = conservative || flags.contains("--metal3") ||
             (!flags.contains("--metal4") && defaults.bool(forKey: Self.metal3Key))
+    }
+
+    /// Apply only to the DX12 game. Never pass these switches to the prefix or helper apps.
+    func dxmtExperiments(grid: Bool, supportsTuning: Bool) -> [String: String] {
+        var result: [String: String] = [:]
+        if grid && inputPacing { result["DXMT_LAB_INPUT_PACING"] = "1" }
+        guard supportsTuning else { return result }
+        if reuseStages { result["DXMT_LAB_STAGE_CACHE"] = "reuse" }
+        if grid && stableDetail { result["DXMT_LAB_STABLE"] = "1" }
+        if grid && smoothTiming { result["DXMT_LAB_DIRECT_PRESENT"] = "adaptive" }
+        return result
     }
 
     func useMetal4(supported: Bool, systemVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> Bool {
