@@ -87,6 +87,21 @@ class Recipe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, read_tickets="1")
 
+    def test_batches_do_not_leak_into_probes_or_the_environment(self):
+        key, other = "POE_WINE_READY_BATCHES", "POE_WINE_READ_TICKETS"
+        with patch.dict(os.environ, {key: "1", other: "1"}):
+            for grid in (False, True):
+                base = play.environment(Path("trial"), "tester", grid, game=True)
+                self.assertNotIn(key, base)
+                trial = play.environment(Path("trial"), "tester", grid, game=True, ready_batches=True)
+                self.assertEqual(trial.pop(key), "1")
+                self.assertNotIn(other, trial)
+                self.assertEqual(trial, base)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, ready_batches=True)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, game=True, ready_batches=1)
+
     def test_hitches_are_opt_in_and_game_only(self):
         key = "DXMT_LAB_HITCHES"
         with patch.dict(os.environ, {key: "all"}):
@@ -172,7 +187,7 @@ class Recipe(unittest.TestCase):
         self.assertTrue({"present_lead.hpp", "llvm.py", "wine-grid.patch", "poe2.patch",
                          "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
                          "display-readers.patch", "frame-queue.patch", "activation.patch", "query-tail.patch",
-                         "read-tickets.patch",
+                         "read-tickets.patch", "ready-batches.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
@@ -264,6 +279,8 @@ class Lifecycle(unittest.TestCase):
         if game:
             overrides += ";nvapi64,nvngx,d3d11,d3d10core=d"
         self.assertEqual(env["WINEDLLOVERRIDES"], overrides)
+        self.assertEqual(env.get("POE_WINE_READY_BATCHES"),
+                         "1" if game and getattr(self.args, "ready_batches", False) else None)
         self.assertEqual(env.get("POE_WINE_READ_TICKETS"),
                          "1" if game and getattr(self.args, "read_tickets", False) else None)
         grid_game = game and self.args.grid_76
@@ -321,9 +338,23 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new grid Wine"):
             play.launch(self.args, ACCOUNT)
 
+    def test_previous_ticket_build_still_runs_without_batches(self):
+        r = play.receipt
+        write(self.args.engine / r.NAME, json.dumps(r.grid_manifest(self.args.engine, r.TICKET_GRID_TREE)))
+        self.assemble()
+        play.prepare(self.args, ACCOUNT)
+        self.args.action = "check"
+        self.args.read_tickets = True
+        play.launch(self.args, ACCOUNT)
+        self.args.ready_batches = True
+        with self.assertRaisesRegex(ValueError, "Completion batches require"):
+            play.launch(self.args, ACCOUNT)
+        self.assertNotIn("play", self.events)
+
     def test_opt_in_tickets_reach_only_the_client(self):
         self.assemble()
         self.args.read_tickets = True
+        self.args.ready_batches = True
         self.args.grid_76 = False
         play.prepare(self.args, ACCOUNT)
         self.args.action = "play"
