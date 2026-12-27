@@ -52,6 +52,27 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 play.compiler_prefix(fake)
 
+    def test_timing_belongs_to_the_scaled_game_only(self):
+        root = Path("trial")
+        cpu, direct = "DXMT_LAB_INPUT_PACING", "DXMT_LAB_DIRECT_PRESENT"
+        with patch.dict(os.environ, {cpu: "1", direct: "adaptive"}):
+            for scaled in (True, False):
+                for game in (True, False):
+                    env = play.environment(root, "tester", scaled, game=game)
+                    self.assertFalse({cpu, direct} & env.keys())
+                    for name in ("responsive", "smooth"):
+                        if scaled and game:
+                            mode = play.environment(root, "tester", scaled, game=True, timing=name)
+                            self.assertEqual(mode.pop(cpu), "1")
+                            if name == "smooth":
+                                self.assertEqual(mode.pop(direct), "adaptive")
+                            self.assertEqual(env, mode)
+                        else:
+                            with self.assertRaises(ValueError):
+                                play.environment(root, "tester", scaled, game=game, timing=name)
+        with self.assertRaises(ValueError):
+            play.environment(root, "tester", True, game=True, timing="off-menu")
+
     def test_source_inputs(self):
         with patch.object(play.probe, "digest", wraps=play.probe.digest) as observe:
             play.recipe()
@@ -60,7 +81,7 @@ class Recipe(unittest.TestCase):
                          "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
                          "display-readers.patch", "frame-queue.patch", "activation.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
-                         "companion.c", "37-input-pacing.patch"} <= names)
+                         "companion.c", "37-input-pacing.patch", "38-direct-present.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

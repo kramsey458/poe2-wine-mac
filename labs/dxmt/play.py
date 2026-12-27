@@ -198,7 +198,9 @@ def display_ok():
         cg.CGDisplayModeRelease(mode)
 
 
-def environment(root, account, scaled, *, game=False):
+def environment(root, account, scaled, *, game=False, timing="standard"):
+    require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
+    require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
     home, prefix, engine = root / "Home", root / "Prefix", root / "Wine"
     env = dict(USER=account, LOGNAME=account, LANG="en_US.UTF-8", HOME=str(home),
                CFFIXED_USER_HOME=str(home), TMPDIR=str(home / "Temp") + "/",
@@ -219,6 +221,10 @@ def environment(root, account, scaled, *, game=False):
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
             env.update(POE_WINE_TWO="1", DXMT_LAB_DISTRIBUTE="wide")
+            if timing in ("responsive", "smooth"):
+                env["DXMT_LAB_INPUT_PACING"] = "1"
+            if timing == "smooth":
+                env["DXMT_LAB_DIRECT_PRESENT"] = "adaptive"
             for option in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                            "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
                 env["DXMT_LAB_" + option] = "1"
@@ -339,10 +345,11 @@ def launch(args, account):
         require(mode in ("76/47\n", "retina\n"), "Unknown display selection.")
         if mode == "76/47\n":
             display_ok()
+        timing = getattr(args, "timing", "standard")
+        env = environment(root, account, mode == "76/47\n", game=True, timing=timing)
         if args.action == "check":
-            print("Verified the local lab runtime and staged client layout. No launch.")
+            print(f"Verified the local lab runtime and staged client layout. Timing {timing}. No launch.")
             return
-        env = environment(root, account, mode == "76/47\n", game=True)
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
         log = root / "Logs/Game.log"
@@ -370,6 +377,9 @@ def main():
         else:
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
+        if action in ("play", "check"):
+            p.add_argument("--timing", choices=("standard", "responsive", "smooth"), default="standard",
+                           help="Optional grid 76 frame delivery policy")
         if action == "prepare":
             p.add_argument("--build", type=Path, required=True, help="Output of this script's build step")
             p.add_argument("--game", type=Path, required=True, help="Your standalone Windows x64 game directory")

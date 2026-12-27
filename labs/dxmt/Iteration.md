@@ -29,7 +29,10 @@ dxmt_build() {
 }
 dxmt_build --output "$RUN/base"
 python3 -IB labs/dxmt/quick.py --tree "$RUN/cache/driver/experiment"
+python3 -ISB labs/dxmt/tests/DirectCheck.py "$RUN/cache/driver/experiment"
 ```
+
+The last check exercises the DX12 presentation code with a fake clock and a mock Metal bridge. It covers absent, previous and matching bridge versions, including the rule that a frame can be submitted only once. Use a prepared tree from the same source revision.
 
 For each edit, supply a fresh output path and the **complete** list of local patches for that variant, in order. Only build source and patches you trust. Each experiment starts from the pinned, patched baseline. Omitting a patch reverses its changes.
 

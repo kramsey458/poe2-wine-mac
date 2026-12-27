@@ -70,13 +70,18 @@ def encode(slots):
     return (json.dumps(slots, sort_keys=True) + "\n").encode("ascii")
 
 
-def read(path):
-    if not os.path.lexists(path):
-        return []
+def load_record(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
         private(f.fileno())
         raw = f.read(16385)
     need(len(raw) <= 16384, "Oversized approval record.")
+    return raw
+
+
+def read(path):
+    if not os.path.lexists(path):
+        return []
+    raw = load_record(path)
     slots = json.loads(raw)
     need(type(slots) is list and 1 <= len(slots) <= 2 and encode(slots) == raw,
          "Invalid lab approval record.")
@@ -118,10 +123,30 @@ def call(action, *args):
     return found[0]
 
 
-def verify_or_play(item, start=False):
+TIMING = ("standard", "responsive", "smooth")
+
+
+def timing_file(folder, item):
+    # Bind to both the approved profile path and the exact driver stamp.
+    return folder / ("timing-" + hashlib.sha256(encode(item)).hexdigest() + ".json")
+
+
+def selected_timing(path):
+    if not os.path.lexists(path):
+        return "standard"
+    raw = load_record(path)
+    for mode in TIMING:
+        if raw == encode(mode):
+            return mode
+    raise ValueError("Unknown frame timing. Choose Timing to reset it.")
+
+
+def verify_or_play(item, start=False, timing="standard"):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
-    call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"])
+    need(timing in TIMING, "Choose a listed frame timing.")
+    extra = [] if timing == "standard" else ["--timing", timing]
+    call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"], *extra)
 
 
 
@@ -224,12 +249,19 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "check"):
+        if args.action in ("start", "check", "timing"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
             need(slots, "No profile for this recipe. Choose Refresh to reuse a previous build, Build or Use.")
-            return verify_or_play(slots[0], args.action == "start")
+            pref = timing_file(folder, slots[0])
+            if args.action == "timing":
+                verify_or_play(slots[0], timing=args.mode)
+                save(pref, args.mode)
+                durable(folder)
+                print("Saved frame timing for this renderer and profile.", args.mode.capitalize())
+                return
+            return verify_or_play(slots[0], args.action == "start", selected_timing(pref))
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -294,7 +326,7 @@ def choose_inputs():
 
 def menu():
     print("DXMT source lab   •   separate from the installed launcher")
-    print("S  Start     C  Check     R  Refresh renderer in place")
+    print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
@@ -302,6 +334,15 @@ def menu():
     choice = input("Choose a letter or press Return to cancel  ").strip().lower()
     if not choice:
         raise SystemExit(0)
+    if choice == "t":
+        print("1  Standard     Original timing, default on every new build")
+        print("2  Responsive   Reduce how far ahead the CPU runs on grid 76")
+        print("3  Smooth       Prefer even motion on grid 76, with some extra delay")
+        number = input("Choose 1, 2 or 3, or press Return to cancel  ").strip()
+        if not number:
+            raise SystemExit(0)
+        need(number in ("1", "2", "3"), "Choose one of the listed numbers.")
+        return argparse.Namespace(action="timing", mode=TIMING[int(number)-1])
     if choice == "r":
         print("Refresh keeps the current game and profile. Close the client and patcher first.")
         return argparse.Namespace(action="refresh", inputs=choose_inputs())
@@ -343,6 +384,8 @@ def main():
     refresh.add_argument("--inputs", type=Path, required=True)
     for name in ("check", "start", "previous", "restore", "original", "recover"):
         actions.add_parser(name)
+    timing = actions.add_parser("timing", allow_abbrev=False, help="Save the current profile's frame timing")
+    timing.add_argument("mode", choices=TIMING)
     use = actions.add_parser("use", allow_abbrev=False)
     use.add_argument("--profile", type=Path, required=True)
     use.add_argument("--source-sha256", required=True)

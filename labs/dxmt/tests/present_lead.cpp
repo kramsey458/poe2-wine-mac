@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Include the release code, replacing only time and OS scheduling.
 #include "../present_lead.hpp"
+#ifdef NDEBUG
+#error "Pacing tests require assertions"
+#endif
 #include <cassert>
 #include <cstdio>
 #include <functional>
@@ -8,7 +11,7 @@
 
 struct FakeTimer {
   static inline int64_t time;
-  static inline unsigned waits, limit, pads, notices;
+  static inline unsigned waits, limit, first, pads, notices;
   static inline bool busy, held;
   static inline std::function<void()> wake;
   static int64_t now() { return time; }
@@ -24,9 +27,10 @@ struct FakeTimer {
   struct Condition {
     void notify_one() { assert(!held); ++notices; }
     std::cv_status wait_for(std::unique_lock<Mutex>& lock, std::chrono::milliseconds timeout) {
-      assert(lock.owns_lock() && ++waits == 1);
+      assert(lock.owns_lock() && ++waits <= 2);
       limit = unsigned(timeout.count());
-      assert(limit > 0 && limit <= 5);
+      if (waits == 1) first = limit;
+      assert(limit > 0 && limit <= 7);
       lock.unlock();
       if (wake) wake();
       else time += limit * 1000;
@@ -43,7 +47,7 @@ struct Test : FakeTimer {
   unsigned id = 350;
 
   Test(int step = 10000, int cpu = 5000, unsigned skipped = 0) {
-    waits = notices = pads = limit = 0;
+    waits = notices = pads = first = limit = 0;
     busy = held = false;
     wake = {};
     // Warm the CPU estimator and the completion estimator independently.
@@ -62,10 +66,12 @@ struct Test : FakeTimer {
     lead->complete(ticket, valid ? gpu + offset : 0);
   }
 
-  void present(int elapsed = 5000) {
+  void present(int elapsed = 5000, bool timed_pair = false) {
     time = host + elapsed;
     const auto sample = Lead::begin(lead, id);
-    lead->finish(sample);
+    assert(!sample.direct_requested && !sample.direct_used);
+    lead->finish(sample, timed_pair);
+    assert(timed_pair || (waits <= 1 && limit <= 5));
     assert(!held && time >= host + elapsed);
   }
 };
@@ -146,5 +152,62 @@ int main() {
     entry = {};
     assert(observer.expired());
   }
-  std::puts("PASS 11 pacing cases");
+  {
+    Test t(11000);
+    t.present(5000, false);
+    assert(t.waits == 1 && t.limit == 5 && !t.pads);
+  }
+  {
+    Test t(11000);
+    t.present(5000, true);
+    assert(t.waits == 1 && t.limit == 7 && !t.pads);
+    t.complete(t.id - 1, 12000);
+    ++t.id;
+    t.waits = 0;
+    t.present(17000, true);
+    assert(!t.waits && !t.pads); // Overdue first timeout cools down.
+  }
+  for (int extra : {0, 1}) {
+    Test t(11000);
+    t.wake = [&] {
+      if (t.waits == 1) t.complete(t.id - 1, 11790 + extra);
+      else t.complete(t.id, 11800);
+    };
+    t.present(5000, true);
+    // Original 13,000 deadline leaves 1,210 or 1,209 us, even after a new completion.
+    assert(t.first == 7 && t.waits == 2u - extra && t.notices == t.waits && !t.pads);
+    assert(t.limit == (extra ? 7u : 1u));
+  }
+  for (int extra : {0, 1}) {
+    Test t(11000);
+    t.wake = [&] {
+      if (t.waits == 1) t.complete(t.id - 1, 11000);
+      else t.time = Test::host + 13250 + extra;
+    };
+    t.present(5000, true);
+    assert(t.waits == 2 && t.limit == 1 && !t.pads);
+    t.complete(t.id++, 21100);
+    t.wake = {};
+    t.waits = 0;
+    t.present(21101, true);
+    assert(t.waits == 1u - extra && !t.pads); // Only >250 us late triggers cooldown.
+  }
+  {
+    Test t(11000);
+    t.wake = [&] { t.time += 100; };
+    t.present(5000, true);
+    assert(t.waits == 1 && !t.pads && t.time == Test::host + 5100);
+  }
+  {
+    Test t(11000);
+    t.wake = [&] { t.complete(t.id - 1, 11000, false); };
+    t.present(5000, true);
+    assert(t.waits == 1 && !t.pads);
+  }
+  for (int extra : {0, 1}) {
+    Test t(11000);
+    t.present(8249 + extra, true);
+    assert(t.waits == 1u - extra && !t.pads); // Preserve CPU headroom.
+  }
+  std::puts("PASS 21 pacing cases");
 }

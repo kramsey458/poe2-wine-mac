@@ -153,6 +153,8 @@ The [DXMT graphics lab](labs/dxmt/README.md) translates DirectX 12 to Metal usin
 
 **For developers trying the client**, [prepare the inputs](labs/dxmt/Inputs.md) and open **labs → dxmt → DXMT.command**. Choose **I** to check the folder, then **B** to build from it and import your own installed standalone x64 client. After setup, double-click **Start DXMT.command**. Choose **R** in the menu to [refresh the renderer](labs/dxmt/Desk.md#refresh-without-importing-the-game-again) without importing the game again. The [Finder guide](labs/dxmt/Desk.md) explains the menu and [display options](labs/dxmt/Grid.md).
 
+For uneven motion or delayed controls on grid 76, use [T · Timing](labs/dxmt/Desk.md#frame-timing-on-grid-76). Try Responsive for fresher input or Smooth for more regular frame delivery. Both are optional.
+
 This is a separate Wine profile. The first client trial reached character selection, then stalled while loading the area. We have no gameplay FPS result for this standalone launcher. The earlier DXMT measurements above came from a different experimental setup. The standard app remains available.
 
 ## Inputs and license

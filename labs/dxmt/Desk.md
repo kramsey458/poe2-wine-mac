@@ -20,6 +20,20 @@ Double-click **DXMT.command** in Finder. It opens a Terminal menu. Press a lette
 
 Build and Use never start the game. A check validates the local runtime and client layout. It cannot establish game compatibility. The profile contains its own installation and settings. This lab covers x64 imports and DX12. Keep personal scripts, helpers and credentials out of build inputs.
 
+## Frame timing on grid 76
+
+With a verified grid 76 profile, open **DXMT.command**, press **T** and pick a number. This checks the selection without opening the game. **Start DXMT.command** remembers it for that profile and exact renderer build. Press **C** to check what will run.
+
+| Pick | When to use it | What changes |
+| --- | --- | --- |
+| 1 · Standard | Start here. Also works on ordinary Retina profiles. | Keeps the original frame timing. |
+| 2 · Responsive | Try this first if controls feel delayed. | Lets the CPU start a little later when the GPU consistently has work queued. |
+| 3 · Smooth | Try this if motion hitches while the frame counter looks healthy. | Asks Metal to present on a display tick. Frames can arrive more evenly while carrying slightly older input. |
+
+Select **1** to undo the change. A fresh build starts in Standard. Restoring a previously selected renderer also restores its timing preference for this profile. Changing timing keeps the same profile, render resolution, shaders and game files. The normal launcher is separate.
+
+The command-line equivalent of choosing **2** is `python3 -IB labs/dxmt/desk.py timing responsive`. Other choices are `smooth` and `standard`. The optional modes need a verified grid 76 profile. The checker refuses to apply them to ordinary Retina profiles.
+
 ## Refresh without importing the game again
 
 **R · Refresh renderer** is for an existing profile. Close the game and patcher. Choose the prepared **DXMTInputs** folder. The menu builds and tests a driver separately and then replaces only the DX12 modules in the same Wine installation. Your game files, registry, display selection and documents stay in place. A refresh does not open the game. Use **Start DXMT.command** when you want to play.

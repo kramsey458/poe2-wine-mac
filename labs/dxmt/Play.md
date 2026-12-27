@@ -45,6 +45,8 @@ For the optional [76/47 display experiment](Grid.md), add `--grid-76` to **prepa
 
 Check verifies the stamped key Wine files, DXMT modules, prefix DLLs, mappings and client layout without launching Wine. Play repeats those checks, waits for this profile to be idle and keeps the lock through the Wine server wait. Keep the terminal open. If a handoff fails, close this client's processes normally before retrying. A failed preparation leaves its private directory for inspection. Use a new directory for another attempt. The launcher does not force-stop processes, change the original client or provide an automatic update or rollback path. Back up any valuable changes in the trial profile before removing it.
 
+For a grid 76 profile, add `--timing responsive` or `--timing smooth` to a single `play.py check` or `play.py play` command. The flag applies to that invocation only. Omit it to keep the original behavior. See [frame timing](Desk.md#frame-timing-on-grid-76) for the persistent Finder preference.
+
 ## Offline checks
 
 ```sh

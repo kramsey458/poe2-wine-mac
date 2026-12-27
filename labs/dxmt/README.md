@@ -4,6 +4,16 @@ This is an independent source experiment on Apple silicon. The driver takes Dire
 
 For the optional 0.14.0 Wine display grid, matching companion driver and single-pass presentation filter, see [Display reconstruction](Grid.md).
 
+## Motion and input timing in 0.19.0
+
+Try **T · Timing** in [the Finder menu](Desk.md#frame-timing-on-grid-76) after refreshing a grid 76 profile. **Standard** keeps the original behavior. **Responsive** limits CPU lead when there is headroom. **Smooth** asks Metal to schedule each eligible frame with the current host timestamp and adjusts the CPU wait after Metal accepts the request.
+
+On one M5 Pro, an instrumented DX12 test scene alternating steady motion with CPU and GPU stalls recorded **36 intervals over 20 ms with Responsive and 3 with Smooth**, out of 528 intervals per mode. Mean age of the rendered state at presentation increased from 29.2 to 32.9 ms. That measures the time from sampling synthetic motion to Metal reporting a displayed frame. It excludes physical input, display response and network delay. These are standalone measurements. There is no new gameplay frame-rate claim.
+
+The comparison used 2,460 submissions at 2432 × 1368 reconstructed to 3008 × 1692. Each mode appeared twice in a mirrored sequence of four variants. The first 35 frames of each 300-frame block and a partial final block were excluded. No frames dropped in the scored blocks. The test scene requested two drawable slots explicitly. The game uses the existing Wine display policy.
+
+The optional path requires DX12 grid 76, an unsynchronized two-drawable Metal layer, an ordinary full-frame present with zero sync interval, and no waitable swap chain. A missing bridge or ineligible layer leaves ordinary input pacing in place. Only an accepted timed submission can use the adaptive wait. The first success logs `LABDIRECT active` once per swap chain. Neither option changes render quality.
+
 ## Update graphics in place in 0.18.0
 
 Already have a DXMT lab profile? Open **DXMT.command**, choose **R** and select **DXMTInputs**. The [refresh command](Desk.md#refresh-without-importing-the-game-again) rebuilds and checks the graphics driver while keeping the game and settings in place. **V** restores the previous driver. **X** recovers an interrupted update. Use **B** only for a fresh profile.

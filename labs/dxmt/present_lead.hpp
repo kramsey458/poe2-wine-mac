@@ -20,6 +20,8 @@ public:
     std::shared_ptr<FramePacing> source;
     uint64_t id = 0;
     int64_t requested = 0, previous = 0;
+    bool direct_requested = false;
+    mutable bool direct_used = false; // Synchronous result, never a pointer into the submitter.
   };
 
   static Sample begin(const std::shared_ptr<FramePacing>& source, uint64_t id) {
@@ -55,7 +57,8 @@ public:
   // Called only AFTER the queue has committed the frame and dropped its
   // locks. The application might still need to submit a Signal. Never wait
   // for a GPU fence, spin, retry a wake, or hold the queue while sleeping.
-  void finish(const Sample& s) {
+  // The adaptive budget applies only after an explicitly timestamped present.
+  void finish(const Sample& s, bool timed_pair = false) {
     const auto start = Timer::now();
     const auto cpu = s.requested - s.previous;
     // Keep headroom after a long CPU frame. Recover by 110 us per frame.
@@ -64,7 +67,7 @@ public:
         : 12500;
     demand_.store(demand, std::memory_order_relaxed);
     if (demand < 11500 && s.id > skip_.load(std::memory_order_relaxed))
-      pace(s.id, start, demand);
+      pace(s.id, start, demand, timed_pair);
     const auto stop = Timer::now();
     if (stop - start > 8400) skip_.store(s.id + 60, std::memory_order_relaxed);
     returned_.store(stop, std::memory_order_relaxed);
@@ -72,33 +75,54 @@ public:
   }
 
 private:
-  void pace(uint64_t id, int64_t start, int64_t demand) {
+  void pace(uint64_t id, int64_t start, int64_t demand, bool timed_pair) {
+    if (timed_pair && demand >= 8250) return;
     std::unique_lock<typename Timer::Mutex> lock(mutex_, std::try_to_lock);
     if (!lock || waiting_ || settled_ < 5 || id <= done_ || id - done_ > 2) return;
     const auto now = Timer::now();
     const auto elapsed = now - host_;
     if (elapsed < 0 || elapsed >= period_) return;
-    const auto reserve = std::max<int64_t>(8050, demand + 1650);
-    const auto deadline = std::min(host_ + int64_t(id - done_) * period_ - reserve, start + 6700);
+    // Preserve the high-water CPU demand estimate. Mutable predictions
+    // can shorten the budget, never push it beyond this frame's deadline.
+    const auto reserve = timed_pair ? std::max<int64_t>(4750, demand)
+                                    : std::max<int64_t>(8050, demand + 1650);
+    const auto deadline = std::min(host_ + int64_t(id - done_) * period_ - reserve,
+                                   start + (timed_pair ? 8000 : 6700));
 
     if (done_ + 2 == id) {
       // Reserve room for Wine timer jitter. A deliberate budget cutoff
       // before the expected completion is not evidence of a stalled GPU.
-      const auto limit = (deadline - now - 250) / 1250;
+      const auto limit = timed_pair ? (deadline - now - 80) / 1130
+                                    : (deadline - now - 250) / 1250;
       if (limit < 1) return;
       const auto overdue = host_ + period_ + 650;
       waiting_ = true;
       const auto reason = changed_.wait_for(lock, std::chrono::milliseconds(limit));
       waiting_ = false;
       const auto woke = Timer::now();
-      if (woke > deadline || (done_ + 2 == id && reason == std::cv_status::timeout && woke >= overdue)) {
+      if (woke > deadline + (timed_pair ? 250 : 0) ||
+          (done_ + 2 == id && reason == std::cv_status::timeout && woke >= overdue)) {
         skip_.store(id + 12, std::memory_order_relaxed);
         return;
       }
+      if (timed_pair && reason == std::cv_status::timeout) return;
     }
     if (settled_ < 5 || done_ + 1 != id || demand >= 8250) return;
     // A new completion can shrink the original budget, never extend it.
     const auto until = std::min(deadline, host_ + period_ - reserve);
+    if (timed_pair) {
+      // One final timer only after the preceding frame has completed.
+      // A completion or spurious wake ends the wait without a retry.
+      const int64_t check = Timer::now();
+      const auto limit = (until - check - 80) / 1130;
+      if (limit < 1) return;
+      waiting_ = true;
+      changed_.wait_for(lock, std::chrono::milliseconds(limit));
+      waiting_ = false;
+      if (Timer::now() > until + 250)
+        skip_.store(id + 12, std::memory_order_relaxed);
+      return;
+    }
     lock.unlock();
     const auto check = Timer::now();
     if (check - start < 4800 && until - check >= 1750) Timer::pad();

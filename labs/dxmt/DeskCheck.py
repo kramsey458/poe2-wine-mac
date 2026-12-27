@@ -46,6 +46,56 @@ class Desk(unittest.TestCase):
     def build(self):
         self.action("build", grid_76=True, **{k:self.tmp/k for k in desk.FIELDS})
 
+    def test_timing_scoped_to_profile_and_build(self):
+        self.use(self.one, A)
+        first = desk.entry(str(self.one), A)
+        mode = desk.timing_file(self.folder, first)
+        self.assertEqual(desk.selected_timing(mode), "standard")
+        for option in ("responsive", "smooth"):
+            self.action("timing", mode=option)
+            self.assertEqual(desk.selected_timing(mode), option)
+            self.assertEqual(mode.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.run.call_args[0][0][3], "check")
+            self.action("start")
+            self.assertEqual(self.run.call_args[0][0][-2:], ["--timing", option])
+        for folder, sha in ((self.two, A), (self.one, B)):
+            self.use(folder, sha)
+            self.action("start")
+            self.assertNotIn("--timing", self.run.call_args[0][0])
+        self.use(self.one, A)
+        self.action("check")
+        self.assertEqual(self.run.call_args[0][0][-2:], ["--timing", "smooth"])
+        self.action("timing", mode="standard")
+        self.action("start")
+        self.assertNotIn("--timing", self.run.call_args[0][0])
+
+    def test_timing_cancel_failure_and_recovery(self):
+        self.use(self.one, A)
+        mode = desk.timing_file(self.folder, desk.entry(str(self.one), A))
+        with patch("builtins.input", side_effect=["T", "3"]):
+            self.assertEqual(desk.menu().mode, "smooth")
+        with patch("builtins.input", side_effect=["t", ""]), self.assertRaises(SystemExit):
+            desk.menu()
+        with self.assertRaises(ValueError):
+            self.action("timing", mode="unsupported")
+        with patch.object(desk, "call", side_effect=ValueError("invalid profile")), self.assertRaises(ValueError):
+            self.action("timing", mode="smooth")
+        self.assertFalse(mode.exists())
+        desk.save(mode, "unknown")
+        self.run.reset_mock()
+        with self.assertRaises(ValueError):
+            self.action("start")
+        self.run.assert_not_called()
+        self.action("timing", mode="standard")
+        self.assertEqual(desk.selected_timing(mode), "standard")
+        mode.unlink()
+        mode.symlink_to(self.path)
+        with self.assertRaises(OSError):
+            self.action("start")
+        self.action("timing", mode="responsive")
+        self.assertFalse(mode.is_symlink())
+        self.assertEqual(desk.read(self.path), [desk.entry(str(self.one), A)])
+
     def test_existing_profile(self):
         self.use(self.one, A)
         self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)

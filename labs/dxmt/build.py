@@ -33,7 +33,7 @@ SOURCE_PATCHES = (
     "23-drawable-timing", "24-dxil-order", "25-varyings",
     "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops", "30-record-fields",
     "31-partial-only", "32-dynamic-exits", "33-quad-exit", "34-texture-lead",
-    "36-frame-signal", "37-input-pacing",
+    "36-frame-signal", "37-input-pacing", "38-direct-present",
 )
 
 
