@@ -35,7 +35,7 @@ SOURCE_PATCHES = (
     "31-partial-only", "32-dynamic-exits", "33-quad-exit", "34-texture-lead",
     "36-frame-signal", "37-input-pacing", "38-direct-present", "39-sampler-detail",
     "40-shader-cache", "41-stable-grid", "42-parallel-stages", "43-frame-intervals",
-    "44-allocator-reuse", "45-depth-reuse", "46-texture-layout",
+    "44-allocator-reuse", "45-depth-reuse", "46-texture-layout", "47-empty-attachments",
 )
 
 
