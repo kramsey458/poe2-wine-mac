@@ -6,11 +6,11 @@ import os
 import plistlib
 import subprocess
 
-from assemble import (CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE, QUEUE_TREE, READERS_TREE,
-                      REPLY_TREE, SPACE_TREE, VERSION, digest, require)
+from assemble import (ACTIVATION_TREE, CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE, QUEUE_TREE,
+                      READERS_TREE, REPLY_TREE, SPACE_TREE, VERSION, digest, require)
 
-RELEASE = "0.6.2"
-HOST_TREES = (POE_TREE, REPLY_TREE, QUEUE_TREE, READERS_TREE, SPACE_TREE)
+RELEASE = "0.6.3"
+HOST_TREES = (POE_TREE, ACTIVATION_TREE, REPLY_TREE, QUEUE_TREE, READERS_TREE, SPACE_TREE)
 GAME_APP = "lib/wine/x86_64-unix/PoE2Wine.app"
 GAME_ID = "org.poe2-wine-mac.game"
 GAME_INFO = dict(CFBundleIdentifier=GAME_ID, CFBundleExecutable="wine", CFBundlePackageType="APPL",

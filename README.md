@@ -80,7 +80,9 @@ report the failing step and a redacted error without sharing my logs.
 The standalone client imported into a clean Wine profile reached its login screen at 2560 × 1440 on an Apple silicon Mac with macOS 27. The official Windows installer reached its license page. The end-to-end installer download, sign-in on a fresh account and other hardware have not been verified. This is a source preview, with no performance guarantee.
 
 <details>
-<summary>Launcher changes through 0.6.2</summary>
+<summary>Launcher changes through 0.6.3</summary>
+
+Version 0.6.3 starts more efficiently, resumes interrupted source downloads and uses less memory to verify the engine and rollback archives. Wine can now [query unused space in a large file mapping](docs/FileViews.md) without scanning every page. These changes apply to the standard build. The experimental DXMT display grid keeps its separate Wine source snapshot.
 
 Version 0.6.2 makes full-screen startup more reliable. If Wine draws a frame before the game has keyboard focus, the driver gives the window a little longer to become active. You can still choose windowed play.
 

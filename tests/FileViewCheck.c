@@ -13,12 +13,21 @@ __declspec(dllimport) LONG NTAPI NtMapViewOfSection(HANDLE, HANDLE, void **, ULO
     return 1; \
 } } while (0)
 
+#define RESERVED ((SIZE_T)100 << 30)
+
 static LONG map(HANDLE section, void **base, ULONG how, DWORD access, ULONG offset)
 {
     LARGE_INTEGER start = {.QuadPart = offset};
-    SIZE_T bytes = (SIZE_T)100 << 30;
+    SIZE_T bytes = RESERVED;
     *base = NULL;
     return NtMapViewOfSection(section, GetCurrentProcess(), base, 0, 0, &start, &bytes, 2, how, access);
+}
+
+static BOOL region(void *addr, DWORD state, DWORD access, SIZE_T bytes)
+{
+    MEMORY_BASIC_INFORMATION info;
+    return VirtualQuery(addr, &info, sizeof(info)) == sizeof(info) && info.State == state &&
+           info.Protect == access && info.RegionSize == bytes;
 }
 
 int main(void)
@@ -54,6 +63,22 @@ int main(void)
     check(!VirtualAlloc(view + 0x2000, 1, MEM_COMMIT, PAGE_READWRITE));
     check(!VirtualAlloc(view + 0x2000, 1, MEM_COMMIT, PAGE_EXECUTE_READ));
     check(GetFileSize(file, NULL) == 0x2000);
+    /* The tail is one region up to the end of the view, whatever the committed pages look like. */
+    check(region(view + 0x2000, MEM_RESERVE, 0, RESERVED - 0x2000));
+    check(region(view + 0x12345678, MEM_RESERVE, 0, RESERVED - 0x12345000));
+    check(VirtualProtect(view + 0x1000, 1, PAGE_NOACCESS, &old) && old == PAGE_READONLY);
+    check(region(view, MEM_COMMIT, PAGE_READONLY, 0x1000));
+    check(region(view + 0x1000, MEM_COMMIT, PAGE_NOACCESS, 0x1000));
+    check(region(view + 0x2000, MEM_RESERVE, 0, RESERVED - 0x2000));
+    /* A query is the first to notice that the file grew, here to a partial page. */
+    value = 71;
+    check(SetFilePointer(file, 0x3000, NULL, FILE_BEGIN) == 0x3000);
+    check(WriteFile(file, &value, 1, &n, NULL) && n == 1 && GetFileSize(file, NULL) == 0x3001);
+    check(region(view + 0x2000, MEM_COMMIT, PAGE_READONLY, 0x2000) && view[0x3000] == 71);
+    check(region(view + 0x1000, MEM_COMMIT, PAGE_NOACCESS, 0x1000));
+    check(region(view + 0x4000, MEM_RESERVE, 0, RESERVED - 0x4000));
+    check(!VirtualProtect(view + 0x3000, 0x2000, PAGE_READONLY, &old));
+    check(VirtualProtect(view + 0x1000, 1, PAGE_READONLY, &old) && old == PAGE_NOACCESS);
     check(VirtualAlloc(view + 0x10000, 1, MEM_COMMIT, PAGE_READONLY) == view + 0x10000);
     check(GetFileSize(file, NULL) == 0x11000);
     value = 72;
@@ -62,6 +87,10 @@ int main(void)
     check(VirtualAlloc(view, 1, MEM_COMMIT, PAGE_READONLY) == view);
     check(GetFileSize(file, NULL) == 0x11000 && view[0x10007] == 72);
     check(UnmapViewOfFile(view));
+    /* Ordinary memory allocated after the reservation is gone must not be mistaken for its tail. */
+    check((view = VirtualAlloc(NULL, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) != NULL);
+    check(region(view + 0x1f000, MEM_COMMIT, PAGE_READWRITE, 0x1000));
+    check(VirtualFree(view, 0, MEM_RELEASE));
 
     check(NtCreateSection(&section, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, SEC_RESERVE, file) == 0);
     check(map(section, &base, MEM_RESERVE, PAGE_READONLY, 0) < 0);

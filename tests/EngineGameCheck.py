@@ -77,7 +77,8 @@ class EngineGameCheck(unittest.TestCase):
         for args in ({}, {"installed": True}, {"installed": True, "lab_grid": True}):
             with self.assertRaises(SystemExit):
                 receipt.verify_build(self.engine, **args)
-        for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE, receipt.REPLY_TREE):
+        for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE,
+                     receipt.REPLY_TREE, receipt.ACTIVATION_TREE):
             previous = dict(data, tree=tree)
             self.receipt.write_text(json.dumps(previous))
             self.assertEqual(receipt.verify_build(self.engine, installed=True), previous)
