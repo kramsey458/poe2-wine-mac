@@ -123,6 +123,8 @@ struct List {
     int device_ = 0;
     Sink *allocator_;
     void EndCommandListPass() {}
+    // Only patch 56 calls this, for a layout that packed-color.cpp covers.
+    bool ClearPackedColor(const UAVTextureCPUStorage &, const std::array<uint32_t, 4> &, UINT, const D3D12_RECT *) { return false; }
 #include "clear.inc"
 };
 

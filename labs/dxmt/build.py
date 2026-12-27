@@ -41,6 +41,7 @@ SOURCE_PATCHES = (
     "50-buffer-views",
     "51-draw-offsets",
     "52-heap-payloads",
+    "56-packed-color",
 )
 
 

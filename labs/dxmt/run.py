@@ -45,7 +45,10 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+PACKED_CASES = ("packed-color", "packed-bench")
+# Per queue. Copies seen, copies that needed the exact words, whether a wait ran ahead.
+PACKED_COPIES = ((30, 28, 1), (1, 1, 1))
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -61,6 +64,7 @@ SOURCES = {
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
+    **{name: "packed-color.cpp" for name in PACKED_CASES},
     "groups": "groups.cpp",
     "dss": "dss.cpp",
     **{case: "bindings.cpp" for case in BIND_CASES},
@@ -938,6 +942,64 @@ def run_views(case, work, identity, env, exe):
             + ", ".join(f"{n} {'all' if dense else 'first'} {summary((n, dense))}" for n, dense in samples[0]))
 
 
+def run_packed(case, work, identity, env, exe, report):
+    """Compare one binary with and without the compressible R11G11B10_FLOAT layout."""
+    import statistics
+
+    bench = case == "packed-bench"
+    launcher = dict.fromkeys(("DXMT_LAB_COMPUTE", "DXMT_LAB_TILES", "DXMT_LAB_COLOR", "DXMT_LAB_LEAD",
+                              "DXMT_LAB_HEAP_LEAD", "DXMT_LAB_TEXTURE_LEAD", "DXMT_LAB_BUFFER_GROUPS"), "1")
+    launcher["DXMT_LAB_DISTRIBUTE"] = "wide"
+    # Each arm is a fresh process. The functional pass also runs without the other options.
+    arms = "0110100110010110" if bench else "01ab"
+    samples, results = ([], []), set()
+    for i, code in enumerate(arms):
+        check_prefix(work, identity, env)
+        enabled = code in "1b"
+        opts = dict(env, **(launcher if bench or code in "ab" else {}))
+        opts.pop("DXMT_LAB_PACKED_COLOR", None)
+        opts.pop("DXMT_LAB_COLOR_LOG", None)
+        if enabled:
+            opts["DXMT_LAB_PACKED_COLOR"] = "1"
+        if code in "ab":
+            opts["DXMT_LAB_COLOR_LOG"] = "1"
+        log = work / f"{case}-{i:02d}-{'on' if enabled else 'off'}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name, *(["--bench"] if bench else [])],
+                work / "Prefix/drive_c", opts, log, 90)
+        text = log.read_text(errors="replace")
+        require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed packed color probe in {log}")
+        active = [tuple(map(int, row)) for row in re.findall(r"\bLABPACKED (\d+) (\d+) ([01])\r?$", text, re.M)]
+        if bench:
+            rows, _ = report.parse(log)
+            times = [(r[6] - r[5]) / 1e3 for r in rows if r[0] == "execute"]
+            require(text.count("PASS packed-bench rounds=150") == 1 and len(times) == 150 and
+                    active == ([(0, 0, 0)] if enabled else []), f"Invalid bench arm in {log}")
+            samples[enabled].append(statistics.median(times[20:]))
+            continue
+        verdict = re.findall(r"^PASS packed-color pixels=(\d+) hash=([0-9a-f]{16})\r?$", text, re.M)
+        require(len(verdict) == 1, f"Missing packed color verdict in {log}")
+        require(len(re.findall(r"\bLABEND \d+ \d+", text)) == 2 and
+                not re.search(r"\bLABGPU (?:\S+ ){8}1\b", text), f"Failed or missing GPU work in {log}")
+        # The census sees the same passes. Only the option moves them to the native layout.
+        census = re.findall(r"\bLABCOLOR 0 native (\d+ \d+) .* other (\d+ \d+) copies", text)
+        expected = ("3 196608", "0 0") if enabled else ("0 0", "3 196608")
+        require(sorted(census) == (sorted([("0 0", "0 0"), expected]) if code in "ab" else []),
+                f"Unexpected color census {census} in {log}")
+        # Without the option neither the layout nor the copy path may change.
+        require(sorted(active) == (sorted(PACKED_COPIES) if enabled else []),
+                f"Unexpected packed copies {active} in {log}")
+        results.add(verdict[0])
+    if bench:
+        off, on = map(statistics.median, samples)
+        pairs = [b - a for a, b in zip(*samples)]
+        return (f"PASS packed-bench processes={len(arms)} submissions={130 * len(arms)} "
+                f"off/on median us={off:.1f}/{on:.1f} paired={statistics.median(pairs):+.1f} "
+                f"range={min(pairs):+.1f}..{max(pairs):+.1f}")
+    require(len(results) == 1, "Packed color output differs between arms")
+    pixels, value = results.pop()
+    return f"PASS packed-color arms={len(arms)} pixels={pixels} hash={value}"
+
+
 def run_textures(work, identity, env, exe):
     """Use one binary and compare only allocation queries. Exercise mips separately."""
     import statistics
@@ -1178,6 +1240,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 continue
             if case in ("views", "viewthreads"):
                 results[case] = run_views(case, work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
+            if case in PACKED_CASES:
+                results[case] = run_packed(case, work, identity, env, programs[case], report)
                 print(results[case], flush=True)
                 continue
             if case == "textures":
