@@ -1,6 +1,7 @@
 # Keep downloads, runtime files, preferences and personal content out of Git.
 *
 !/.gitignore
+!/.gitattributes
 !/*.md
 !/LICENSE
 !/DXMT.command

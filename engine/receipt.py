@@ -6,13 +6,13 @@ import os
 import plistlib
 import subprocess
 
-from assemble import (ACTIVATION_TREE, BASE_GRID_TREE, CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE, QUEUE_TREE,
-                      READERS_TREE, REPLY_TREE, SPACE_TREE, VERSION, digest, require)
+from assemble import (ACTIVATION_TREE, BASE_GRID_TREE, CACHE_TREE, DISPLAY_TREE, LAB_GRID_TREE, POE_TREE,
+                      QUERY_GRID_TREE, QUEUE_TREE, READERS_TREE, REPLY_TREE, SPACE_TREE, VERSION, digest, require)
 
 RELEASE = "0.6.3"
-# The two grid engines share a file set. An existing profile stays on its
+# The pinned grid engines share a file set. An existing profile stays on its
 # own exact Wine build, including the file hashes, across renderer updates.
-LAB_GRID_TREES = (LAB_GRID_TREE, BASE_GRID_TREE)
+LAB_GRID_TREES = (LAB_GRID_TREE, QUERY_GRID_TREE, BASE_GRID_TREE)
 HOST_TREES = (POE_TREE, ACTIVATION_TREE, REPLY_TREE, QUEUE_TREE, READERS_TREE, SPACE_TREE)
 GAME_APP = "lib/wine/x86_64-unix/PoE2Wine.app"
 GAME_ID = "org.poe2-wine-mac.game"

@@ -62,6 +62,10 @@ python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURC
 
 To try translating new stages concurrently, pass `--shaders parallel`. To reuse exact matches and try pairing eligible misses, choose `--shaders reuse-parallel`. These options can make an already parallel workload slower. The default is `--shaders off`. Only the selected game receives the requested flags. Preparation and the three required build probes keep their existing defaults. [Run the optional tests](RUN.md#graphics-pipeline-reuse).
 
+## Optional file read experiment
+
+With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Omit the switch to turn it off. [See when it helps and how to measure it](../../docs/ReadCompletions.md).
+
 ## Investigating pauses
 
 Append `--hitches` to one `play` command to log sparse timing counters. Omit the option on the next launch to turn it off. The extra callbacks can add overhead. Close the game, then read the largest recorded intervals locally.

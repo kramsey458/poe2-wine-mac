@@ -1,0 +1,403 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 4af1280..3cf1fe7 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5921,12 +5921,14 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+     enum server_fd_type type;
+     ULONG_PTR cvalue = apc ? 0 : (ULONG_PTR)apc_user;
+     BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE;
++    UINT64 read_ticket;
+
+     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p)\n",
+            handle, event, apc, apc_user, io, buffer, length, offset, key );
+
+     if (!io) return STATUS_ACCESS_VIOLATION;
+
++    read_ticket = cvalue ? snapshot_read_ticket( handle ) : 0;
+     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
+     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
+
+@@ -6109,7 +6111,14 @@ err:
+             ? STATUS_PENDING : status;
+
+     if (send_completion && async_read)
+-        add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
++    {
++        /* Preserve event and IOSB delivery above. At the point where we
++         * would check for a port, only skip an empty notification. */
++        if (!read_ticket || needs_close || type != FD_TYPE_FILE ||
++            (status != STATUS_SUCCESS && status != STATUS_END_OF_FILE) ||
++            !read_ticket_valid( handle, read_ticket ))
++            add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
++    }
+     return ret_status;
+ }
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index dde8b1b..072a70e 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2244,6 +2244,7 @@ static void start_main_thread(void)
+     hacks_init();
+     msync_init();
+     virtual_map_user_shared_data();
++    init_read_tickets();
+     init_cpu_info();
+     init_files();
+     init_startup_info();
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 2c2b7cd..71fcd60 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -76,6 +76,7 @@
+ #include "winnt.h"
+ #include "winioctl.h"
+ #include "wine/server.h"
++#include "wine/poe_read_ticket.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
+ #include "ddk/wdm.h"
+@@ -1056,6 +1057,68 @@ C_ASSERT( sizeof(union fd_cache_entry) == sizeof(LONG64) );
+ static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
+ static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
+
++/* Read-only once startup finishes. The server's optional reply and a live
++ * shared slot are both required. An older server returns no such reply. */
++static const struct read_ticket_page *read_page;
++static UINT64 read_witness[65536];
++static unsigned int read_serial;  /* writers hold fd_cache_mutex */
++
++void init_read_tickets(void)
++{
++    static const WCHAR nameW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s','\\',
++                                  '_','_','w','i','n','e','_','s','e','s','s','i','o','n',0};
++    const char *mode = getenv( "POE_WINE_READ_TICKETS" );
++    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
++    OBJECT_ATTRIBUTES attr;
++    struct stat st;
++    HANDLE section;
++    int fd, needs_close;
++
++    if (!mode || strcmp( mode, "1" )) return;
++    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
++    if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) return;
++    /* Require a coherent Unix mapping. A copied view would never observe
++     * future port associations. Leave this private to the Unix runtime. */
++    if (!server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL ))
++    {
++        if (!fstat( fd, &st ) && st.st_size >= (off_t)(READ_TICKET_OFFSET + sizeof(*read_page)))
++        {
++            struct read_ticket_page *p = mmap( NULL, sizeof(*p), PROT_READ, MAP_SHARED,
++                                               fd, READ_TICKET_OFFSET );
++            if (p != MAP_FAILED)
++            {
++                if (p && __atomic_load_n( &p->slots[0], __ATOMIC_ACQUIRE ) == READ_TICKET_MAGIC)
++                    read_page = p;
++                else munmap( p, sizeof(*p) );
++            }
++        }
++        if (needs_close) close( fd );
++    }
++    NtClose( section );
++}
++
++static inline unsigned int witness_index( HANDLE handle )
++{
++    return (wine_server_obj_handle( handle ) >> 2) - 1;
++}
++
++UINT64 snapshot_read_ticket( HANDLE handle )
++{
++    unsigned int index = witness_index( handle );
++    if (!read_page || index >= ARRAY_SIZE(read_witness) || (ULONG_PTR)handle != (index + 1) * 4) return 0;
++    return __atomic_load_n( &read_witness[index], __ATOMIC_ACQUIRE );
++}
++
++BOOL read_ticket_valid( HANDLE handle, UINT64 snapshot )
++{
++    unsigned int ticket = snapshot;
++    /* The slot load is the no-port decision. Bracket it with the local
++     * installation serial so close/dup/reuse cannot validate a stale fd. */
++    return snapshot && __atomic_load_n( &read_page->slots[ticket & READ_TICKET_MASK],
++                                         __ATOMIC_ACQUIRE ) == ticket &&
++           snapshot_read_ticket( handle ) == snapshot;
++}
++
+ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
+ {
+     unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;
+@@ -1140,6 +1203,10 @@ static int remove_fd_from_cache( HANDLE handle )
+     if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
+     {
+         union fd_cache_entry cache;
++        unsigned int slot = witness_index( handle );
++
++        if (read_page && slot < ARRAY_SIZE(read_witness) && __atomic_load_n( &read_witness[slot], __ATOMIC_RELAXED ))
++            __atomic_store_n( &read_witness[slot], 0, __ATOMIC_RELEASE );
+         cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
+     }
+@@ -1174,7 +1241,11 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+     {
+         SERVER_START_REQ( get_handle_fd )
+         {
++            unsigned int ticket = 0, index = witness_index( handle );
++            BOOL eligible = read_page && index < ARRAY_SIZE(read_witness) && (ULONG_PTR)handle == (index + 1) * 4;
++
+             req->handle = wine_server_obj_handle( handle );
++            if (eligible) wine_server_set_reply( req, &ticket, sizeof(ticket) );
+             if (!(ret = wine_server_call( req )))
+             {
+                 if (type) *type = reply->type;
+@@ -1186,6 +1257,12 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                     *needs_close = (!reply->cacheable ||
+                                     !add_fd_to_cache( handle, fd, reply->type,
+                                                       reply->access, reply->options ));
++                    if (eligible && !*needs_close && wine_server_ptr_handle( fd_handle ) == handle &&
++                        ticket && (ticket & READ_TICKET_MASK) && read_serial != ~0u &&
++                        reply->type == FD_TYPE_FILE && (reply->access & FILE_READ_DATA) &&
++                        wine_server_reply_size( reply ) == sizeof(ticket))
++                        __atomic_store_n( &read_witness[index], ((UINT64)++read_serial << 32) | ticket,
++                                          __ATOMIC_RELEASE );
+                 }
+                 else ret = STATUS_TOO_MANY_OPENED_FILES;
+             }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 51006fb..e93a0e5 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -268,6 +268,9 @@ extern unsigned int server_wait( const union select_op *select_op, data_size_t s
+ extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
+ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
+                                               union apc_result *result );
++extern void init_read_tickets(void);
++extern UINT64 snapshot_read_ticket( HANDLE handle );
++extern BOOL read_ticket_valid( HANDLE handle, UINT64 snapshot );
+ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                int *needs_close, enum server_fd_type *type, unsigned int *options );
+ extern int wine_server_receive_fd( obj_handle_t *handle );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 0f4d267..9e4a03f 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1143,6 +1143,7 @@ SOURCES = \
+ 	wine/opengl_driver.h \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
++	wine/poe_read_ticket.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+ 	wine/server.h \
+diff --git a/include/wine/poe_read_ticket.h b/include/wine/poe_read_ticket.h
+new file mode 100644
+index 0000000..9d0d452
+--- /dev/null
++++ b/include/wine/poe_read_ticket.h
+@@ -0,0 +1,20 @@
++/* Private session extension for the x64 DXMT lab build.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef WINE_POE_READ_TICKET_H
++#define WINE_POE_READ_TICKET_H
++
++/* Reserve the region before allocating any session objects. Existing users
++ * index the original fixed header or explicit object locators only. */
++#define READ_TICKET_OFFSET ((sizeof(session_shm_t) + 0xffff) & ~(size_t)0xffff)
++#define READ_TICKET_MAGIC 0x52445431u
++#define READ_TICKET_MASK  0x3fffu
++struct read_ticket_page
++{
++    unsigned int slots[READ_TICKET_MASK + 1]; /* index zero holds the version */
++};
++
++C_ASSERT( READ_TICKET_OFFSET == 0x100000 );
++C_ASSERT( sizeof(struct read_ticket_page) == 0x10000 );
++
++#endif
+diff --git a/server/fd.c b/server/fd.c
+index f87de4a..662db78 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -100,6 +100,7 @@
+ #include "handle.h"
+ #include "process.h"
+ #include "request.h"
++#include "wine/poe_read_ticket.h"
+
+ #include "winternl.h"
+ #include "winioctl.h"
+@@ -158,6 +159,7 @@ struct fd
+     struct async_queue   read_q;      /* async readers of this fd */
+     struct async_queue   write_q;     /* async writers of this fd */
+     struct async_queue   wait_q;      /* other async waiters of this fd */
++    unsigned int         read_ticket; /* revoked before a port can be observed */
+     struct completion   *completion;  /* completion object attached to this fd */
+     apc_param_t          comp_key;    /* completion key to set in completion events */
+     unsigned int         comp_flags;  /* completion flags */
+@@ -1533,6 +1535,54 @@ static struct object *fd_get_sync( struct object *obj )
+     return grab_object( fd->sync );
+ }
+
++/* The server is the only writer. A ticket identifies one live fd across
++ * handles and processes. Never publish an old ticket again, even if
++ * its slot later becomes empty. Prefer existing long-lived readers. */
++static inline volatile unsigned int *read_cell( unsigned int ticket )
++{
++    volatile struct read_ticket_page *p = (volatile void *)((volatile char *)shared_session + READ_TICKET_OFFSET);
++    return &p->slots[ticket & READ_TICKET_MASK];
++}
++
++static void revoke_read_ticket( struct fd *fd )
++{
++    volatile unsigned int *slot;
++    if (!fd->read_ticket) return;
++    slot = read_cell( fd->read_ticket );
++    if (__atomic_load_n( slot, __ATOMIC_RELAXED ) == fd->read_ticket)
++        __atomic_store_n( slot, 0, __ATOMIC_RELEASE );
++    fd->read_ticket = 0;
++}
++
++static void offer_read_ticket( struct fd *fd )
++{
++    static unsigned int issued;
++    unsigned int *ticket;
++
++    if (!shared_session || fd->completion || !fd->cacheable || !is_fd_overlapped( fd )) return;
++    if (!fd->read_ticket)
++    {
++        unsigned int i;
++
++        if (!is_regular_file_fd( fd )) return;
++        for (i = 0; i < 8 && issued != ~0u; ++i)
++        {
++            if (!(++issued & READ_TICKET_MASK)) continue;  /* slot zero holds the version */
++            if (__atomic_load_n( read_cell( issued ), __ATOMIC_RELAXED )) continue;
++            fd->read_ticket = issued;
++            __atomic_store_n( read_cell( issued ), issued, __ATOMIC_RELEASE );
++            break;
++        }
++        if (!fd->read_ticket) return;
++    }
++    /* The optional reply cannot turn a valid fd transfer into a failure. */
++    if ((ticket = malloc( sizeof(*ticket) )))
++    {
++        *ticket = fd->read_ticket;
++        set_reply_data_ptr( ticket, sizeof(*ticket) );
++    }
++}
++
+ static void fd_destroy( struct object *obj )
+ {
+     struct fd *fd = (struct fd *)obj;
+@@ -1541,6 +1591,7 @@ static void fd_destroy( struct object *obj )
+     free_async_queue( &fd->write_q );
+     free_async_queue( &fd->wait_q );
+
++    revoke_read_ticket( fd );
+     if (fd->map_addr) free_map_addr( fd->map_addr, fd->map_size );
+     if (fd->completion) release_object( fd->completion );
+     remove_fd_locks( fd );
+@@ -1685,6 +1736,7 @@ static struct fd *alloc_fd_object(void)
+     fd->cacheable  = 0;
+     fd->fs_locks   = 1;
+     fd->poll_index = -1;
++    fd->read_ticket = 0;
+     fd->completion = NULL;
+     fd->comp_flags = 0;
+     init_async_queue( &fd->read_q );
+@@ -1727,6 +1779,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
+     fd->cacheable  = 0;
+     fd->fs_locks   = 0;
+     fd->poll_index = -1;
++    fd->read_ticket = 0;
+     fd->completion = NULL;
+     fd->comp_flags = 0;
+     fd->no_fd_status = STATUS_BAD_DEVICE_TYPE;
+@@ -2988,6 +3041,7 @@ struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key )
+ void fd_copy_completion( struct fd *src, struct fd *dst )
+ {
+     assert( !dst->completion );
++    revoke_read_ticket( dst );
+     dst->completion = fd_get_completion( src, &dst->comp_key );
+     dst->comp_flags = src->comp_flags;
+ }
+@@ -3139,6 +3193,9 @@ DECL_HANDLER(get_handle_fd)
+             reply->type = fd->fd_ops->get_fd_type( fd );
+             reply->options = fd->options;
+             reply->access = get_handle_access( current->process, req->handle );
++            if (get_reply_max_size() == sizeof(fd->read_ticket) &&
++                reply->type == FD_TYPE_FILE && (reply->access & FILE_READ_DATA))
++                offer_read_ticket( fd );
+             send_client_fd( current->process, unix_fd, req->handle );
+         }
+         release_object( fd );
+@@ -3261,6 +3318,7 @@ DECL_HANDLER(set_completion_info)
+     {
+         if (is_fd_overlapped( fd ) && !fd->completion)
+         {
++            revoke_read_ticket( fd );
+             fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
+             fd->comp_key = req->ckey;
+             set_fd_signaled( fd, 1 );
+diff --git a/server/file.c b/server/file.c
+index 6748ddf..8ac7ae2 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -259,6 +259,13 @@ static void file_dump( struct object *obj, int verbose )
+     fprintf( stderr, "File fd=%p\n", file->fd );
+ }
+
++int is_regular_file_fd( struct fd *fd )
++{
++    const struct file *file = get_fd_user( fd );
++
++    return file && file->obj.ops == &file_ops && file->fd == fd && S_ISREG(file->mode);
++}
++
+ static enum server_fd_type file_get_fd_type( struct fd *fd )
+ {
+     struct file *file = get_fd_user( fd );
+diff --git a/server/file.h b/server/file.h
+index d6d3037..0f81bd1 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -101,6 +101,7 @@ extern int is_fd_overlapped( struct fd *fd );
+ extern int get_unix_fd( struct fd *fd );
+ extern client_ptr_t get_fd_map_address( struct fd *fd );
+ extern void set_fd_map_address( struct fd *fd, client_ptr_t addr, mem_size_t size );
++extern int is_regular_file_fd( struct fd *fd );
+ extern int is_same_file_fd( struct fd *fd1, struct fd *fd2 );
+ extern int is_fd_removable( struct fd *fd );
+ extern int check_fd_events( struct fd *fd, int events );
+diff --git a/server/mapping.c b/server/mapping.c
+index d1f240e..e977eb1 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -48,6 +48,7 @@
+ #include "process.h"
+ #include "request.h"
+ #include "security.h"
++#include "wine/poe_read_ticket.h"
+
+ /* list of memory ranges, used to store committed info */
+ struct ranges
+@@ -1455,7 +1456,7 @@ size_t get_page_size(void)
+ struct mapping *create_session_mapping( struct object *root, struct unicode_str name,
+                                         unsigned int attr, const struct security_descriptor *sd )
+ {
+-    size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
++    size_t size = READ_TICKET_OFFSET + sizeof(struct read_ticket_page) + sizeof(object_shm_t) * 512;
+     struct mapping_init_data data = { .size = round_size( size, host_page_mask ), .flags = SEC_COMMIT,
+                                       .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
+     struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+@@ -1480,7 +1481,9 @@ void set_session_mapping( struct mapping *mapping )
+
+     block->data = tmp;
+     block->offset = 0;
+-    block->used_size = sizeof(*shared_session);
++    block->used_size = READ_TICKET_OFFSET + sizeof(struct read_ticket_page);
++    __atomic_store_n( &((struct read_ticket_page *)((char *)tmp + READ_TICKET_OFFSET))->slots[0],
++                      READ_TICKET_MAGIC, __ATOMIC_RELEASE );
+     block->block_size = size;
+
+     shared_session = tmp;

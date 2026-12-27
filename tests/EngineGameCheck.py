@@ -71,8 +71,8 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(receipt.verify_build(self.engine), data)
         with self.assertRaises(SystemExit):
             receipt.verify_build(self.engine, lab_grid=True)
-        self.assertNotEqual(receipt.LAB_GRID_TREE, receipt.BASE_GRID_TREE)
-        for tree in (receipt.LAB_GRID_TREE, receipt.BASE_GRID_TREE):
+        self.assertEqual(len(set(receipt.LAB_GRID_TREES)), 3)
+        for tree in (receipt.LAB_GRID_TREE, receipt.QUERY_GRID_TREE, receipt.BASE_GRID_TREE):
             lab = receipt.grid_manifest(self.engine, tree)
             self.assertEqual(lab, dict(data, tree=tree))
             self.receipt.write_text(json.dumps(lab))

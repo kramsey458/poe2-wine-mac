@@ -73,6 +73,20 @@ class Recipe(unittest.TestCase):
         with self.assertRaises(ValueError):
             play.environment(root, "tester", True, game=True, timing="off-menu")
 
+    def test_read_tickets_require_an_explicit_game_launch(self):
+        key = "POE_WINE_READ_TICKETS"
+        with patch.dict(os.environ, {key: "1"}):
+            for grid in (False, True):
+                base = play.environment(Path("trial"), "tester", grid, game=True)
+                self.assertNotIn(key, base)
+                trial = play.environment(Path("trial"), "tester", grid, game=True, read_tickets=True)
+                self.assertEqual(trial.pop(key), "1")
+                self.assertEqual(trial, base)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, read_tickets=True)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, game=True, read_tickets="1")
+
     def test_hitches_are_opt_in_and_game_only(self):
         key = "DXMT_LAB_HITCHES"
         with patch.dict(os.environ, {key: "all"}):
@@ -158,6 +172,7 @@ class Recipe(unittest.TestCase):
         self.assertTrue({"present_lead.hpp", "llvm.py", "wine-grid.patch", "poe2.patch",
                          "file-reserve.patch", "lazy-dns.patch", "game-space.patch",
                          "display-readers.patch", "frame-queue.patch", "activation.patch", "query-tail.patch",
+                         "read-tickets.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
@@ -249,6 +264,8 @@ class Lifecycle(unittest.TestCase):
         if game:
             overrides += ";nvapi64,nvngx,d3d11,d3d10core=d"
         self.assertEqual(env["WINEDLLOVERRIDES"], overrides)
+        self.assertEqual(env.get("POE_WINE_READ_TICKETS"),
+                         "1" if game and getattr(self.args, "read_tickets", False) else None)
         grid_game = game and self.args.grid_76
         self.assertEqual(env.get("POE_WINE_TWO"), "1" if grid_game else None)
         self.assertEqual(env.get("DXMT_LAB_DISTRIBUTE"), "wide" if grid_game else None)
@@ -298,6 +315,20 @@ class Lifecycle(unittest.TestCase):
         play.prepare(self.args, ACCOUNT)
         self.assertEqual(json.loads((self.args.profile / play.STAMP).read_bytes())["wine"], manifest)
         self.assertIn("import", self.events)
+
+        self.args.action = "check"
+        self.args.read_tickets = True
+        with self.assertRaisesRegex(ValueError, "new grid Wine"):
+            play.launch(self.args, ACCOUNT)
+
+    def test_opt_in_tickets_reach_only_the_client(self):
+        self.assemble()
+        self.args.read_tickets = True
+        self.args.grid_76 = False
+        play.prepare(self.args, ACCOUNT)
+        self.args.action = "play"
+        play.launch(self.args, ACCOUNT)
+        self.assertIn("play", self.events)
 
     def test_clean_and_grid(self):
         self.assemble()

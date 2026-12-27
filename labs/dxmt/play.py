@@ -56,7 +56,8 @@ def recipe():
     files += [driver.PATCH_DIR / (name + ".patch") for name in driver.WINDOWS_PATCHES + driver.SOURCE_PATCHES]
     files += [REPO / "engine" / name for name in ("build.py", "assemble.py", "receipt.py", "sources.lock")]
     files += [REPO / "engine" / (name + ".patch") for name in (
-        "poe2", "file-reserve", "lazy-dns", "game-space", "display-readers", "frame-queue", "activation", "query-tail")]
+        "poe2", "file-reserve", "lazy-dns", "game-space", "display-readers", "frame-queue", "activation",
+        "query-tail", "read-tickets")]
     files += [REPO / "setup/client.py", Path(__file__).resolve()]
     entries = [probe.digest(p) for p in files]
     return dict(format="local-dxmt-2", dxmt=driver.DXMT, directx=driver.DIRECTX,
@@ -203,7 +204,8 @@ def display_ok():
 
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
-                image_filter="original", hitches=False, textures="off"):
+                image_filter="original", hitches=False, textures="off", read_tickets=False):
+    require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
     require(isinstance(hitches, bool) and (game or not hitches), "Frame diagnostics require a game launch.")
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
@@ -233,6 +235,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_PARALLEL_STAGES"] = "1"
         if textures != "off":
             env.update(DXMT_LAB_LAYOUT=textures, DXMT_LAB_MIP_TRACKERS=textures)
+        if read_tickets:
+            env["POE_WINE_READ_TICKETS"] = "1"
         if hitches:
             env["DXMT_LAB_HITCHES"] = "1"
         if scaled:
@@ -370,12 +374,16 @@ def launch(args, account):
         image_filter = getattr(args, "image_filter", "original")
         textures = getattr(args, "textures", "off")
         hitches = getattr(args, "hitches", False)
+        read_tickets = getattr(args, "read_tickets", False)
+        require(not read_tickets or data["wine"]["tree"] == receipt.LAB_GRID_TREE,
+                "Read tickets require a new grid Wine build and a separate profile.")
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
-                          shaders=shaders, image_filter=image_filter, hitches=hitches, textures=textures)
+                          shaders=shaders, image_filter=image_filter, hitches=hitches,
+                          textures=textures, read_tickets=read_tickets)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
                   f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
-                  f"Frame diagnostics {'on' if hitches else 'off'}. No launch.")
+                  f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. No launch.")
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -407,6 +415,8 @@ def main():
         if action in ("play", "check"):
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
+            p.add_argument("--read-tickets", action="store_true",
+                           help="Skip empty read notifications on the new grid engine")
             p.add_argument("--hitches", action="store_true",
                            help="Record sparse frame timing counters in the private game log")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
