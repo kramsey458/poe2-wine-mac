@@ -43,10 +43,13 @@ struct FakeTimer {
 using Lead = dxmt::FramePacing<FakeTimer>;
 struct Test : FakeTimer {
   static constexpr int64_t host = 900000, gpu = 7000000;
-  std::shared_ptr<Lead> lead = std::make_shared<Lead>();
+  std::shared_ptr<Lead> lead;
   unsigned id = 350;
 
-  Test(int step = 10000, int cpu = 5000, unsigned skipped = 0) {
+  Test(int step = 10000, int cpu = 5000, unsigned skipped = 0, bool wide = false)
+      : Test(std::make_shared<Lead>(wide), step, cpu, skipped) {}
+  Test(std::shared_ptr<Lead> source, int step, int cpu = 5000, unsigned skipped = 0)
+      : lead(std::move(source)) {
     waits = notices = pads = first = limit = 0;
     busy = held = false;
     wake = {};
@@ -73,6 +76,12 @@ struct Test : FakeTimer {
     lead->finish(sample, timed_pair);
     assert(timed_pair || (waits <= 1 && limit <= 5));
     assert(!held && time >= host + elapsed);
+  }
+
+  // The preceding frame has completed. Keep the 5 ms CPU part explicit.
+  void next(int elapsed) {
+    time = host + elapsed;
+    lead->finish({lead, id, time, time - 5000}, true);
   }
 };
 
@@ -209,5 +218,42 @@ int main() {
     t.present(8249 + extra, true);
     assert(t.waits == 1u - extra && !t.pads); // Preserve CPU headroom.
   }
-  std::puts("PASS 21 pacing cases");
+  // Wide mode. The default still refuses every one of these cadences.
+  for (int step : {14801, 16667, 20000, 25000, 25001}) for (bool wide : {false, true}) for (bool timed : {false, true}) {
+    Test t(step, 5000, 0, wide);
+    t.present(5000, timed);
+    assert(t.waits == (wide && step <= 25000 ? 1u : 0u) && !t.pads);
+    assert(!t.waits || t.limit == (timed ? 7u : 5u)); // Same caps as the short cadence.
+  }
+  {
+    Test t(16600, 12000, 0, true);
+    t.present();
+    assert(!t.waits && !t.pads); // A long CPU frame blocks first at any cadence.
+  }
+  for (int step : {12449, 12450, 20750, 20751}) { // A quarter of 16,600 us either way.
+    Test t(16600, 5000, 0, true);
+    t.complete(t.id - 1, step);
+    t.next(step + 5000);
+    assert(t.waits == (step == 12450 || step == 20750 ? 1u : 0u) && !t.pads);
+  }
+  for (bool wide : {false, true}) { // The jump rule leaves short cadence alone.
+    Test t(10000, 5000, 0, wide);
+    t.complete(t.id - 1, 7300);
+    t.next(8300);
+    assert(t.waits == 1 && !t.pads);
+  }
+  {
+    Test t(16600, 5000, 0, true);
+    t.complete(t.id - 1, 16600);
+    t.next(21600); // One outstanding: 16,600 - 5,000 - 1,037 - 5,000 elapsed.
+    assert(t.waits == 1 && t.limit == 4 && !t.pads);
+  }
+  for (bool stamped : {false, true}) { // A lost stamp or a late worker disarms at once.
+    Test t(16600, 5000, 0, true);
+    t.time = Test::host + 16600 + (stamped ? 1801 : 0);
+    t.lead->complete(t.id - 1, stamped ? Test::gpu + 16600 : 0);
+    t.next(21600);
+    assert(!t.waits && !t.pads);
+  }
+  std::puts("PASS 21 pacing cases, 30 wide-mode checks");
 }

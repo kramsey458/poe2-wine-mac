@@ -16,6 +16,9 @@ namespace dxmt {
 template<class Timer>
 class FramePacing {
 public:
+  // Wide mode also accepts a steady 14.8 to 25 ms GPU cadence. Opt-in only.
+  explicit FramePacing(bool wide = false) : longest_(wide ? 25000 : 14800) {}
+
   struct Sample {
     std::shared_ptr<FramePacing> source;
     uint64_t id = 0;
@@ -39,7 +42,11 @@ public:
       std::lock_guard<typename Timer::Mutex> lock(mutex_);
       const auto step = gpu - gpu_;
       const auto drift = host - host_ - step;
-      if (!gpu_ || !gpu || id != done_ + 1 || step < 7200 || step > 14800 ||
+      // Never sleep on a stale long period. Drop it as soon as one step
+      // moves by a quarter. Below 14.8 ms this leaves the estimate alone.
+      const bool jump = settled_ && std::max(step, period_) > 14800 &&
+          (step * 4 < period_ * 3 || step * 4 > period_ * 5);
+      if (!gpu_ || !gpu || id != done_ + 1 || step < 7200 || step > longest_ || jump ||
           drift < -1800 || drift > 1800) {
         settled_ = 0;
       } else {
@@ -84,8 +91,10 @@ private:
     if (elapsed < 0 || elapsed >= period_) return;
     // Preserve the high-water CPU demand estimate. Mutable predictions
     // can shorten the budget, never push it beyond this frame's deadline.
-    const auto reserve = timed_pair ? std::max<int64_t>(4750, demand)
-                                    : std::max<int64_t>(8050, demand + 1650);
+    // A long period also misses by more. Only wide mode can exceed 14.8 ms.
+    const auto margin = period_ > 14800 ? period_ / 16 : 0;
+    const auto reserve = margin + (timed_pair ? std::max<int64_t>(4750, demand)
+                                              : std::max<int64_t>(8050, demand + 1650));
     const auto deadline = std::min(host_ + int64_t(id - done_) * period_ - reserve,
                                    start + (timed_pair ? 8000 : 6700));
 
@@ -128,6 +137,7 @@ private:
     if (check - start < 4800 && until - check >= 1750) Timer::pad();
   }
 
+  const int64_t longest_;
   std::atomic<int64_t> returned_{0}, demand_{12500};
   std::atomic<uint64_t> last_id_{0}, skip_{0};
   typename Timer::Mutex mutex_;

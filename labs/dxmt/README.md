@@ -134,6 +134,8 @@ Use the [grid build](Grid.md#build-and-check) with the source bridge. Request tw
 
 The existing completion worker signals a per-swapchain timer. After five consistent GPU intervals the presenter can wait once for the previous completion and add at most one requested millisecond. The total planned wait stays under 6.7 ms. The OS can oversleep. The predictor backs off after a late wake or a long CPU frame. A missing timestamp or skipped frame resets its history. Ordinary non-waitable swapchains also skip an unused semaphore operation.
 
+By default the predictor only accepts GPU intervals from 7.2 to 14.8 ms, so it stays off in heavy scenes near 60 FPS. `DXMT_LAB_PACING_WIDE=1` also accepts a steady 14.8 to 25 ms. It keeps the same wait limits, adds a margin of one sixteenth of the interval and resets when one interval changes by more than a quarter. It can only help when the GPU is the limit and the game spends under about 8 ms between presents. A longer CPU part or a fence wait still turns pacing off first. This has been checked with a simulated clock only. It has not been measured on a display or in the game.
+
 ### What we measured
 
 On one M5 Pro in a stationary Clearfell scene, an earlier prototype alternated modes every 300 frames. Each result below uses 960 frames after discarding the first 60 of each block. We measured **previous Present return to next display**. The game may read controls at another time, so this is only a proxy for input delay.

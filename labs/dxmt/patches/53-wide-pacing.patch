@@ -1,0 +1,14 @@
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -201,7 +201,10 @@
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+       signal_ = std::make_shared<FrameSignal>(frame_latency);
+     if (grid_ && !signal_ && env::getEnvVar("DXMT_LAB_INPUT_PACING") == "1") {
+-      lead_ = std::make_shared<PresentLead>();
++      const bool wide = env::getEnvVar("DXMT_LAB_PACING_WIDE") == "1";
++      if (wide)
++        Logger::info("LABPACING wide");
++      lead_ = std::make_shared<PresentLead>(wide);
+       smooth_ = grid_ == 76 && env::getEnvVar("DXMT_LAB_DIRECT_PRESENT") == "adaptive";
+     }
+ 

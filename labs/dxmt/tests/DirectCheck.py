@@ -31,7 +31,7 @@ def program(src):
         ("[cmdbuf respondsToSelector:@selector(presentDrawable:atTime:)]", "(reply != NoTime)"),
         ("[drawable respondsToSelector:@selector(layer)]", "(reply != NoLayerAPI)"),
         ("[drawable respondsToSelector:@selector(texture)]", "(reply != NoTextureAPI)"),
-        ("layer.", "layer->"), ("trace_drawable(drawable);", "++traced;"),
+        ("layer.", "layer->"), ("trace_drawable(cmdbuf, drawable);", "++traced;"),
         ("[cmdbuf presentDrawable:drawable atTime:CACurrentMediaTime()];", "++timed;"),
     ):
         if before not in native:
@@ -93,9 +93,10 @@ struct Queue {
   }
 };
 namespace env {
-std::string_view pacing, mode;
+std::string_view pacing, mode, wide;
 std::string_view getEnvVar(std::string_view name) {
   if (name == "DXMT_LAB_INPUT_PACING") return pacing;
+  if (name == "DXMT_LAB_PACING_WIDE") return wide;
   assert(name == "DXMT_LAB_DIRECT_PRESENT");
   return mode;
 }
@@ -136,7 +137,16 @@ struct Case {
     reply = response;
 ''' + cut(swap, "    if (grid_ && !signal_ && env::", "    if (desc_.Width == 0") + r'''
 ''' + cut(swap, "    const bool scaled = grid_", "    const auto dimension =") + r'''
-    if (lead_) lead_ = t.lead;
+    const bool wide = lead_ && env::wide == "1";
+    assert(logged == wide);
+    logged = 0;
+    if (lead_) { // The constructed object decides, whatever the caller requested.
+      Test heavy(lead_, 16600);
+      heavy.present(5000, true);
+      assert(heavy.waits == wide);
+      lead_ = t.lead;
+      t.waits = t.limit = t.first = 0;
+    }
     t.time = Test::host + 5000;
     PresentBase(interval, flags, parameters ? &params : nullptr);
     assert(timed + plain + duration == (expect != NoSubmit));
@@ -165,6 +175,14 @@ int main(int argc, char **argv) {
     env::mode = mode;
     Case{}.run(Responsive);
   }
+  for (auto wide : {"0", "01", "true", "1"}) {
+    env::wide = wide;
+    Case{}.run(Responsive);
+  }
+  env::pacing = ""; // Wide alone never enables pacing.
+  Case{}.run(Standard);
+  env::pacing = "1";
+  env::wide = "";
   env::mode = "adaptive";
 #define CASE(change, expected) do { Case c; change; c.run(expected); } while (false)
   CASE(c.grid_ = 0, Standard);
