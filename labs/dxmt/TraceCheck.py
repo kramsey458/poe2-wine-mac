@@ -30,6 +30,36 @@ class Synthetic(unittest.TestCase):
         del policies[120]
         with self.assertRaises(ValueError): present.compare(markers, policies, 0, 1)
 
+    def test_binding_pairs(self):
+        # Synthetic mode 6. Include a large constant first-position penalty.
+        # The two arms receive exactly the same four rounds of warmup.
+        rows = ["LABMESH eager", "LABMESH lazy"]
+        for r in range(20):
+            for p in range(2):
+                arm = p ^ ((r ^ (r // 4)) & 1)
+                seq = 4*r + p*2 + 1
+                start = seq * 1000000
+                end = start + (100 - arm*5 + (1-p)*20)*1000
+                rows.append(f"LABGPU {seq} execute 1 0 1 0 {start} {end} 0")
+                rows.append(f"LABGPU {seq+1} signal 0 0 0 0 {end} {end} 0")
+        rows.append("LABEND 80 80")
+        for r in range(4, 20):
+            for arm in range(2):
+                p = arm ^ ((r ^ (r // 4)) & 1)
+                rows.append(f"LABBIND 6 {r-4} {arm} 1 {50 - arm*3 + (1-p)*30} 20 {11 + arm}")
+        rows.append("PASS bindings arm=2 frames=40 draws=1036 bytes=1310720")
+        raw = "\n".join(rows)
+        self.path.write_text(raw)
+        result = run.evaluate_bindings("bindings-gs", self.path, report)
+        self.assertEqual(result["geometry"][2], (3, 2, 5))
+        for before, after in (("LABMESH lazy", "LABMESH eager"), ("LABEND 80 80", ""),
+                              ("LABBIND 6 1 0", "LABBIND 6 1 1"), ("bytes=1310720", "bytes=1"),
+                              ("LABGPU 3 execute 1", "LABGPU 3 execute 2")):
+            self.assertIn(before, raw)
+            self.path.write_text(raw.replace(before, after))
+            with self.assertRaises(ValueError):
+                run.evaluate_bindings("bindings-gs", self.path, report)
+
     def test_concurrent_readers(self):
         raw = ("READERS BEGIN workers=4 waves=64 hz=10000000\n"
                "READERS SAMPLE overlap=61 span_us=45.12 mean_skew_us=0.15 call50_us=0.40 "

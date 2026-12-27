@@ -18,6 +18,10 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Draw submission and geometry
+
+Current source builds defer unused Metal object and mesh bindings for ordinary DX12 draws. They also fix vertex offsets and index widths on geometry draws. The [paired tests](RUN.md#draw-bindings) check direct and indirect output against a CPU reference. See the [CPU measurements](../../docs/Performance.md#recording-changing-draws) for the cost on changing and unchanged draws.
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
