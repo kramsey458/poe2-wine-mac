@@ -22,6 +22,8 @@ BRIDGE = "e45f6c936ac61e241c40b86a49f1ac59706de68bb392b32d5be5b8e1ed585ca0"
 DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 PIPELINE_CASES = {"pipelines": "off", "pipelines-verify": "verify", "pipelines-reuse": "reuse"}
+READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
+PIPELINE_CASES.update(READER_CASES)
 DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
@@ -285,9 +287,39 @@ def evaluate_pipelines(text, mode):
     return f"{expected} mode={mode} hits={vs+ps} evictions={evicted}"
 
 
+def evaluate_readers(text, mode):
+    expected = "READERS PASS warm=256 parallel=256 pixels=16384"
+    require(text.splitlines().count(expected) == text.count("READERS PASS") == 1
+            and "RESULT:" not in text and "LABPAIR" not in text, "Wrong reader workload")
+    start = r"^READERS BEGIN workers=4 waves=64 hz=[1-9][0-9]*$"
+    require(len(re.findall(start, text, re.M)) == text.count("READERS BEGIN") == 1,
+            "Missing reader clock")
+    fields = "span_us mean_skew_us call50_us call95_us wave50_us wave95_us".split()
+    pattern = r"^READERS SAMPLE overlap=([0-9]+) " + " ".join(k + r"=[0-9]+\.[0-9]{2}" for k in fields)
+    samples = list(re.finditer(pattern + "$", text, re.M))
+    require(len(samples) == text.count("READERS SAMPLE") == 1 and 1 <= int(samples[0][1]) <= 64,
+            "Missing overlapping pipeline calls")
+    rows = [line.split("LABSTAGES ", 1)[1].split() for line in text.splitlines() if "LABSTAGES " in line]
+    require(bool(rows) == (mode == "reuse"), "Unexpected reader cache mode")
+    if rows:
+        require(all(len(row) == 11 and row[0] == "reuse" and
+                    all(n.isascii() and n.isdigit() for n in row[1:]) and row[-1] == "0"
+                    for row in rows), "Invalid reader counters")
+        # Concurrent counters are only compared at the two quiescent boundaries.
+        for attempt, hits in ((512, 252), (1024, 508)):
+            found = [r for r in rows if r[1] == str(attempt)]
+            require(len(found) == 1 and list(map(int, found[0][2:9])) ==
+                    [hits, hits, hits*2, 0, 8, 0, 0] and 0 < int(found[0][9]) <= 8*1024*1024,
+                    "Unexpected translation, eviction or bypass in the warm reader workload")
+        require(max(int(r[1]) for r in rows) == 1024, "Extra reader calls")
+    return expected + " " + samples[0][0]
+
+
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
+    if case in READER_CASES:
+        return evaluate_readers(text, READER_CASES[case])
     if case in PIPELINE_CASES:
         return evaluate_pipelines(text, PIPELINE_CASES[case])
     if case == "companion":
@@ -537,7 +569,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
                 if case in FILTERS:
                     probe_env["DXMT_LAB_DISTRIBUTE"] = FILTERS[case][1]
-            command([env["WINELOADER"], "C:\\" + programs[case].name], drive, probe_env, log, 90)
+            args = [env["WINELOADER"], "C:\\" + programs[case].name]
+            command(args + (["--readers"] if case in READER_CASES else []), drive, probe_env, log, 90)
             results[case] = evaluate(case, log, report)
             print(results[case], flush=True)
     finally:

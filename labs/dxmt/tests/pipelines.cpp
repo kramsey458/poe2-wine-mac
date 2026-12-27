@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -193,8 +194,7 @@ static void report(Order order, LONGLONG hz, const std::vector<LONGLONG> &times)
     std::fflush(stdout);
 }
 
-static Pipelines measure(ID3D12Device *device, const Roots &roots, Order order,
-                         const Bank &original, const Bank &copy) {
+static D3D12_GRAPHICS_PIPELINE_STATE_DESC baseDescriptor() {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.SampleMask = ~0u;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -213,6 +213,13 @@ static Pipelines measure(ID3D12Device *device, const Roots &roots, Order order,
     desc.RTVFormats[0] = format;
     desc.SampleDesc.Count = 1;
 
+    return desc;
+}
+
+static Pipelines measure(ID3D12Device *device, const Roots &roots, Order order,
+                         const Bank &original, const Bank &copy) {
+    auto desc=baseDescriptor();
+    auto &blend=desc.BlendState.RenderTarget[0];
     Pipelines pso(count);
     std::vector<LONGLONG> times(pso.size());
     LARGE_INTEGER freq{};
@@ -359,11 +366,117 @@ static void verify(ID3D12Device *d, const Roots &roots, const Pipelines &pso, Or
     require(!bad,"atlas mismatch");
 }
 
+// Lab-only four-way warm graphics stage probe. All timers exclude submission.
+namespace simultaneous {
+constexpr UINT workers=4, waves=count/workers;
+constexpr UINT index(UINT w, UINT lane) { return (w/16)*64 + w%16 + lane*16; }
+static constexpr bool plan() {
+    bool seen[count]{};
+    for (UINT w=0; w<waves; ++w) {
+        const auto ref=trial(Order::Create,index(w,0));
+        for (UINT lane=0; lane<workers; ++lane) {
+            UINT i=index(w,lane);
+            if (i>=count || seen[i]) return false;
+            seen[i]=true;
+            const auto c=trial(Order::Create,i);
+            if (c.v!=ref.v || c.p!=ref.p || c.slot!=ref.slot || (lane && c.mask==ref.mask)) return false;
+        }
+    }
+    return true;
+}
+static_assert(plan() && workers==4 && count==256);
+struct Batch {
+    ID3D12Device *device;
+    std::vector<D3D12_GRAPHICS_PIPELINE_STATE_DESC> desc{count};
+    Pipelines states=Pipelines(count);
+    LONGLONG start[count]{}, end[count]{};
+    HRESULT status[count]{};
+    alignas(64) std::atomic<UINT> arrivals{0};
+};
+struct Lane { Batch *batch; UINT lane; };
+static DWORD WINAPI create(void *arg) {
+    const auto lane=*static_cast<Lane *>(arg);
+    auto &b=*lane.batch;
+    for (UINT w=0; w<waves; ++w) {
+        UINT i=index(w,lane.lane);
+        b.arrivals.fetch_add(1,std::memory_order_acq_rel);
+        while (b.arrivals.load(std::memory_order_acquire)<(w+1)*workers) YieldProcessor();
+        b.start[i]=ticks();
+        b.status[i]=b.device->CreateGraphicsPipelineState(&b.desc[i],IID_PPV_ARGS(&b.states[i]));
+        b.end[i]=ticks();
+    }
+    return 0;
+}
+static void run(ID3D12Device *device, const Bank &original) {
+    const auto roots=layouts(device,Order::Create);
+    const std::array<Bank,workers> banks={original,original,original,original};
+    Batch b{device};
+    for (UINT w=0; w<waves; ++w) for (UINT lane=0; lane<workers; ++lane) {
+        UINT i=index(w,lane);
+        const Case c=trial(Order::Create,i);
+        const auto &v=banks[lane][c.v-1], &p=banks[lane][c.p+3];
+        require(v.data()!=original[c.v-1].data() && p.data()!=original[c.p+3].data(),"reader storage");
+        auto &desc=b.desc[i];
+        desc=baseDescriptor();
+        desc.VS={v.data(),v.size()}; desc.PS={p.data(),p.size()};
+        desc.pRootSignature=roots[c.slot].Get();
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask=BYTE(c.mask);
+    }
+    // Preheat all 128 pipeline descriptions and eight stage keys on one creator.
+    for (UINT i=0; i<count; ++i) {
+        ComPtr<ID3D12PipelineState> warm;
+        OK(device->CreateGraphicsPipelineState(&b.desc[i],IID_PPV_ARGS(&warm)));
+        require(warm!=nullptr,"null warm PSO");
+    }
+    LARGE_INTEGER hz{}; require(QueryPerformanceFrequency(&hz) && hz.QuadPart>0,"frequency");
+    std::printf("READERS BEGIN workers=4 waves=64 hz=%lld\n",hz.QuadPart);
+    HANDLE threads[workers]{}; Lane jobs[workers]{};
+    for (UINT j=0; j<workers; ++j) {
+        jobs[j]={&b,j};
+        threads[j]=CreateThread(nullptr,0,create,&jobs[j],0,nullptr);
+        require(threads[j]!=nullptr,"reader thread");
+    }
+    require(WaitForMultipleObjects(workers,threads,TRUE,45000)==WAIT_OBJECT_0,"reader timeout");
+    for (auto thread:threads) {
+        DWORD code=1; require(GetExitCodeThread(thread,&code) && code==0,"reader exit");
+        CloseHandle(thread);
+    }
+    const double us=1e6/double(hz.QuadPart);
+    UINT overlap=0;
+    double span=0,skew=0;
+    std::vector<LONGLONG> perCall,perWave;
+    for (UINT w=0; w<waves; ++w) {
+        LONGLONG first=b.start[index(w,0)], latest=first, last=b.end[index(w,0)], earliest=last;
+        for (UINT j=0; j<workers; ++j) {
+            UINT i=index(w,j);
+            require(b.status[i]==S_OK && b.states[i] && b.end[i]>=b.start[i],"reader PSO");
+            first=std::min(first,b.start[i]); latest=std::max(latest,b.start[i]);
+            earliest=std::min(earliest,b.end[i]); last=std::max(last,b.end[i]);
+            perCall.push_back(b.end[i]-b.start[i]);
+        }
+        overlap+=latest<earliest;
+        span+=us*(last-first); skew+=us*(latest-first);
+        perWave.push_back(last-first);
+    }
+    require(overlap!=0,"no simultaneous PSOs");
+    auto stats=[&](std::vector<LONGLONG> &v,UINT pct) {
+        std::sort(v.begin(),v.end()); return us*v[(pct*v.size()+99)/100-1];
+    };
+    const double p50=stats(perCall,50),p95=stats(perCall,95);
+    const double w50=stats(perWave,50),w95=stats(perWave,95);
+    std::printf("READERS SAMPLE overlap=%u span_us=%.2f mean_skew_us=%.2f call50_us=%.2f call95_us=%.2f wave50_us=%.2f wave95_us=%.2f\n",
+                overlap,span,skew/waves,p50,p95,w50,w95);
+    verify(device,roots,b.states,Order::Create);
+    std::puts("READERS PASS warm=256 parallel=256 pixels=16384");
+}
+}
+
 int main(int argc, char **argv) {
     const char *selected = argc==3 && std::strcmp(argv[1],"--order")==0 ? argv[2] : nullptr;
-    bool valid = argc==1;
+    bool readers = argc==2 && !std::strcmp(argv[1],"--readers");
+    bool valid = argc==1 || readers;
     for (Order order:orders) if (selected && !std::strcmp(selected,name(order))) valid=true;
-    require(valid,"usage: pipelines [--order create|evict|resident]");
+    require(valid,"usage: pipelines [--readers | --order create|evict|resident]");
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     ComPtr<IDXGIFactory1> factory;
     ComPtr<IDXGIAdapter1> adapter;
@@ -377,6 +490,7 @@ int main(int argc, char **argv) {
     OK(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)));
 
     const auto original = shaders();
+    if (readers) { simultaneous::run(device.Get(),original); return 0; }
     const auto copy = original;
     for (UINT i=0; i<original.size(); ++i) {
         require(!original[i].empty() && original[i].data()!=copy[i].data(), "shader storage");
