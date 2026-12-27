@@ -23,7 +23,8 @@ DXC = "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
 DLLS = ("winemetal", "dxgi", "d3d12")
 PIPELINE_CASES = {"pipelines": "off", "pipelines-verify": "verify", "pipelines-reuse": "reuse"}
 DXC_CASES = ("dxil", "switch", "dispatch", "groups", *PIPELINE_CASES)
-TEXTURE_CASES = ("lead-textures", "lead-texture-tiles")
+CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
+TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
 LEAD_CASES = ("lead", "lead-tiles", *PLACED_CASES, *TEXTURE_CASES)
 # Target macro, tile policy, pixels per image, number of eligible passes.
@@ -172,6 +173,8 @@ def compile_probe(case, src, drive, host):
         flags.append("-DTEST_OVERLAP")
     if case in TEXTURE_CASES:
         flags.append("-DTEST_TEXTURE_LEAD")
+    if case in CACHE_LEAD:
+        flags.append("-DTEST_CACHE_REPLAY")
     if case == "dxil":
         flags.append("-DUSE_DXIL")
     if case == "switch":
@@ -304,6 +307,21 @@ def evaluate(case, log, report):
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "signal"] * 2, f"Incomplete color copy in {log}")
         return expected
+    if case in CACHE_LEAD:
+        mode = CACHE_LEAD[case]
+        stats = [s.split("LABSTAGES ", 1)[1].split() for s in text.splitlines() if "LABSTAGES " in s]
+        if mode == "off":
+            require(not stats, "Unexpected shader cache activity")
+        else:
+            # Eight two-stage pipelines trigger the first mandatory cache report.
+            # WRITER, TEXTURE and BUFFER have distinct roots. Only TEXTURE repeats.
+            hits = ["10", "0"] if mode == "reuse" else ["0", "10"]
+            require(len(stats) == 1 and len(stats[0]) == 11 and
+                    stats[0][:9] == [mode, "16", "5", "5", *hits, "6", "0", "0"] and
+                    stats[0][10] == "0" and 0 < int(stats[0][9]) <= 8 * 1024 * 1024,
+                    "Expected five texture-stage pairs, six stores and no mismatch or bypass")
+        # Run every original texture-tiles validation including the 18 early reads.
+        case = "lead-texture-tiles"
     if case in LEAD_CASES:
         expected = "PASS dependency modes=4 batches=8 submissions=120 frames=48 images=144 checked=8810064 failed_batches=0"
         require(text.splitlines().count(expected) == 1, f"Missing dependency verdict in {log}")
@@ -507,6 +525,14 @@ def run_cases(work, host, env, cases, hashes, dxc):
                     probe_env["DXMT_LAB_HEAP_LEAD"] = "1"
                 if case in (*TEXTURE_CASES, "lead-mixed", "lead-overlap"):
                     probe_env["DXMT_LAB_TEXTURE_LEAD"] = "1"
+            if case in CACHE_LEAD:
+                # Keep compiler and dependency flags identical across all three arms.
+                # This is offscreen. No display, timing or input options belong here.
+                for option in ("COMPUTE", "TILES", "COLOR", "HEAP_LEAD", "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
+                    probe_env["DXMT_LAB_" + option] = "1"
+                probe_env["DXMT_LAB_DISTRIBUTE"] = "wide"
+                if CACHE_LEAD[case] != "off":
+                    probe_env["DXMT_LAB_STAGE_CACHE"] = CACHE_LEAD[case]
             if case in ("tiles", *FILTERS):
                 probe_env = dict(env, DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1")
                 if case in FILTERS:

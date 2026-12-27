@@ -165,6 +165,17 @@ struct Pipeline {
         p.NumRenderTargets = 1;
         p.RTVFormats[0] = format;
         p.SampleDesc.Count = 1;
+#ifdef TEST_CACHE_REPLAY
+        if (kind == TEXTURE) {
+            // Release every priming PSO. Only the sixth, final PSO is used for
+            // draws after the descriptor is rebound and the original lists replay.
+            for (unsigned i = 0; i < 5; ++i) {
+                ComPtr<ID3D12PipelineState> previous;
+                OK(d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&previous)));
+                require(previous != nullptr, "missing priming PSO");
+            }
+        }
+#endif
         OK(d->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pso)));
     }
 };

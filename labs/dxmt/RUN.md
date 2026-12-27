@@ -31,6 +31,12 @@ Read the three `.out` files under the scratch directory. `PIPELINES GROUP` repor
 
 The two enabled cases must report 316 hits per stage, 776 evictions and zero mismatches. In order, the fields after `LABSTAGES` are mode, lookup attempts, vertex hits, pixel hits, reuses, verified hits, stores, evictions, bypasses, retained bytes and mismatches. The counts are per device and cumulative. Concurrent workers can finish in a different order.
 
+### Reusing a shader that reads vertex textures
+
+Add `--case lead-cache-off --case lead-cache-verify --case lead-cache-reuse` to the same command to check scheduling. The additional cases use the DXBC dependency fixture. They release five texture pipelines before drawing with the sixth, then change bindings and replay command lists. A cache hit must restore the shader’s texture reads so a vertex can start early only when its input is ready.
+
+Every mode must match 8,810,064 offscreen pixels, join 48 passes and start 18 texture-dependent draws early. Verify and reuse must each report five hits per stage, six stores and zero mismatches. These checks exercise correctness, not the speed of a game.
+
 To check cache ownership and contention with synthetic handles, build this CPU test against the source tree produced above. Repeat with `-fsanitize=thread,undefined` for race detection.
 
 ```sh
