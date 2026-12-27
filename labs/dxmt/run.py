@@ -42,6 +42,8 @@ FILTERS = {
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
 BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings-inline": 3}
+OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
+BIND_CASES.update(OFFSET_CASES)
 SOURCE_CASES = (*BIND_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -179,6 +181,8 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
+        if case in OFFSET_CASES:
+            flags.append("-DBIND_OFFSETS")
     if case == "typed":
         flags.append("-DVIEW_DXIL")
     if case == "copy-burst":
@@ -490,12 +494,14 @@ def evaluate_bindings(case, log, report):
     rows, text = report.parse(log)
     verdict = f"PASS bindings arm={probe} frames={frames} draws=1036 bytes={32768 * frames}"
     require(text.splitlines().count(verdict) == 1 and len(rows) == 2 * frames, "Incomplete binding run")
-    require(re.findall(r"LABMESH (\w+)", text) == ["eager", "lazy"], "Missing binding pair")
+    policies = re.findall(r"LAB(?:MESH|OFFSETS) \w+", text)
+    expected = ["LABOFFSETS full", "LABOFFSETS offset"] if case in OFFSET_CASES else ["LABMESH eager", "LABMESH lazy"]
+    require(policies == expected, "Missing or conflicting binding pair")
     require(all(row[0] == ("signal" if i % 2 else "execute") and
                 (i % 2 or (row[1] > 0 and row[3] == 1 and row[-1] > row[-2]))
                 for i, row in enumerate(rows)), "Unexpected binding command sequence")
     require(all(a[1:5] == b[1:5] for a, b in zip(rows[0::4], rows[2::4])), "Different encoders")
-    if case == "bindings-inline":
+    if probe == 3:
         require(text.splitlines().count("LABINLINE 0 0 0 0 0") == text.count("LABINLINE ") == 1,
                 "Invalid inline index view readback matrix")
     names = ("unchanged", "sparse", "roots", "changing", "boundary", "indirect", "geometry", "inline")
@@ -533,14 +539,16 @@ def run_bindings(case, work, identity, env, exe, report):
     """Use two command lists in the same process and verify both readbacks."""
     from statistics import median
     runs = []
-    for i in range(4 if case == "bindings" else 2):
+    offsets = case in OFFSET_CASES
+    for i in range(2 if BIND_CASES[case] else 4):
         check_prefix(work, identity, env)
-        opts = dict(env, DXMT_LAB_BIND_PAIR="1")
+        opts = dict(env, DXMT_LAB_BIND_PAIR="offsets" if offsets else "1")
         log = work / f"{case}-{i:02d}.out"
         command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
         runs.append(evaluate(case, log, report))
+    labels = "full/offset" if offsets else "eager/lazy"
     output = [f"PASS {case} draws=1036 processes={len(runs)}",
-              "median us eager/lazy/paired saving (record+execute, through fence, execute GPU)"]
+              f"median us {labels}/paired saving (record+execute, through fence, execute GPU)"]
     for mode in runs[0]:
         pair = []
         for group in zip(*(run[mode] for run in runs)):

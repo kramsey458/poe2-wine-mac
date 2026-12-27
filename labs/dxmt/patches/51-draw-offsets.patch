@@ -1,0 +1,166 @@
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -377,32 +377,83 @@
+   }
+   const bool lazy_mesh_ = DeferMeshBindings();
+
+-  // An ordinary direct draw cannot read object or mesh buffers. Borrow its
+-  // immutable vertex commands until a consumer needs those same arguments.
+-  // Command storage stays live across CPU heap spills until allocator reset.
+-  struct PendingMesh {
+-    const wmtcmd_render_setbuffer *vertex = nullptr, *arguments = nullptr, *samplers = nullptr;
+-  } pending_mesh_;
++  // Normal operation fixes the policy once. The lab can create a full and
++  // an offset list on one device with the same lazy mesh policy.
++  static bool
++  UseDrawOffsets() {
++    static const auto pair = env::getEnvVar("DXMT_LAB_BIND_PAIR");
++    if (pair == "1")
++      return false; // Keep the original mesh comparison on full packets.
++    if (pair == "offsets") {
++      const bool use = env::getEnvVar("DXMT_LAB_DRAW_OFFSETS") == "1";
++      Logger::info(use ? "LABOFFSETS offset" : "LABOFFSETS full");
++      return use;
++    }
++    static const bool use = env::getEnvVar("DXMT_LAB_DRAW_OFFSETS") != "0";
++    return use;
++  }
++  const bool draw_offsets_ = lazy_mesh_ && UseDrawOffsets();
++
++  // Each pending table witnesses a full binding earlier in this render
++  // stream. Store the latest offset even when its packet omits the buffer.
++  // The command allocator owns the heap through recording and replay.
++  struct DrawTable {
++    obj_handle_t buffer = 0;
++    uint64_t offset = 0;
++  };
++  std::array<DrawTable, 3> pending_mesh_{};
+
+   void
+-  BindMeshTable(const wmtcmd_render_setbuffer &src, bool mesh) {
+-    auto bind = [&](WMTRenderCommandType stage) {
+-      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-      cmd.type = stage;
+-      cmd.buffer = src.buffer;
+-      cmd.offset = src.offset;
+-      cmd.index = src.index;
+-    };
+-    bind(WMTRenderCommandSetObjectBuffer);
+-    if (mesh) bind(WMTRenderCommandSetMeshBuffer);
++  BindBuffer(WMTRenderCommandType stage, uint8_t slot, DrawTable table) {
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd.type = stage;
++    cmd.buffer = table.buffer;
++    cmd.offset = table.offset;
++    cmd.index = slot;
++  }
++
++  void
++  BindMeshTable(uint8_t slot, DrawTable table) {
++    BindBuffer(WMTRenderCommandSetObjectBuffer, slot, table);
++    if (slot != SM50_BINDING_INDEX_VERTEX_BUFFER)
++      BindBuffer(WMTRenderCommandSetMeshBuffer, slot, table);
+   }
+
+   void
+   FlushMeshTables() {
+-    if (pending_mesh_.vertex) BindMeshTable(*pending_mesh_.vertex, false);
+-    if (pending_mesh_.arguments) BindMeshTable(*pending_mesh_.arguments, true);
+-    if (pending_mesh_.samplers) BindMeshTable(*pending_mesh_.samplers, true);
++    for (auto slot : {SM50_BINDING_INDEX_VERTEX_BUFFER, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                      SM50_BINDING_INDEX_STATIC_SAMPLERS})
++      if (pending_mesh_[slot].buffer)
++        BindMeshTable(slot, pending_mesh_[slot]);
+     pending_mesh_ = {};
++  }
++
++  template <uint8_t Slot>
++  void
++  BindDrawTable(uint64_t offset, bool defer_mesh) {
++    static_assert(Slot < 3);
++    constexpr bool fragment = Slot != SM50_BINDING_INDEX_VERTEX_BUFFER;
++    const DrawTable next{allocator_->gpu_heap_buffer_, offset};
++    auto &prior = pending_mesh_[Slot];
++    if (draw_offsets_ && defer_mesh && next.buffer && prior.buffer == next.buffer) {
++      auto update = [&](WMTRenderCommandType stage) {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
++        cmd.type = stage;
++        cmd.offset = offset;
++        cmd.index = Slot;
++      };
++      update(WMTRenderCommandSetVertexBufferOffset);
++      if constexpr (fragment)
++        update(WMTRenderCommandSetFragmentBufferOffset);
++    } else {
++      BindBuffer(WMTRenderCommandSetVertexBuffer, Slot, next);
++      if constexpr (fragment)
++        BindBuffer(WMTRenderCommandSetFragmentBuffer, Slot, next);
++    }
++    if (defer_mesh)
++      prior = next;
++    else
++      BindMeshTable(Slot, next);
+   }
+
+   VisibilityResultOffsetBumpState vro_state_;
+@@ -725,15 +776,7 @@
+     if (dirty_state_.test(DirtyState::VertexBuffer)) {
+       auto [Offset, Stride] = PopulateVertexBufferTable(1);
+       if (Stride) {
+-        auto &cmd_vsvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_vsvb.type = WMTRenderCommandSetVertexBuffer;
+-        cmd_vsvb.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_vsvb.offset = Offset;
+-        cmd_vsvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+-        if (defer_mesh)
+-          pending_mesh_.vertex = &cmd_vsvb;
+-        else
+-          BindMeshTable(cmd_vsvb, false);
++        BindDrawTable<SM50_BINDING_INDEX_VERTEX_BUFFER>(Offset, defer_mesh);
+       }
+       dirty_state_.clr(DirtyState::VertexBuffer);
+     }
+@@ -741,20 +784,7 @@
+     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
+       if (rootsig_graphics_) {
+         auto Offset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
+-        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
+-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_vsargbuf.offset = Offset;
+-        cmd_vsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+-        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
+-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_fsargbuf.offset = Offset;
+-        cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+-        if (defer_mesh)
+-          pending_mesh_.arguments = &cmd_vsargbuf;
+-        else
+-          BindMeshTable(cmd_vsargbuf, true);
++        BindDrawTable<SM50_BINDING_INDEX_ROOT_ARGUMENTS>(Offset, defer_mesh);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootArguments);
+     }
+@@ -762,20 +792,7 @@
+     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
+       if (rootsig_graphics_) {
+         auto Offset = EncodeStaticSamplers(rootsig_graphics_.ptr());
+-        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
+-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_vsargbuf.offset = Offset;
+-        cmd_vsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+-        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
+-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+-        cmd_fsargbuf.offset = Offset;
+-        cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+-        if (defer_mesh)
+-          pending_mesh_.samplers = &cmd_vsargbuf;
+-        else
+-          BindMeshTable(cmd_vsargbuf, true);
++        BindDrawTable<SM50_BINDING_INDEX_STATIC_SAMPLERS>(Offset, defer_mesh);
+       }
+       dirty_state_.clr(DirtyState::GraphicsRootSignature);
+     }
