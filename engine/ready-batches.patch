@@ -1,0 +1,195 @@
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 71fcd60..07a6449 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1061,6 +1061,7 @@ static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
+  * shared slot are both required. An older server returns no such reply. */
+ static const struct read_ticket_page *read_page;
+ static UINT64 read_witness[65536];
++BOOL use_ready_batches;
+ static unsigned int read_serial;  /* writers hold fd_cache_mutex */
+
+ void init_read_tickets(void)
+@@ -1068,12 +1069,14 @@ void init_read_tickets(void)
+     static const WCHAR nameW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s','\\',
+                                   '_','_','w','i','n','e','_','s','e','s','s','i','o','n',0};
+     const char *mode = getenv( "POE_WINE_READ_TICKETS" );
++    const char *batches = getenv( "POE_WINE_READY_BATCHES" );
+     UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
+     OBJECT_ATTRIBUTES attr;
+     struct stat st;
+     HANDLE section;
+     int fd, needs_close;
+
++    use_ready_batches = batches && !strcmp( batches, "1" );
+     if (!mode || strcmp( mode, "1" )) return;
+     InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
+     if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) return;
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 21bb57c..406688e 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -70,6 +70,7 @@
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/server.h"
++#include "wine/poe_read_ticket.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
+ #include "msync.h"
+@@ -3034,6 +3035,7 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
+     HANDLE wait_handle = NULL;
+     unsigned int status;
+     ULONG i = 0;
++    struct ready_batch batch;
+
+     TRACE( "%p %p %u %p %p %u\n", handle, info, count, written, timeout, alertable );
+
+@@ -3041,22 +3043,45 @@ NTSTATUS WINAPI NtRemoveIoCompletionEx( HANDLE handle, FILE_IO_COMPLETION_INFORM
+
+     while (i < count)
+     {
++        unsigned int room = 0, received = 0, j;
++        if (use_ready_batches && !alertable && count - i > 1)
++        {
++            /* Don't speculatively dequeue a second page of output. */
++            unsigned int slots = (4096 - ((ULONG_PTR)&info[i] & 4095)) / sizeof(*info);
++            if (slots > 1) room = min( READY_EXTRA, min( slots - 1, count - i - 1 ));
++        }
++
+         SERVER_START_REQ( remove_completion )
+         {
+             req->handle = wine_server_obj_handle( handle );
+             req->alertable = alertable;
++            if (room) wine_server_set_reply( req, &batch, READY_BYTES(room) );
+             if (!(status = wine_server_call( req )))
+             {
+                 info[i].CompletionKey             = reply->ckey;
+                 info[i].CompletionValue           = reply->cvalue;
+                 info[i].IoStatusBlock.Information = reply->information;
+                 info[i].IoStatusBlock.Status      = reply->status;
++                if (room) received = wine_server_reply_size( reply );
+             }
+             else wait_handle = wine_server_ptr_handle( reply->wait_handle );
+         }
+         SERVER_END_REQ;
+         if (status != STATUS_SUCCESS) break;
+         ++i;
++        if (received >= READY_BYTES(0) && batch.count <= room && received == READY_BYTES(batch.count))
++        {
++            for (j = 0; j < batch.count; j++, i++)
++            {
++                info[i].CompletionKey             = batch.item[j].key;
++                info[i].CompletionValue           = batch.item[j].value;
++                info[i].IoStatusBlock.Information = batch.item[j].information;
++                info[i].IoStatusBlock.Status      = batch.status[j];
++            }
++            /* The server observed the empty queue after at least one
++             * successful dequeue. This call must not enter a second wait. */
++            if (batch.count < room) break;
++        }
+     }
+     if (i || (status != STATUS_PENDING && status != STATUS_USER_APC))
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index e93a0e5..7527722 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -268,6 +268,7 @@ extern unsigned int server_wait( const union select_op *select_op, data_size_t s
+ extern unsigned int server_wait_for_object( HANDLE handle, BOOL alertable, const LARGE_INTEGER *timeout );
+ extern unsigned int server_queue_process_apc( HANDLE process, const union apc_call *call,
+                                               union apc_result *result );
++extern BOOL use_ready_batches;
+ extern void init_read_tickets(void);
+ extern UINT64 snapshot_read_ticket( HANDLE handle );
+ extern BOOL read_ticket_valid( HANDLE handle, UINT64 snapshot );
+diff --git a/include/wine/poe_read_ticket.h b/include/wine/poe_read_ticket.h
+index 9d0d452..660e224 100644
+--- a/include/wine/poe_read_ticket.h
++++ b/include/wine/poe_read_ticket.h
+@@ -17,4 +17,25 @@ struct read_ticket_page
+ C_ASSERT( READ_TICKET_OFFSET == 0x100000 );
+ C_ASSERT( sizeof(struct read_ticket_page) == 0x10000 );
+
++/* Optional remove_completion tail for up to 15 already queued messages.
++ * The fixed reply carries the first one. Group the status words together
++ * so the other fields stay naturally aligned. The complete reply, including
++ * the ordinary header, fits in a 512-byte pipe write. A zero-length tail
++ * is the original protocol. A short batch includes a final empty poll. */
++#define READY_EXTRA 15
++struct ready_completion
++{
++    apc_param_t key, value, information;
++};
++struct ready_batch
++{
++    unsigned int count;
++    unsigned int status[READY_EXTRA];
++    struct ready_completion item[READY_EXTRA];
++};
++#define READY_BYTES(n) (offsetof(struct ready_batch, item) + (n) * sizeof(struct ready_completion))
++C_ASSERT( sizeof(struct ready_completion) == 24 );
++C_ASSERT( READY_BYTES(READY_EXTRA) == sizeof(struct ready_batch) );
++C_ASSERT( sizeof(union generic_reply) + sizeof(struct ready_batch) <= 512 );
++
+ #endif
+diff --git a/server/completion.c b/server/completion.c
+index c358b76..d421bf8 100644
+--- a/server/completion.c
++++ b/server/completion.c
+@@ -34,6 +34,7 @@
+ #include "file.h"
+ #include "handle.h"
+ #include "request.h"
++#include "wine/poe_read_ticket.h"
+
+
+ static const WCHAR completion_name[] = {'I','o','C','o','m','p','l','e','t','i','o','n'};
+@@ -323,6 +324,38 @@ DECL_HANDLER(add_completion)
+     release_object( completion );
+ }
+
++/* Nonalertable Ex calls with a sole registered reader can take a bounded
++ * prefix of the FIFO in one server turn. Allocate the optional reply before
++ * removing anything else. Failure leaves the ordinary single packet intact. */
++static void more_completions( struct completion *port, data_size_t size )
++{
++    struct ready_batch *batch;
++    struct list *entry;
++    struct comp_msg *msg;
++    unsigned int i, capacity;
++
++    if (size < READY_BYTES(1) || size > sizeof(*batch)) return;
++    capacity = (size - READY_BYTES(0)) / sizeof(*batch->item);
++    if (size != READY_BYTES(capacity)) return;
++    if (list_tail( &port->wait_queue ) != &current->completion_wait->wait_queue_entry ||
++        current->completion_wait->msg) return;
++    if (!(batch = calloc( 1, sizeof(*batch) ))) return;
++
++    for (i = 0; i < capacity && (entry = list_head( &port->queue )); ++i)
++    {
++        list_remove( entry );
++        port->depth--;
++        msg = LIST_ENTRY( entry, struct comp_msg, queue_entry );
++        batch->status[i] = msg->status;
++        batch->item[i].key = msg->ckey;
++        batch->item[i].value = msg->cvalue;
++        batch->item[i].information = msg->information;
++        free( msg );
++    }
++    batch->count = i;
++    set_reply_data_ptr( batch, READY_BYTES(i) );
++}
++
+ /* get completion from completion port */
+ DECL_HANDLER(remove_completion)
+ {
+@@ -367,7 +400,8 @@ DECL_HANDLER(remove_completion)
+         reply->information = msg->information;
+         free( msg );
+         reply->wait_handle = 0;
++        if (!req->alertable && get_reply_max_size()) more_completions( completion, get_reply_max_size() );
+         if (list_empty( &completion->queue )) reset_sync( completion->sync );
+     }
+
+     release_object( completion );

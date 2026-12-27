@@ -64,7 +64,7 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 
 ## Optional file read experiment
 
-With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Omit the switch to turn it off. [See when it helps and how to measure it](../../docs/ReadCompletions.md).
+With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).
 
 ## Investigating pauses
 
