@@ -130,10 +130,11 @@ def call(action, *args):
 
 TIMING = ("standard", "responsive", "smooth")
 SHADERS = ("off", "reuse", "verify")
+FILTERS = ("original", "stable")
 
 
 def preference_file(folder, item, kind):
-    need(kind in ("timing", "shaders"), "Unknown preference.")
+    need(kind in ("timing", "shaders", "filter"), "Unknown preference.")
     # Bind to both the approved profile path and the exact driver stamp.
     return folder / (kind + "-" + hashlib.sha256(encode(item)).hexdigest() + ".json")
 
@@ -160,14 +161,21 @@ def selected_shaders(path):
     return selected_setting(path, SHADERS, "Unknown shader mode. Choose H to reset it.")
 
 
-def verify_or_play(item, start=False, timing="standard", shaders="off"):
+def selected_filter(path):
+    return selected_setting(path, FILTERS, "Unknown picture filter. Choose F to reset it.")
+
+
+def verify_or_play(item, start=False, timing="standard", shaders="off", image_filter="original"):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
     need(timing in TIMING, "Choose a listed frame timing.")
     need(shaders in SHADERS, "Choose a listed shader mode.")
+    need(image_filter in FILTERS, "Choose a listed picture filter.")
     extra = [] if timing == "standard" else ["--timing", timing]
     if shaders != "off":
         extra += ["--shaders", shaders]
+    if image_filter != "original":
+        extra += ["--filter", image_filter]
     call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"], *extra)
 
 
@@ -291,7 +299,7 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "check", "timing", "shaders"):
+        if args.action in ("start", "check", "timing", "shaders", "filter"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
@@ -310,8 +318,15 @@ def perform(folder, args):
                 durable(folder)
                 print("Saved shader mode for this renderer and profile.", args.mode.capitalize())
                 return
+            filter_pref = preference_file(folder, slots[0], "filter")
+            if args.action == "filter":
+                verify_or_play(slots[0], image_filter=args.mode)
+                save(filter_pref, args.mode)
+                durable(folder)
+                print("Saved picture filter for this renderer and profile.", args.mode.capitalize())
+                return
             return verify_or_play(slots[0], args.action == "start", selected_timing(pref),
-                                  selected_shaders(shader_pref))
+                                  selected_shaders(shader_pref), selected_filter(filter_pref))
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -386,7 +401,7 @@ def menu():
     print("PoE 2  •  DXMT source preview")
     print("G  Check game folder before setup     See labs/dxmt/Inputs.md for build instructions")
     print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
-    print("H  Shader reuse  (experimental)")
+    print("F  Picture filter     H  Shader reuse  (experimental)")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
@@ -397,6 +412,14 @@ def menu():
     if choice == "g":
         game = pick("Your installed standalone Windows x64 game folder")
         return argparse.Namespace(action="check-client", game=game, grid_76=choose_grid())
+    if choice == "f":
+        print("1  Original    Standard picture (default)")
+        print("2  Stable      Reduce shimmer in fine details on grid 76")
+        number = input("Choose 1 or 2, or press Return to cancel  ").strip()
+        if not number:
+            raise SystemExit(0)
+        need(number in ("1", "2"), "Choose one of the listed numbers.")
+        return argparse.Namespace(action="filter", mode=FILTERS[int(number)-1])
     if choice == "h":
         print("1  Off      Compile each pipeline normally (default)")
         print("2  Reuse    Keep matching vertex and pixel shaders in memory for this run")
@@ -456,6 +479,8 @@ def main():
     refresh.add_argument("--inputs", type=Path, required=True)
     for name in ("check", "start", "previous", "restore", "original", "recover"):
         actions.add_parser(name)
+    image = actions.add_parser("filter", allow_abbrev=False, help="Set the grid 76 picture filter")
+    image.add_argument("mode", choices=FILTERS)
     shaders = actions.add_parser("shaders", allow_abbrev=False, help="Set the current profile's shader mode")
     shaders.add_argument("mode", choices=SHADERS)
     timing = actions.add_parser("timing", allow_abbrev=False, help="Save the current profile's frame timing")

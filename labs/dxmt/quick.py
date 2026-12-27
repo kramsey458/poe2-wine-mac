@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 FILES = ("quick.py", "IterationCheck.py", "iterate.py", "TraceCheck.py", "present.py",
          "report.py", "run.py", "present_lead.hpp", "tests/present_lead.cpp")
 INDEX = ('BackbufferSizeMatched', 'HDRPQ', 'WithHDRMetadata', 'BackbufferIsSRGB',
-         'BackbufferIsMS', 'GammaEnabled', 'Reconstruct', 'Linear')
+         'BackbufferIsMS', 'GammaEnabled', 'Reconstruct', 'Linear', 'Stable')
 
 
 def require(ok, reason):
@@ -46,7 +46,7 @@ def shader(tree):
     require(expanded.strip() == msl.strip(), 'metal_header_out_of_sync')
     defs = dict(re.findall(r'kPresentFCIndex_(\w+)\s*=\s*(0x[0-9a-fA-F]+)', msl))
     count = len(defs)
-    require(count == 8 and all(int(defs.get(name, '0'), 16) == 256+i
+    require(count == len(INDEX) and all(int(defs.get(name, '0'), 16) == 256+i
             for i, name in enumerate(INDEX[:count])), 'unsupported_constants')
     require(all(f'function_constant(kPresentFCIndex_{s})' in msl and
                 f'kPresentFCIndex_{s}' in presenter for s in defs), 'unbound_constant')
@@ -133,7 +133,7 @@ def run(args):
         if args.negative:
             require(code.count('dxmt_reconstruct(source, input.uv)') == 1, 'negative_injection_unavailable')
             code = code.replace('dxmt_reconstruct(source, input.uv)', 'source.sample(present_fallback_sampler, input.uv)')
-        exe = compile_test(cache, "motion", [HERE / "native" / name for name in ("motion.mm", "motion.inc")],
+        exe = compile_test(cache, "motion", [HERE / "native" / name for name in ("motion.mm", "motion.inc", "detail.inc")],
                            ["-fobjc-arc", "-framework", "Metal", "-framework", "Foundation"])
         run = subprocess.run([exe], cwd=cache, input=code.encode(), stdout=subprocess.PIPE, timeout=30)
         require(run.returncode in (0, 1) and run.stdout, "Metal check did not complete")

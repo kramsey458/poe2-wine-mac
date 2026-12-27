@@ -23,6 +23,14 @@ Double-click **DXMT.command** in Finder. It opens a Terminal menu. Press a lette
 
 Build and Use never start the game. A check validates the local runtime and client layout. It cannot establish game compatibility. The profile contains its own installation and settings. This lab covers x64 imports and DX12. Keep personal scripts, helpers and credentials out of build inputs.
 
+## Picture filter on grid 76
+
+Close the game, open **DXMT.command**, then choose **F**. Press **2 · Stable** for steadier edges in motion, or **1 · Original** for the existing filter. Choose **C** to check the selection. Start the same profile as usual. Changing this preference does not install another copy of the game.
+
+Stable adjusts fine lines and colored edges in the last draw. Some low-contrast details may look softer. [See the measurements and limits](Grid.md#stable-filter). Retina keeps the original presentation path. The choice is saved for one profile and renderer version and resets to Original on a new build.
+
+The command-line equivalent is `python3 -IB labs/dxmt/desk.py filter stable` or `python3 -IB labs/dxmt/desk.py filter original`.
+
 ## Frame timing on grid 76
 
 With a verified grid 76 profile, open **DXMT.command**, press **T** and pick a number. This checks the selection without opening the game. **Start DXMT.command** remembers it for that profile and exact renderer build. Press **C** to check what will run.
@@ -60,7 +68,7 @@ The menu checks the local build before saving. **C** shows the selected mode. **
 - **X · Recover** completes an interrupted switch. Until recovery finishes, the menu blocks new launches. Keep the files in place, free space if needed and repeat **X**. If the problem was a moved directory, return it to its original path.
 - **P · Previous profile** changes which installation you use. Choose **V** to undo a graphics update in your current installation.
 
-**Updating to 0.20.0 from 0.17 through 0.19.5?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. This adds [shader reuse](#shader-reuse) and includes the [texture fixes](README.md#texture-detail-in-0195). The menu checks your selection first. If you haven’t picked a profile and there’s no current build, it looks for a saved 0.19.5 profile, then 0.19.4, then 0.19.0–0.19.3, then 0.17–0.18. It prints the path before rebuilding.
+**Updating to 0.21.0 from 0.17 through 0.20.0?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. This adds the [picture filter](#picture-filter-on-grid-76) and includes [shader reuse](#shader-reuse) and the [texture fixes](README.md#texture-detail-in-0195). The menu checks your selection first. If you haven’t picked a profile and there’s no current build, it looks for a saved 0.20.0 profile, then 0.19.5, then 0.19.4, then 0.19.0–0.19.3, then 0.17–0.18. It prints the path before rebuilding.
 
 The first refresh of a menu-built trial expects the matching `driver-build` folder next to `session`. The driver must match your saved build digest and the same x64 grid Wine engine. A different Wine build needs its own trial. A renderer update keeps the profile but cannot renew an expired sign-in. Enter account details only in the game.
 

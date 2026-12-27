@@ -47,6 +47,10 @@ Check verifies the stamped key Wine files, DXMT modules, prefix DLLs, mappings a
 
 For a grid 76 profile, add `--timing responsive` or `--timing smooth` to a single `play.py check` or `play.py play` command. The flag applies to that invocation only. Omit it to keep the original behavior. See [frame timing](Desk.md#frame-timing-on-grid-76) for the persistent Finder preference.
 
+## Optional picture filter
+
+On a grid 76 profile, add `--filter stable` to `check` or `play` to try the [Stable filter](Grid.md#stable-filter). It works with either timing choice and with shader reuse. Omit the flag or use `--filter original` for the existing filter. The flag lasts for one invocation. Use the [Finder menu](Desk.md#picture-filter-on-grid-76) to save a preference.
+
 ## Optional shader reuse
 
 Add `--shaders reuse` to `check` or `play` for one invocation. Both display modes support it. Choose `--shaders verify` to compare hits against fresh translations without using a cached result. Omitting the option leaves the cache off. The [Finder preference](Desk.md#shader-reuse) only applies to launches through that menu and its shortcuts.

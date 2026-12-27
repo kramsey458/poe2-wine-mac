@@ -14,6 +14,28 @@ The existing presentation draw samples the four nearest texels and four bilinear
 
 At 76/47 there are 34.6% fewer source pixels than backing pixels. Thin lines, distant objects and game text can soften or shimmer in motion. A reconstruction filter cannot recover detail the game did not draw. The experiment also used lower screen-space shadow resolution. It retained high textures, 16× filtering, high sun shadows and disabled dynamic resolution.
 
+## Stable filter
+
+Choose [**F → 2**](Desk.md#picture-filter-on-grid-76) in the menu, or add `--filter stable` to a grid 76 game launch. This sets `DXMT_LAB_STABLE=1` only for that game process. Original remains the default. If creating the Stable pipeline fails, the driver tries Original before the existing linear fallback.
+
+[Patch 41](patches/41-stable-grid.patch) changes the final Metal draw. The four center texels interpolate linearly. The same four outer taps shape fine detail. A weak signal around the center or a strong contrast within it reduces sharpening. Applying the same gain to red, green and blue prevents the channels from sharpening by different amounts at a colored edge. No frame history, extra pass or additional sample is needed.
+
+### What changed on the test Mac
+
+We measured error in how much the picture changes between frames, compared with reference motion. Smaller values mean a closer match. These are offscreen Metal scenes, measured in 8-bit color codes.
+
+| Moving detail | Original | Stable |
+| --- | ---: | ---: |
+| Antialiased strokes and sparks, 304 pixels wide | 12.03 | 11.84 |
+| Antialiased diagonals | 39.31 | 39.12 |
+| Point-sampled diagonals | 79.99 | 76.56 |
+| Antialiased grass | 6.29 | 6.19 |
+| Point-sampled grass | 20.51 | 20.22 |
+
+The change has limits. Static error on antialiased grass rose from 8.02 to 8.06. Both filters kept the 99th percentile color error on saturated two-color strokes to one code value. On the point-sampled strokes and sparks, simple linear filtering had less motion error than either filter.
+
+In separate 2432 × 1368 to 3008 × 1692 draws, both filters took about 0.24 ms per draw on an M5 Pro. This is the cost of reconstruction alone. The [motion check](Iteration.md#check-moving-detail-offscreen) exercises the embedded shader. We haven't measured the new filter during play.
+
 ## Build and check
 
 Use the tools, pinned DXMT checkout and x86_64 LLVM prefix in [the source build](README.md#reproduce-the-source-build). Run these commands from the repository root using fresh directories. Use `--win64-only` for a 64-bit client and 64-bit companions. Omit it for a dual-architecture Wine build. The companion option builds a matching D3D11 module for separate utilities. The game still uses DX12.
@@ -39,7 +61,7 @@ python3 -I labs/dxmt/run.py --lab-grid --engine grid-wine/engine --build grid-dx
   --dxc dxc_2026_11_26.zip --scratch grid-probes
 ```
 
-The grid test compiles the driver's actual coordinate helpers at all 23 numerators. The native Metal test covers eight images including constant colors, hard edges, fine lines and a repeated pattern. Both checks run without a game or sign-in. The Wine probes exclude the screen grid so their pixel references remain comparable.
+The grid test compiles the driver's actual coordinate helpers at all 23 numerators. The native Metal test covers eight images including constant colors, hard edges, fine lines and a repeated pattern. Mode 3 is Original and mode 4 is Stable. Both checks run without a game or sign-in. The Wine probes exclude the screen grid so their pixel references remain comparable.
 
 ## Local observations
 

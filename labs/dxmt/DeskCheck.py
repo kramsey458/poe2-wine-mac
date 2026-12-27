@@ -55,6 +55,31 @@ class Desk(unittest.TestCase):
     def build(self):
         self.action("build", grid_76=True, **{k:self.tmp/k for k in desk.FIELDS})
 
+    def test_picture_filter_saved_after_check_and_scoped_to_build(self):
+        self.use(self.one, A)
+        path = desk.preference_file(self.folder, desk.entry(str(self.one), A), "filter")
+        self.assertEqual(desk.selected_filter(path), "original")
+        self.action("timing", mode="responsive")
+        self.action("shaders", mode="reuse")
+        with patch("builtins.input", side_effect=["F", "2"]):
+            desk.perform(self.folder, desk.menu())
+        self.assertEqual(self.run.call_args[0][0][3], "check")
+        self.assertEqual(desk.selected_filter(path), "stable")
+        self.action("start")
+        self.assertEqual(self.run.call_args[0][0][-6:],
+                         ["--timing", "responsive", "--shaders", "reuse", "--filter", "stable"])
+        for folder, stamp in ((self.two, A), (self.one, B)):
+            self.use(folder, stamp)
+            self.action("start")
+            self.assertNotIn("--filter", self.run.call_args[0][0])
+        self.use(self.one, A)
+        desk.save(path, "unknown")
+        with self.assertRaises(ValueError):
+            self.action("check")
+        self.action("filter", mode="original")
+        self.action("start")
+        self.assertNotIn("--filter", self.run.call_args[0][0])
+
     def test_shader_menu_and_rollback(self):
         self.use(self.one, A)
         first = desk.entry(str(self.one), A)

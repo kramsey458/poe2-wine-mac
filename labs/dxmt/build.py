@@ -34,7 +34,7 @@ SOURCE_PATCHES = (
     "26-output-reflection", "27-vertex-inputs", "28-buffer-groups", "29-pixel-loops", "30-record-fields",
     "31-partial-only", "32-dynamic-exits", "33-quad-exit", "34-texture-lead",
     "36-frame-signal", "37-input-pacing", "38-direct-present", "39-sampler-detail",
-    "40-shader-cache",
+    "40-shader-cache", "41-stable-grid",
 )
 
 

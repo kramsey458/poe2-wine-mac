@@ -12,8 +12,8 @@ constexpr unsigned W = 3008, H = 1692, X = 2432, Y = 1368;
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> q;
 static id<MTLTexture> target, lower, full;
-enum { Native, Nearest, Linear, Cubic };
-static id<MTLRenderPipelineState> pso[4];
+enum { Native, Nearest, Linear, Cubic, Stable, ModeCount };
+static id<MTLRenderPipelineState> pso[ModeCount];
 static void require(bool b, const char *what, NSError *err = nil) {
   if (!b) {
     fprintf(stderr, "failed %s %s\n", what, err ? err.localizedDescription.UTF8String : "");
@@ -46,13 +46,13 @@ static void init() {
 
   auto l = [gpu newLibraryWithSource:s options:opts error:&e];
   require(l != nil, "MSL", e);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < ModeCount; i++) {
     auto d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [l newFunctionWithName:@"vs_present_quad"];
     auto vals = [MTLFunctionConstantValues new];
-    for (unsigned j = 0; j < 8; j++) {
-      // Slot 0x100 and the two optional SDR reconstruction modes.
-      bool b = (j == 0 && i == Native) || (j == 6 && i == Cubic) || (j == 7 && (i == Linear || i == Cubic));
+    for (unsigned j = 0; j < 9; j++) {
+      bool b = (j == 0 && i == Native) || (j == 6 && i >= Cubic) ||
+               (j == 7 && i >= Linear) || (j == 8 && i == Stable);
       [vals setConstantValue:&b type:MTLDataTypeBool atIndex:0x100 + j];
     }
     d.fragmentFunction = [l newFunctionWithName:@"fs_present_quad" constantValues:vals error:&e];
@@ -118,7 +118,7 @@ void validate(int m) {
   std::vector<unsigned> ref = scene(W, H, m), src = scene(X, Y, m), out(W * H);
   [full replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:ref.data() bytesPerRow:W * 4];
   [lower replaceRegion:MTLRegionMake2D(0, 0, X, Y) mipmapLevel:0 withBytes:src.data() bytesPerRow:X * 4];
-  for (unsigned mode : {0, 1, 2, 3}) {
+  for (unsigned mode = Native; mode < ModeCount; ++mode) {
     draw(mode);
     [target getBytes:out.data() bytesPerRow:4 * W fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
     double ripple = 0;
@@ -129,7 +129,7 @@ void validate(int m) {
         signed d = int((out[z] >> 16) & 255) - int((ref[z] >> 16) & 255);
         mse += d * d;
         alpha += out[z] >> 24 != 255;
-        if (mode == Cubic) {
+        if (mode >= Cubic) {
           int i = floor((x + .5) * X / W - .5), j = floor((y + .5) * Y / H - .5);
           unsigned a = std::clamp(i, 0, int(X) - 1), b = std::clamp(i + 1, 0, int(X) - 1),
                    c = std::clamp(j, 0, int(Y) - 1) * X, e = std::clamp(j + 1, 0, int(Y) - 1) * X;
@@ -145,7 +145,7 @@ void validate(int m) {
       require(out == ref, "native equality");
     if (m == 3)
       require(out == ref, "constant color");
-    if (m == 4 && mode == Cubic)
+    if (m == 4 && mode >= Cubic)
       for (unsigned i = 0; i < W; i++) {
         int lo = 255, hi = 0;
         for (unsigned j = 0; j < 92; j++) {
@@ -155,7 +155,7 @@ void validate(int m) {
         }
         ripple = std::max(ripple, double(hi - lo));
       }
-    if (m == 4 && mode == Cubic) {
+    if (m == 4 && mode >= Cubic) {
       printf("ripple=%g\n", ripple);
       require(ripple <= 1, "vertical line modulation");
     }
@@ -175,7 +175,7 @@ int main() {
     for (int m : {3, 1, 2, 0, 4, 5, 6, 7})
       validate(m);
     // Alternate order after three warmups. Each timed sample uses seven draws.
-    for (unsigned mode : {1, 2, 3}) {
+    for (unsigned mode = Nearest; mode < ModeCount; ++mode) {
       std::vector<double> t[2], diff;
       for (int k = -3; k < 25; k++) {
         double dt = 0;

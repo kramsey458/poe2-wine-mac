@@ -1,0 +1,132 @@
+--- a/src/dxmt/dxmt_command_constants.hpp
++++ b/src/dxmt/dxmt_command_constants.hpp
+@@ -19,5 +19,6 @@
+ constexpr CONSTANT auto kPresentFCIndex_GammaEnabled = 0x105;
+ constexpr CONSTANT auto kPresentFCIndex_Reconstruct = 0x106;
+ constexpr CONSTANT auto kPresentFCIndex_Linear = 0x107;
++constexpr CONSTANT auto kPresentFCIndex_Stable = 0x108;
+
+ } // namespace dxmt
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -306,6 +306,7 @@
+
+ constant bool present_reconstruct [[function_constant(kPresentFCIndex_Reconstruct)]];
+ constant bool present_linear [[function_constant(kPresentFCIndex_Linear)]];
++constant bool present_stable [[function_constant(kPresentFCIndex_Stable)]];
+
+ // Display reconstruction. Keep the output inside the local 2x2 envelope.
+ // The four remote corners are omitted. Normalize the remaining weights
+@@ -319,13 +320,23 @@
+     const float2 cell = floor(p);
+     const float2 t = p - cell;
+     const float2 base = cell + 0.5f;
+-    const float slope = 0.66f;
+-    const float2 bulge = slope * t * (1.0f - t);
+-    const float2 neg = bulge * (t - 1.0f);
+-    const float2 pos = -bulge * t;
+-    const float2 hi = t * (slope + t * ((3.0f - 2.0f*slope) + (slope - 2.0f)*t));
+-    const float2 span = 1.0f + bulge;
+-    const float2 hiUnit = hi / span;
++    float2 bulge, neg, pos, hiUnit;
++    if (present_stable) {
++        // The two negative side weights sum to -1.2*t*(1-t). Keeping the
++        // centre phase linear avoids changing the width of a moving stroke.
++        const float2 k = t * (1.0f - t);
++        bulge = 1.2f * k;
++        neg = k * (0.61f * t - 0.905f);
++        pos = -k * (0.295f + 0.61f * t);
++        hiUnit = t;
++    } else {
++        const float slope = 0.66f;
++        bulge = slope * t * (1.0f - t);
++        neg = bulge * (t - 1.0f);
++        pos = -bulge * t;
++        const float2 hi = t * (slope + t * ((3.0f - 2.0f*slope) + (slope - 2.0f)*t));
++        hiUnit = hi / (1.0f + bulge);
++    }
+     const float2 between = base + hiUnit;
+     const float2 q = base * inv;
+     const float4 a = image.sample(nearest, q, level(0));
+@@ -341,7 +352,23 @@
+     // cannot modulate the brightness of a horizontal or vertical line.
+     const float4 result = core * (1.0f + bulge.x + bulge.y)
+                         + l*neg.x + r*pos.x + u*neg.y + v*pos.y;
+-    return clamp(result, min(min(a,b),min(c,d)), max(max(a,b),max(c,d)));
++    const float4 low = min(min(a,b),min(c,d));
++    const float4 high = max(max(a,b),max(c,d));
++    if (!present_stable)
++        return clamp(result, low, high);
++
++    // Limit sharpening when the outer samples give little support, or
++    // across a high-contrast transition. One RGB gain keeps mixed colours
++    // on the line between their two inks. Alpha is independent.
++    const float4 range = high - low;
++    const float span = max(max(range.r, range.g), range.b);
++    const float3 horizontal = max(abs(core.rgb - l.rgb), abs(core.rgb - r.rgb));
++    const float3 vertical = max(abs(core.rgb - u.rgb), abs(core.rgb - v.rgb));
++    const float3 reach = max(horizontal, vertical);
++    const float support = max(max(reach.r, reach.g), reach.b);
++    const float amount = max(0.0f, min(1.0f, 3.0f * support) - 0.65f * span * span);
++    const float4 gain = float4(float3(amount), 1.0f - 0.65f * range.a * range.a);
++    return clamp(mix(core,result,gain),low,high);
+ }
+
+ constexpr sampler s(coord::normalized);
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -4,6 +4,7 @@
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "util_likely.hpp"
++#include "util_env.hpp"
+
+
+ namespace dxmt {
+@@ -198,7 +199,7 @@
+   auto library = lib_.getLibrary();
+
+   uint32_t true_data = true, false_data = false;
+-  WMTFunctionConstant constants[8];
++  WMTFunctionConstant constants[9];
+   constants[0].data.set(&true_data);
+   constants[0].type = WMTDataTypeBool;
+   constants[0].index = kPresentFCIndex_BackbufferSizeMatched;
+@@ -224,12 +225,22 @@
+   constants[7].data.set(reconstruct_ ? &true_data : &false_data);
+   constants[7].type = WMTDataTypeBool;
+   constants[7].index = kPresentFCIndex_Linear;
++  constants[8].data.set(&false_data);
++  constants[8].type = WMTDataTypeBool;
++  constants[8].index = kPresentFCIndex_Stable;
+
+   WMT::Reference<WMT::Error> error;
+   auto vs_present_quad = library.newFunction("vs_present_quad");
+   auto fs_present_quad = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+
+   constants[0].data.set(&false_data);
++  // Only specialize the scaled 8-bit SDR path. The native blit stays unchanged.
++  const bool stable = reconstruct_ && !is_ms && !is_pq && !with_hdr_metadata &&
++      !(display_setting_version_ && WMT_COLORSPACE_IS_HDR(display_colorspace_)) &&
++      (source_format_ == WMTPixelFormatBGRA8Unorm || source_format_ == WMTPixelFormatRGBA8Unorm) &&
++      env::getEnvVar("POE_WINE_PIXEL_GRID") == "76/47" && env::getEnvVar("DXMT_LAB_STABLE") == "1";
++  if (stable)
++    constants[8].data.set(&true_data);
+   auto fs_present_quad_scaled =
+       library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+   {
+@@ -242,6 +253,14 @@
+     present_pipeline.fragment_function = fs_present_quad_scaled;
+     present_scale_ = fs_present_quad_scaled ? device_.newRenderPipelineState(present_pipeline, error)
+                                             : WMT::Reference<WMT::RenderPipelineState>{};
++    if (stable && !present_scale_) {
++      constants[8].data.set(&false_data);
++      auto regular = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
++      if (regular) {
++        present_pipeline.fragment_function = regular;
++        present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
++      }
++    }
+     if (reconstruct_ && !present_scale_) {
+       // A driver may support the original present shader but reject the
+       // optional specialization. Retain the correctly sized linear blit.

@@ -20,6 +20,7 @@ REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
 SHADERS = ("off", "reuse", "verify")
+FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
 
 
@@ -199,7 +200,9 @@ def display_ok():
         cg.CGDisplayModeRelease(mode)
 
 
-def environment(root, account, scaled, *, game=False, timing="standard", shaders="off"):
+def environment(root, account, scaled, *, game=False, timing="standard", shaders="off", image_filter="original"):
+    require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
+            "Use grid 76 for the Stable picture filter.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -225,6 +228,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
             env.update(POE_WINE_TWO="1", DXMT_LAB_DISTRIBUTE="wide")
+            if image_filter == "stable":
+                env["DXMT_LAB_STABLE"] = "1"
             if timing in ("responsive", "smooth"):
                 env["DXMT_LAB_INPUT_PACING"] = "1"
             if timing == "smooth":
@@ -351,9 +356,12 @@ def launch(args, account):
             display_ok()
         timing = getattr(args, "timing", "standard")
         shaders = getattr(args, "shaders", "off")
-        env = environment(root, account, mode == "76/47\n", game=True, timing=timing, shaders=shaders)
+        image_filter = getattr(args, "image_filter", "original")
+        env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
+                          shaders=shaders, image_filter=image_filter)
         if args.action == "check":
-            print(f"Verified the local lab runtime and staged client layout. Timing {timing}. Shader reuse {shaders}. No launch.")
+            print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
+                  f"Shader reuse {shaders}. Picture filter {image_filter}. No launch.")
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -383,6 +391,8 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
+                           help="Optional grid 76 picture filter")
             p.add_argument("--shaders", choices=SHADERS, default="off",
                            help="Reuse exact graphics stages, verify against a fresh compile, or leave off")
             p.add_argument("--timing", choices=("standard", "responsive", "smooth"), default="standard",

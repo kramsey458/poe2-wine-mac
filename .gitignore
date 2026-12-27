@@ -46,6 +46,7 @@
 !/labs/dxmt/native/views.hpp
 !/labs/dxmt/native/motion.mm
 !/labs/dxmt/native/motion.inc
+!/labs/dxmt/native/detail.inc
 !/labs/dxmt/tests/
 !/labs/dxmt/tests/*.hlsl
 !/labs/dxmt/tests/*.c

@@ -22,7 +22,7 @@ Wine lets the Windows game run on macOS. DXMT turns the game’s graphics comman
 | The Windows installer only, or an existing **PoE 2 Wine.app** | The [Apple D3DMetal launcher](docs/Setup.md) supports the installer and has its own requirements. |
 | No game, just an interest in graphics work | Run the [offline renderer checks](labs/dxmt/Iteration.md) without signing in. |
 
-**Already on DXMT 0.17–0.19.5?** Close the game and choose **R** to update the renderer in your current profile. This includes [texture detail](labs/dxmt/README.md#texture-detail-in-0195) and [color compatibility](labs/dxmt/README.md#texture-compatibility-in-0194) fixes. **B** starts a new profile.
+**Already on DXMT 0.17–0.20.0?** Close the game and choose **R** to update the renderer in your current profile. This includes [texture detail](labs/dxmt/README.md#texture-detail-in-0195) and [color compatibility](labs/dxmt/README.md#texture-compatibility-in-0194) fixes. **B** starts a new profile.
 
 ### 1. Get the prerequisites
 
@@ -57,7 +57,9 @@ Start with **Retina**. If you have a single unmirrored built-in 1512 × 982 poin
 
 On grid 76, [**T · Timing**](labs/dxmt/Desk.md#frame-timing-on-grid-76) offers **Responsive** to limit how far the CPU runs ahead or **Smooth** to reduce uneven motion at the cost of some extra delay. Choose **Standard** to return to the default.
 
-**New in 0.20.0** · [**H · Shader reuse**](labs/dxmt/Desk.md#shader-reuse) can save repeated setup work when several effects share a shader. It’s experimental and starts off. It leaves resolution, shadows and texture detail alone.
+**New in 0.21.0** · If thin lines shimmer as you move on grid 76, try [**F · Picture filter**](labs/dxmt/Desk.md#picture-filter-on-grid-76) → **2 · Stable**. It uses the same resolution. **1 · Original** restores the default.
+
+[**H · Shader reuse**](labs/dxmt/Desk.md#shader-reuse) can save repeated setup work when several effects share a shader. It’s experimental and starts off. It leaves resolution, shadows and texture detail alone.
 
 ## How fast is it?
 

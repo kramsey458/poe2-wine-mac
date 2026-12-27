@@ -89,6 +89,23 @@ class Recipe(unittest.TestCase):
                             with self.assertRaises(ValueError):
                                 play.environment(Path("trial"), "tester", scaled, game=game, shaders=mode)
 
+    def test_stable_filter_is_only_for_scaled_gameplay(self):
+        name = "DXMT_LAB_STABLE"
+        with patch.dict(os.environ, {name: "1"}):
+            for scaled in (True, False):
+                for game in (True, False):
+                    base = play.environment(Path("test"), "tester", scaled, game=game)
+                    self.assertNotIn(name, base)
+                    if scaled and game:
+                        env = play.environment(Path("test"), "tester", True, game=True, image_filter="stable")
+                        self.assertEqual(env.pop(name), "1")
+                        self.assertEqual(base, env)
+                    else:
+                        with self.assertRaises(ValueError):
+                            play.environment(Path("test"), "tester", scaled, game=game, image_filter="stable")
+            with self.assertRaises(ValueError):
+                play.environment(Path("test"), "tester", True, game=True, image_filter="other")
+
     def test_source_inputs(self):
         with patch.object(play.probe, "digest", wraps=play.probe.digest) as observe:
             play.recipe()
@@ -98,7 +115,8 @@ class Recipe(unittest.TestCase):
                          "display-readers.patch", "frame-queue.patch", "activation.patch",
                          "filter-dxil.cpp", "dxmt_draw_test.c", "pattern.h", "shaders.h",
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
-                         "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp"} <= names)
+                         "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
+                         "41-stable-grid.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

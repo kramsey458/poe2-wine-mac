@@ -80,6 +80,8 @@ With `--tree`, the tool checks that the prepared Metal source agrees with the st
 - A point-sampled input exposes aliasing. Its error is reported separately because reconstruction can make fine, aliased detail worse.
 - All three cases must repeat the first image exactly and keep each output channel inside the local color range to within one code value.
 
+The test also runs the [Stable filter](Grid.md#stable-filter) on the same scenes and on separate moving diagonals, grass and saturated two-color strokes. In the JSON, compare `delta` and `stable_delta` for motion and `rmse` and `stable_rmse` for individual frames. `ink_p99` measures color fringing at edges. The test rejects identical outputs across the two modes, excessive motion or spatial errors, and 99th percentile stroke errors above four color codes. Rebuild the driver first if the prepared source predates patch 41.
+
 The command exits 0 for success, 1 for a failed image check and 2 for a setup or validation error. Add `--negative` with `--tree` to replace the filter with linear sampling in memory. Expect exit 1 and `"negative":true`. The GPU time covers the entire synthetic workload, including reference renders. It cannot predict game FPS or physical input latency.
 
 ## Reserve the Mac for a measurement

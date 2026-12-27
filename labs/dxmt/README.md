@@ -12,10 +12,15 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | --- | --- |
 | Keep normal Retina rendering or try the lower-resolution profile | [Display reconstruction and its limits](Grid.md) |
 | Tune input response or smoothness on grid 76 | [Frame timing choices](Desk.md#frame-timing-on-grid-76) |
+| Reduce shimmer on grid 76 | [Picture filter](Desk.md#picture-filter-on-grid-76) |
 | Try reusing shaders within one run | [Shader reuse](Desk.md#shader-reuse) |
 | Work on shader translation or Metal presentation | [Incremental builds and motion checks](Iteration.md) |
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
+
+## Moving detail in 0.21.0
+
+[Stable](Grid.md#stable-filter) is an optional filter for grid 76. It changes how the final draw combines the same eight samples, using a shared color adjustment to keep saturated strokes from splitting into different colored edges. The default is Original. The new filter has passed offscreen Metal checks. Its effect on live play is unverified.
 
 ## Shader reuse in 0.20.0
 
