@@ -201,6 +201,10 @@ whose byte offset wraps to zero if multiplied in 32 bits before validation.
 pairs, one triple and five four-word reads. Leave `DXMT_LAB_GROUP_LOG`
 unset for normal use.
 
+Add `--case records` for the same checks on 36, 64, 140 and 2,048-byte
+strides with `DXMT_LAB_RECORDS=1`. `LABRECORD 27` confirms that 27 loads used
+the check for a whole record.
+
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18

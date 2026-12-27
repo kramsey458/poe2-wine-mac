@@ -206,7 +206,7 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch", "58-pass-capture.patch"} <= names)
+                         "52-heap-payloads.patch", "53-record-reads.patch", "58-pass-capture.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

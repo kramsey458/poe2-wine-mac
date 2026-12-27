@@ -27,7 +27,7 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
+DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -45,7 +45,7 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", "records", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -61,7 +61,7 @@ SOURCES = {
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
-    "groups": "groups.cpp",
+    "groups": "groups.cpp", "records": "groups.cpp",
     "dss": "dss.cpp",
     **{case: "bindings.cpp" for case in BIND_CASES},
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
@@ -179,7 +179,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "records", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -187,6 +187,8 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
             flags.append("-DBIND_OFFSETS")
     if case == "typed":
         flags.append("-DVIEW_DXIL")
+    if case == "records":
+        flags.append("-DLONG_RECORDS=1")
     if case == "copy-burst":
         flags.append("-DCOPY_BURST")
     if cold_dxc:
@@ -258,11 +260,11 @@ def make_typed(src, drive, env):
 
 def make_dxil(case, src, drive, env, *, pipeline_tags=4):
     folder = drive / "Compiler"
-    shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds"}.get(case, "filter")
+    shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds", "records": "rows"}.get(case, "filter")
     if case in PIPELINE_CASES:
         shader = "pipelines"
     hlsl = folder / (shader + ".hlsl")
-    if case in ("switch", "dispatch", "groups"):
+    if case in ("switch", "dispatch", "groups", "records"):
         shutil.copyfile(src / hlsl.name, hlsl)
     else:
         parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / SOURCES[case]).read_text(), re.S)
@@ -283,8 +285,8 @@ def make_dxil(case, src, drive, env, *, pipeline_tags=4):
                             f"Incomplete pipeline header for {var}")
                     header.write(data + "\n")
             return
-        if case == "groups":
-            name = "bounds.h"
+        if case in ("groups", "records"):
+            name = shader + "-code.h"
             args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "ps_6_0", "-E", "ps", "-O3",
                     "-Qstrip_rootsignature", "-Fh", name, "-Vn", "codeBounds", hlsl.name]
             command(args, folder, dxc_env, src.parent / "dxc.log", 45)
@@ -573,10 +575,11 @@ def evaluate(case, log, report):
         expected = "PASS companion device=10.0"
         require(text.splitlines().count(expected) == 1, f"Missing companion verdict in {log}")
         return expected
-    if case == "groups":
-        expected = "PASS groups draws=48 pixels=1925616 lanes=7702464 guards=475392"
+    if case in ("groups", "records"):
+        expected = f"PASS {case} draws=48 pixels=1925616 lanes=7702464 guards=475392"
         require(text.splitlines().count(expected) == 1, f"Missing buffer view verdict in {log}")
-        require(re.search(r"(?m)^LABREAD 7 1 5\r?$", text), f"Missing grouped read coverage in {log}")
+        coverage = r"LABREAD 7 1 5" if case == "groups" else r"LABREAD 0 2 3\r?\nLABRECORD 27"
+        require(re.search(rf"(?m)^{coverage}\r?$", text), f"Missing grouped read coverage in {log}")
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete view probe in {log}")
         return expected
@@ -1121,6 +1124,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
         inputs.add("dispatch.hlsl")
     if "groups" in cases:
         inputs.add("bounds.hlsl")
+    if "records" in cases:
+        inputs.update(("rows.hlsl", "rows.h"))
     if "dss" in cases:
         inputs.add("pipelines.cpp")
     for name in sorted(inputs):
@@ -1205,8 +1210,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_STAGE_CACHE=PIPELINE_CASES[case])
             if case in PAIR_CASES:
                 probe_env = dict(probe_env, DXMT_LAB_PARALLEL_STAGES="1", DXMT_LAB_PAIR_LOG="1")
-            if case == "groups":
+            if case in ("groups", "records"):
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
+                if case == "records":
+                    probe_env["DXMT_LAB_RECORDS"] = "1"
             if case == "color-copy":
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
             if case in LEAD_CASES:
@@ -1261,7 +1268,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, dss, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

@@ -196,6 +196,26 @@ The native `edges` case cycles through all 4,096 combinations of three four-bit 
 
 On one M5 Pro with grouped reads in both variants, `quad-records` saved a median 0.73 ms at full coverage and 0.28 ms at medium coverage. It cost 0.11 ms with heavy discard. The simpler `quad` material saved 0.25 ms at full coverage. The numbers cover individual synthetic draws. A scene can contain many different materials and coverage patterns.
 
+## Check a long record once
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_RECORDS=1` in a lab process with a matching source-built bridge. The switch defaults to off, and the Finder launcher does not set it. Grouped reads check a structured record once per 32 bytes, because an invalid index has to land inside a 32-byte zero row. With this switch each shader-visible resource heap ends in 2,048 zero bytes, the longest stride D3D12 allows. Every field of a record longer than 32 bytes can then share one check and one base address. Shorter records keep the same compiled bytes. The flag is part of the shader cache key.
+
+It applies where grouped reads apply: structured SRVs in descriptor tables with constant field offsets, in DXIL graphics shaders. Compute shaders are unchanged.
+
+The native `overlap` and `overlap-strict` fixtures blend 1, 4 or 16 layers of an original effect shader with a loop over 64-byte light records. They draw full-screen layers, sprites and small triangles, and check derivatives and discarded pixels. Both variants use grouped reads and the quad exit. Every one of 159,694,848 words matched in each math mode. `rows` compares 36, 64, 140 and 2,048-byte strides with a CPU reference, including invalid indices and null views. `short` requires identical compiled bytes for short records.
+
+On one M5 Pro, six runs of 20 paired blocks gave these median GPU savings per submission:
+
+| Fixture, 3% cutoff | Layers | Normal math | Strict math |
+| --- | ---: | ---: | ---: |
+| Full screen | 1 | 0.015 of 0.535 ms | 0.020 of 0.593 ms |
+| Full screen | 4 | 0.058 of 1.993 ms | 0.081 of 2.225 ms |
+| Full screen | 16 | 0.223 of 7.582 ms | 0.299 of 8.505 ms |
+| Sprites | 16 | 0.247 of 11.072 ms | 0.399 of 12.268 ms |
+| Small triangles | 16 | 0.085 of 3.433 ms | 0.106 of 3.762 ms |
+
+Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material saved 0.12 of 5.13 ms at full coverage. These are synthetic GPU timings. Nobody has yet checked whether the game's effects read long structured records, so do not expect a frame rate from this table.
+
 ## Share structured record addresses in 0.9.0
 
 The grouped reader now handles scalar and nonadjacent fields. Adjacent fields can share a bounds check and base address even when loaded in separate instructions. The translator keeps the requested word order, skips unused lanes and starts a fresh group when a load would run past the eight-word zero row. This keeps large invalid indices from wrapping back to the start of a view. Failed heap allocations return an error before the driver writes the zero row.

@@ -40,7 +40,9 @@ SOURCE_PATCHES = (
     "49-texture-views",
     "50-buffer-views",
     "51-draw-offsets",
-    "52-heap-payloads", "58-pass-capture",
+    "52-heap-payloads",
+    "53-record-reads",
+    "58-pass-capture",
 )
 
 
