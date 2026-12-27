@@ -71,12 +71,18 @@ class EngineGameCheck(unittest.TestCase):
         self.assertEqual(receipt.verify_build(self.engine), data)
         with self.assertRaises(SystemExit):
             receipt.verify_build(self.engine, lab_grid=True)
-        lab = receipt.manifest(self.engine, receipt.LAB_GRID_TREE)
-        self.receipt.write_text(json.dumps(lab))
-        self.assertEqual(receipt.verify_build(self.engine, lab_grid=True), lab)
-        for args in ({}, {"installed": True}, {"installed": True, "lab_grid": True}):
+        self.assertNotEqual(receipt.LAB_GRID_TREE, receipt.BASE_GRID_TREE)
+        for tree in (receipt.LAB_GRID_TREE, receipt.BASE_GRID_TREE):
+            lab = receipt.grid_manifest(self.engine, tree)
+            self.assertEqual(lab, dict(data, tree=tree))
+            self.receipt.write_text(json.dumps(lab))
+            self.assertEqual(receipt.verify_build(self.engine, lab_grid=True), lab)
+            for args in ({}, {"installed": True}, {"installed": True, "lab_grid": True}):
+                with self.assertRaises(SystemExit):
+                    receipt.verify_build(self.engine, **args)
+        for tree in (receipt.POE_TREE, receipt.ACTIVATION_TREE, "0" * 40, [], None):
             with self.assertRaises(SystemExit):
-                receipt.verify_build(self.engine, **args)
+                receipt.grid_manifest(self.engine, tree)
         for tree in (receipt.SPACE_TREE, receipt.READERS_TREE, receipt.QUEUE_TREE,
                      receipt.REPLY_TREE, receipt.ACTIVATION_TREE):
             previous = dict(data, tree=tree)

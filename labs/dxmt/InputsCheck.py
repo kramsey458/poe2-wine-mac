@@ -35,7 +35,7 @@ class Inputs(unittest.TestCase):
         self.prefix = self.base / "llvm-local/prefix"
         self.dxc = self.base / check_inputs.DXC_FILE
         self.archive = self.base / (self.llvm.SOURCE + ".tar.xz")
-        self.receipt = SimpleNamespace(LAB_GRID_TREE="synthetic",
+        self.receipt = SimpleNamespace(LAB_GRID_TREES=("synthetic",),
                                        verify_build=Mock(return_value=dict(wow64=False, tree="synthetic")))
         for attr in ("driver", "probe", "receipt"):
             stack.enter_context(patch.object(play, attr, getattr(self, attr), create=True))

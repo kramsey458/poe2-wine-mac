@@ -29,7 +29,7 @@ with patch.object(SourceFileLoader, "exec_module", local):
     c = d.controller()
 u, p = c.upgrade, c.play
 p.probe = probe
-p.receipt = SimpleNamespace(VERSION=WINE["wine"], LAB_GRID_TREE=WINE["tree"])
+p.receipt = SimpleNamespace(VERSION=WINE["wine"], LAB_GRID_TREES=(WINE["tree"],))
 OLD = dict(format="local-dxmt-2", dxmt="f9bff574266e135291e00099de2268738b1f72ce",
            directx="9df86f2341616ef1888ae59919feaa6d4fad693d",
            inputs="e2b5f4a663627c2877bfac33ce0a4c9fd91dbada8492a3cb4b06f71c9f20d258")
