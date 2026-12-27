@@ -1,0 +1,3 @@
+# Unified diff context adds a space before Wine's required Makefile tabs.
+# The build still runs git apply --whitespace=error on the actual Wine sources.
+engine/read-tickets.patch whitespace=blank-at-eol,blank-at-eof,-space-before-tab

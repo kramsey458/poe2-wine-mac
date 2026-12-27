@@ -15,6 +15,7 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Reduce shimmer on grid 76 | [Picture filter](Desk.md#picture-filter-on-grid-76) |
 | Try reusing shaders within one run | [Shader reuse](Desk.md#shader-reuse) |
 | Work on shader translation or Metal presentation | [Incremental builds and motion checks](Iteration.md) |
+| Investigate delays from repeated file reads | [Overlapped reads in the Wine experiment](../../docs/ReadCompletions.md) |
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 

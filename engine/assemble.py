@@ -52,7 +52,8 @@ REPLY_TREE = "6dbdcb236fef0b13c90a9bf9b1bd54f20d89ebe3"
 ACTIVATION_TREE = "d7962be4b223545e99aa4f631f80ad027b42a609"
 POE_TREE = "02e4d88c8434449c1479c1387600c190c7d14a0b"
 BASE_GRID_TREE = "693db70d4ef8b23422ee686aaf1e8aee34bffbb3"
-LAB_GRID_TREE = "954a8953931ea96fc5de936f0e446a7353097b26"
+QUERY_GRID_TREE = "954a8953931ea96fc5de936f0e446a7353097b26"
+LAB_GRID_TREE = "536d13ff8636bcc99af5bad7bcb8243a69890e90"
 RESOLVE = {
     "dlls/winemac.drv/Makefile.in": lambda ours, theirs: ours + theirs,
     "dlls/winemac.drv/cocoa_window.m": lambda _, theirs:
@@ -246,7 +247,10 @@ def assemble(src, cache, mirror=None, offline=False, *, lab_grid=False):
     git("apply", "--index", "--whitespace=error", Path(__file__).resolve().with_name("query-tail.patch"))
     tree = git("write-tree").decode().strip()
     if lab_grid:
-        require(tree == LAB_GRID_TREE, "Unexpected DXMT file view source tree " + tree)
+        require(tree == QUERY_GRID_TREE, "Unexpected DXMT file view source tree " + tree)
+        git("apply", "--index", "--whitespace=error", Path(__file__).resolve().with_name("read-tickets.patch"))
+        tree = git("write-tree").decode().strip()
+        require(tree == LAB_GRID_TREE, "Unexpected DXMT read completion source tree " + tree)
         print("DXMT display grid", tree, flush=True)
     else:
         require(tree == POE_TREE, "Unexpected PoE 2 source tree " + tree)
