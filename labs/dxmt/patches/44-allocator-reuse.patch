@@ -1,0 +1,545 @@
+--- a/src/dxmt/dxmt_command_clear.hpp
++++ b/src/dxmt/dxmt_command_clear.hpp
+@@ -24,9 +24,36 @@
+
+ namespace dxmt {
+
+-template <typename Context> class ClearUAV {
++// Only these immutable Metal objects can be shared. Current resources,
++// pass parameters and lazily built format-specific PSOs stay per context.
++struct ClearUAVPrograms {
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_uint_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_float_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_tbuffer_uint_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_tbuffer_float_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_uint_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_float_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_array_uint_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_array_float_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture3d_uint_;
++  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture3d_float_;
++
++  bool complete() const {
++    return cs_clear_buffer_uint_ && cs_clear_buffer_float_ &&
++           cs_clear_tbuffer_uint_ && cs_clear_tbuffer_float_ &&
++           cs_clear_texture2d_uint_ && cs_clear_texture2d_float_ &&
++           cs_clear_texture2d_array_uint_ && cs_clear_texture2d_array_float_ &&
++           cs_clear_texture3d_uint_ && cs_clear_texture3d_float_;
++  }
++};
++
++template <typename Context> class ClearUAV : public ClearUAVPrograms {
+ public:
+-  ClearUAV(WMT::Device device, Context &ctx) : device_(device), ctx_(ctx) {
++  ClearUAV(WMT::Device device, Context &ctx, bool build = true) : device_(device), ctx_(ctx) {
++    if (build) initializePrograms();
++  }
++
++  void initializePrograms() {
+ #define CREATE_COMPUTE_PIPELINE(name) name##_ = ctx_.getComputePipeline(#name);
+     CREATE_COMPUTE_PIPELINE(cs_clear_buffer_uint);
+     CREATE_COMPUTE_PIPELINE(cs_clear_buffer_float);
+@@ -327,16 +354,6 @@
+
+   WMT::Device device_;
+   SimpleCommandContext<Context> ctx_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_uint_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_buffer_float_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_tbuffer_uint_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_tbuffer_float_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_uint_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_float_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_array_uint_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture2d_array_float_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture3d_uint_;
+-  WMT::Reference<WMT::ComputePipelineState> cs_clear_texture3d_float_;
+   Rc<Texture> clearing_texture_;
+   Rc<Buffer> clearing_buffer_;
+   uint64_t clearing_view_ = 0; // type compatible with BufferViewKey
+@@ -353,9 +370,35 @@
+   DXMTClearMetadata meta_temp_;
+ };
+
+-template <typename Context> class ClearRTV {
++// Only these immutable Metal objects can be shared. Current resources,
++// pass parameters and lazily built format-specific PSOs stay per context.
++struct ClearRTVPrograms {
++  WMT::Reference<WMT::Function> vs_clear_;
++  WMT::Reference<WMT::Function> fs_clear_float_;
++  WMT::Reference<WMT::Function> fs_clear_uint_;
++  WMT::Reference<WMT::Function> fs_clear_sint_;
++  WMT::Reference<WMT::Function> fs_clear_depth_;
++  WMT::Reference<WMT::DepthStencilState> depth_write_state_;
++  WMT::Reference<WMT::DepthStencilState> depth_stencil_write_state_;
++  WMT::Reference<WMT::DepthStencilState> stencil_write_state_;
++  WMT::Reference<WMT::DepthStencilState> depth_readonly_state_;
++
++  bool complete() const {
++    return vs_clear_ && fs_clear_float_ &&
++           fs_clear_uint_ && fs_clear_sint_ &&
++           fs_clear_depth_ && depth_write_state_ &&
++           depth_stencil_write_state_ && stencil_write_state_ &&
++           depth_readonly_state_;
++  }
++};
++
++template <typename Context> class ClearRTV : public ClearRTVPrograms {
+ public:
+-  ClearRTV(WMT::Device device, Context &ctx) : device_(device), ctx_(ctx) {
++  ClearRTV(WMT::Device device, Context &ctx, bool build = true) : device_(device), ctx_(ctx) {
++    if (build) initializePrograms();
++  }
++
++  void initializePrograms() {
+     auto library = ctx_.getDefaultLibrary();
+     vs_clear_ = library.newFunction("vs_clear_rt");
+     fs_clear_depth_ = library.newFunction("fs_clear_rt_depth");
+@@ -363,15 +406,15 @@
+     fs_clear_sint_ = library.newFunction("fs_clear_rt_sint");
+     fs_clear_uint_ = library.newFunction("fs_clear_rt_uint");
+
+-    WMTDepthStencilInfo ds_info;
++    WMTDepthStencilInfo ds_info{};
+     ds_info.front_stencil.enabled = false;
+     ds_info.back_stencil.enabled = false;
+     ds_info.depth_compare_function = WMTCompareFunctionAlways;
+     ds_info.depth_write_enabled = false;
+-    depth_readonly_state_ = device.newDepthStencilState(ds_info);
++    depth_readonly_state_ = device_.newDepthStencilState(ds_info);
+
+     ds_info.depth_write_enabled = true;
+-    depth_write_state_ = device.newDepthStencilState(ds_info);
++    depth_write_state_ = device_.newDepthStencilState(ds_info);
+
+     ds_info.front_stencil.enabled = true;
+     ds_info.front_stencil.depth_stencil_pass_op = WMTStencilOperationReplace;
+@@ -380,10 +423,10 @@
+     ds_info.front_stencil.stencil_compare_function = WMTCompareFunctionAlways;
+     ds_info.front_stencil.read_mask = 0xff;
+     ds_info.front_stencil.write_mask = 0xff;
+-    depth_stencil_write_state_ = device.newDepthStencilState(ds_info);
++    depth_stencil_write_state_ = device_.newDepthStencilState(ds_info);
+
+     ds_info.depth_write_enabled = false;
+-    stencil_write_state_ = device.newDepthStencilState(ds_info);
++    stencil_write_state_ = device_.newDepthStencilState(ds_info);
+   }
+
+   void
+@@ -504,15 +547,6 @@
+
+   WMT::Device device_;
+   SimpleCommandContext<Context> ctx_;
+-  WMT::Reference<WMT::Function> vs_clear_;
+-  WMT::Reference<WMT::Function> fs_clear_float_;
+-  WMT::Reference<WMT::Function> fs_clear_uint_;
+-  WMT::Reference<WMT::Function> fs_clear_sint_;
+-  WMT::Reference<WMT::Function> fs_clear_depth_;
+-  WMT::Reference<WMT::DepthStencilState> depth_write_state_;
+-  WMT::Reference<WMT::DepthStencilState> depth_stencil_write_state_;
+-  WMT::Reference<WMT::DepthStencilState> stencil_write_state_;
+-  WMT::Reference<WMT::DepthStencilState> depth_readonly_state_;
+   std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
+   Rc<Texture> clearing_texture_;
+   TextureViewKey clearing_texture_view_;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -29,7 +29,9 @@
+ #include "airconv_public.h"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_command.hpp"
++#include "dxmt_command_clear.hpp"
+ #include "dxmt_fence.hpp"
++#include <atomic>
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "dxmt_texture.hpp"
+@@ -254,6 +256,15 @@
+
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+
++  // One immutable set per device, derived only from its internal shader
++  // library. Publishing a complete set never blocks another creator.
++  struct ClearPrograms {
++    enum Status { Empty, Building, Ready };
++    std::atomic<Status> status{Empty};
++    ClearUAVPrograms compute;
++    ClearRTVPrograms graphics;
++  } clear_programs;
++
+   EventListener event_listener;
+
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -23,6 +23,8 @@
+ #include "com/com_object.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
++#include "util_env.hpp"
++#include <chrono>
+ #include "log/log.hpp"
+ #include <map>
+ #include "d3d10_1.h"
+@@ -37,6 +39,13 @@
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+
+   Com<IMTLDXGIAdapter> adapter_;
++
++  // Whole-device totals. Calls on different workers may overlap. Log once
++  // at teardown, never from inside a measured allocation.
++  const bool time_allocators_ = env::getEnvVar("DXMT_LAB_HITCHES") == "1";
++  struct AllocatorTime {
++    std::atomic<uint64_t> calls{0}, ns{0}, longest{0};
++  } allocator_time_[4];
+
+   bool advertise_numa_ = false;
+
+@@ -56,6 +65,16 @@
+       min_feature_level_(min_feature_level) {}
+
+   ~MTLD3D12DeviceImpl() {
++    if (time_allocators_) {
++      for (unsigned type = 0; type < 4; ++type) {
++        auto &timing = allocator_time_[type];
++        if (auto calls = timing.calls.load())
++          Logger::info(str::format("LABALLOCLOAD type=", type, " calls=", calls,
++                                   " totalNs=", timing.ns.load(), " maxNs=", timing.longest.load()));
++      }
++    }
++    clear_programs.compute = {};
++    clear_programs.graphics = {};
+ #if UINTPTR_MAX == UINT64_MAX
+     // The adapter and its Metal device still exist here.
+     graphics_cache.reset();
+@@ -146,7 +165,21 @@
+
+   HRESULT STDMETHODCALLTYPE
+   CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator) {
+-    return dxmt::CreateCommandAllocator(this, Type, riid, ppCommandAllocator);
++    if (!time_allocators_ || unsigned(Type) >= 4)
++      return dxmt::CreateCommandAllocator(this, Type, riid, ppCommandAllocator);
++    using namespace std::chrono;
++    auto start = steady_clock::now();
++    HRESULT hr = dxmt::CreateCommandAllocator(this, Type, riid, ppCommandAllocator);
++    const uint64_t elapsed = duration_cast<nanoseconds>(steady_clock::now() - start).count();
++    if (hr == S_OK) {
++      auto &timing = allocator_time_[unsigned(Type)];
++      timing.calls.fetch_add(1, std::memory_order_relaxed);
++      timing.ns.fetch_add(elapsed, std::memory_order_relaxed);
++      auto peak = timing.longest.load(std::memory_order_relaxed);
++      while (elapsed > peak &&
++             !timing.longest.compare_exchange_weak(peak, elapsed, std::memory_order_relaxed)) {}
++    }
++    return hr;
+   };
+
+   HRESULT STDMETHODCALLTYPE
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -18,18 +18,74 @@
+
+ #include "d3d12_command_allocator.hpp"
+ #include "com/com_pointer.hpp"
++#include "util_env.hpp"
+
+ namespace dxmt {
++
++namespace {
++bool reusePrograms() {
++  // Match the explicit in-process shader reuse policy. Verification and
++  // normal launches still take the original per-allocator path.
++  static const bool reuse = env::getEnvVar("DXMT_LAB_STAGE_CACHE") == "reuse";
++  return reuse;
++}
++bool allocatorStats() {
++  static const bool stats = env::getEnvVar("DXMT_LAB_ALLOCATOR_STATS") == "1";
++  return stats;
++}
++} // namespace
+
+ MTLD3D12CommandAllocatorImpl::MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
+     MTLD3D12Pageable<MTLD3D12CommandAllocator>(pDevice),
+     type_(Type),
+-    clear_uav_(device_->GetMTLDevice(), *this),
+-    clear_rtv_(device_->GetMTLDevice(), *this),
++    clear_uav_(device_->GetMTLDevice(), *this, false),
++    clear_rtv_(device_->GetMTLDevice(), *this, false),
+     copy_temp_allocator_(
+         {device_->GetMTLDevice(), WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate}
+     ),
+-    copy_temp_version_(0) {}
++    copy_temp_version_(0) {
++  const bool share = reusePrograms();
++  const bool trace = allocatorStats();
++  // No valid COPY list can record a UAV, RTV or depth/stencil clear.
++  if (share && Type == D3D12_COMMAND_LIST_TYPE_COPY) {
++    if (trace) Logger::info(str::format("LABALLOC skip ", unsigned(Type)));
++    return;
++  }
++  using Cache = MTLD3D12Device::ClearPrograms;
++  auto &cache = device_->clear_programs;
++  auto &compute = static_cast<ClearUAVPrograms &>(clear_uav_);
++  auto &graphics = static_cast<ClearRTVPrograms &>(clear_rtv_);
++  auto status = share ? cache.status.load(std::memory_order_acquire) : Cache::Empty;
++  const bool seed = share && status == Cache::Empty &&
++                    cache.status.compare_exchange_strong(status, Cache::Building, std::memory_order_acquire);
++  if (status == Cache::Ready) {
++    compute = cache.compute;
++    graphics = cache.graphics;
++    if (trace) Logger::info(str::format("LABALLOC hit ", unsigned(Type)));
++    return;
++  }
++
++  // A creator racing the first compilation uses its original private path.
++  // The cache is write-once and contains no pointer back to the allocator.
++  try {
++    clear_uav_.initializePrograms();
++    clear_rtv_.initializePrograms();
++    if (trace) Logger::info(str::format("LABALLOC build ", unsigned(Type)));
++    if (seed) {
++      if (compute.complete() && graphics.complete()) {
++        cache.compute = compute;
++        cache.graphics = graphics;
++        cache.status.store(Cache::Ready, std::memory_order_release);
++      } else {
++        cache.status.store(Cache::Empty, std::memory_order_release);
++      }
++    }
++  } catch (...) {
++    // An interrupted first build must leave the cache eligible for retry.
++    if (seed) cache.status.store(Cache::Empty, std::memory_order_release);
++    throw;
++  }
++}
+
+ HRESULT
+ CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator) {
+@@ -42,33 +98,71 @@
+   default:
+     return E_INVALIDARG;
+   }
+-  auto command_allocator = Com(new MTLD3D12CommandAllocatorImpl(pDevice, Type));
+-  HRESULT hr = command_allocator->Initialize();
+-  if (FAILED(hr))
+-    return hr;
+-  return command_allocator->QueryInterface(riid, ppCommandAllocator);
++  try {
++    auto command_allocator = Com(new MTLD3D12CommandAllocatorImpl(pDevice, Type));
++    HRESULT hr = command_allocator->Initialize();
++    if (FAILED(hr)) {
++      if (ppCommandAllocator) *ppCommandAllocator = nullptr;
++      return hr;
++    }
++    return command_allocator->QueryInterface(riid, ppCommandAllocator);
++  } catch (const std::bad_alloc &) {
++    if (ppCommandAllocator) *ppCommandAllocator = nullptr;
++    return E_OUTOFMEMORY;
++  }
++}
++
++// A failed growth must not invalidate earlier commands or their owner.
++bool
++MTLD3D12CommandAllocatorImpl::GrowCopyStorage(size_t required) {
++  const auto size = std::max<size_t>(kCPUHeapSize, required + 1);
++  auto storage = malloc(size);
++  if (!storage) return false;
++  try {
++    spilled_cpu_heap_.push_back(cpu_heap_);
++  } catch (const std::bad_alloc &) {
++    free(storage);
++    return false;
++  }
++  cpu_heap_ = storage;
++  cpu_heap_capacity_ = size;
++  cpu_heap_offset_ = 0;
++  return true;
++}
++
++bool
++MTLD3D12CommandAllocatorImpl::MapArgumentHeap() {
++  assert(!gpu_heap_ && !gpu_heap_buffer_);
++  WMTBufferInfo info{};
++  info.length = kGPUHeapSize;
++  info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++  auto buffer = device_->GetMTLDevice().newBuffer(info);
++  if (!buffer || !info.memory.get()) return false;
++  gpu_heap_buffer_ = std::move(buffer);
++  gpu_heap_ = info.memory.get();
++  gpu_heap_buffer_address_ = info.gpu_address;
++  if (allocatorStats()) Logger::info(str::format("LABALLOC map ", unsigned(type_)));
++  return true;
+ }
+
+ HRESULT
+ MTLD3D12CommandAllocatorImpl::Initialize() {
+
+-  if (!cpu_heap_)
+-    cpu_heap_ = malloc(kCPUHeapSize);
++  if (!cpu_heap_) {
++    // Small transfer lists need just a few blit records. If a list ever
++    // grows, use and retain a full block exactly as for a normal allocator.
++    if (type_ == D3D12_COMMAND_LIST_TYPE_COPY && reusePrograms())
++      cpu_heap_capacity_ = 16 * 1024;
++    cpu_heap_ = malloc(cpu_heap_capacity_);
++  }
+   if (!cpu_heap_)
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+
+-  // The shared buffer owns its mapping. A legal Reset already requires
+-  // completion of every earlier submission using this allocator's memory.
+-  if (!gpu_heap_buffer_) {
+-    WMTBufferInfo buffer_info{};
+-    buffer_info.length = kGPUHeapSize;
+-    buffer_info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
+-    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+-    if (!gpu_heap_buffer_ || !buffer_info.memory.get())
+-      return E_OUTOFMEMORY;
+-    gpu_heap_ = buffer_info.memory.get();
+-    gpu_heap_buffer_address_ = buffer_info.gpu_address;
++  // Only WriteBufferImmediate needs argument storage on a COPY list.
++  // Keep its buffer, once mapped, across every subsequent legal Reset.
++  if (type_ != D3D12_COMMAND_LIST_TYPE_COPY || !reusePrograms()) {
++    if (!gpu_heap_ && !MapArgumentHeap()) return E_OUTOFMEMORY;
+   }
+   gpu_heap_offset_ = 0;
+
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -89,6 +89,7 @@
+   std::vector<void *> spilled_cpu_heap_;
+   void *cpu_heap_ = nullptr;
+   size_t cpu_heap_offset_;
++  size_t cpu_heap_capacity_ = kCPUHeapSize;
+
+   WMT::Reference<WMT::Buffer> gpu_heap_buffer_;
+   void *gpu_heap_ = nullptr;
+@@ -109,6 +110,8 @@
+   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator_;
+   uint64_t copy_temp_version_;
+
++  bool GrowCopyStorage(size_t required);
++  bool MapArgumentHeap();
+   void ReleaseRecordings();
+
+ public:
+@@ -170,8 +173,9 @@
+       std::size_t adjustment = align_forward_adjustment((void *)cpu_heap_offset_, Alignment);
+       auto aligned = cpu_heap_offset_ + adjustment;
+       cpu_heap_offset_ = aligned + Length;
+-      if (unlikely(cpu_heap_offset_ >= kCPUHeapSize)) {
++      if (unlikely(cpu_heap_offset_ >= cpu_heap_capacity_)) {
+         spilled_cpu_heap_.push_back(cpu_heap_);
++        cpu_heap_capacity_ = kCPUHeapSize;
+         cpu_heap_ = malloc(kCPUHeapSize);
+         cpu_heap_offset_ = 0;
+         continue;
+@@ -222,6 +226,8 @@
+   template <typename cmd_struct>
+   cmd_struct &
+   EncodeBlitCommand() {
++    // A texture copy through a temporary buffer can use two such records.
++    static_assert(sizeof(cmd_struct) <= 256);
+     assert(encoder_current->type == EncoderType::Blit);
+     auto encoder = static_cast<BlitEncoderData *>(encoder_current);
+     auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
+@@ -250,7 +256,7 @@
+     std::size_t adjustment = align_forward_adjustment((void *)gpu_heap_offset_, Alignment);
+     auto aligned = gpu_heap_offset_ + adjustment;
+     gpu_heap_offset_ = aligned + Length;
+-    assert(gpu_heap_offset_ < kGPUHeapSize);
++    assert(gpu_heap_ && gpu_heap_offset_ <= kGPUHeapSize);
+     return {ptr_add(gpu_heap_, aligned), aligned};
+   }
+
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -359,6 +359,7 @@
+   UINT8 stencil_ref_;
+
+   bool cmdlist_valid_ = true;
++  bool packet_exhausted_ = false;
+   TileEdges before_first_draw_;
+
+   VisibilityResultOffsetBumpState vro_state_;
+@@ -486,6 +487,8 @@
+     targets_ = {};
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
++    if (packet_exhausted_)
++      return E_OUTOFMEMORY;
+     if (!cmdlist_valid_)
+       return E_FAIL;
+     return hr;
+@@ -495,6 +498,8 @@
+   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
+     if (encoder_count == std::numeric_limits<size_t>::max())
+       return E_FAIL; // still recording
++    if (packet_exhausted_)
++      return E_OUTOFMEMORY;
+     if (!cmdlist_valid_)
+       return E_FAIL;
+     return Initialize(pAllocator, pInitialState);
+@@ -1058,7 +1063,27 @@
+   };
+
+   bool
+-  PreBlit() {
++  PreBlit(UINT immediate_words = 0) {
++    if (packet_exhausted_) return false;
++    if (type_ == D3D12_COMMAND_LIST_TYPE_COPY) {
++      // A copy needs at most one encoder and two records. Immediate writes
++      // can instead issue one buffer copy per word. Reserve the entire call
++      // before touching the list, including both possible alignment gaps.
++      static_assert(alignof(BlitEncoderData) <= 16);
++      constexpr size_t header = sizeof(BlitEncoderData) + 30;
++      constexpr size_t stride = (sizeof(wmtcmd_blit_copy_from_buffer_to_buffer) + 15) & ~size_t(15);
++      const size_t words = immediate_words;
++      if (words > (SIZE_MAX - header - 1) / stride) {
++        packet_exhausted_ = true;
++        return false;
++      }
++      const size_t bytes = header + (words ? words * stride : 2 * 256);
++      if (unlikely(bytes >= allocator_->cpu_heap_capacity_ - allocator_->cpu_heap_offset_) &&
++          !allocator_->GrowCopyStorage(bytes)) {
++        packet_exhausted_ = true;
++        return false;
++      }
++    }
+     if (list_current_encoder_type_ != EncoderType::Blit) {
+       StartCommandListPass<BlitEncoderData>();
+     }
+@@ -1981,7 +2006,7 @@
+         }
+       }
+
+-      if (!PreBlit())
++      if (!PreBlit(QueryCount))
+         return;
+
+       auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
+@@ -2281,9 +2306,20 @@
+     FIXME: mode is deliberately ignored for now
+     TODO(fence): needs guarantee of this blit pass waiting all previous commands
+     */
+-    if (!pParams || !PreBlit())
+-      return;
+-
++    if (!pParams || !Count || packet_exhausted_)
++      return;
++
++    // This void entry point can report failure only when the caller closes
++    // the list. Check its aligned end before writing or recording anything.
++    const auto used = allocator_->gpu_heap_offset_;
++    const auto pad = align_forward_adjustment(reinterpret_cast<void *>(used), 16);
++    if (used > kGPUHeapSize || pad > kGPUHeapSize - used ||
++        Count > (kGPUHeapSize - used - pad) / sizeof(uint32_t) ||
++        (!allocator_->gpu_heap_ && !allocator_->MapArgumentHeap())) {
++      packet_exhausted_ = true;
++      return;
++    }
++    if (!PreBlit(Count)) return;
+     auto [Mapped, Offset] = allocator_->AllocateGPUHeap(Count * sizeof(uint32_t), 16);
+     for (unsigned i = 0; i < Count; i++) {
+       uint64_t DstOffset;

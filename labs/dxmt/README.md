@@ -18,6 +18,12 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Faster setup for bursts of transfers
+
+In current source builds, [Reuse](Desk.md#shader-reuse) also cuts the cost of recording DX12 copies. COPY allocators skip the shaders used to clear render targets. Their CPU storage starts at 16 KiB and the larger GPU argument buffer is allocated only for immediate writes. Other allocators on the same device can share a complete set of immutable clear programs. Recordings, mappings and render pipeline maps stay local to each allocator.
+
+The [transfer test](../../docs/Performance.md#creating-copy-allocators) shows where this matters. If the game already keeps a pool of allocators, expect much less benefit. [Patch 44](patches/44-allocator-reuse.patch) and the [offline checks](RUN.md#command-allocator-reuse) are available for inspection.
+
 ## Shader compilation and frame intervals in 0.22.0
 
 [**H → 2 · Reuse**](Desk.md#shader-reuse) allows overlapping requests for already compiled vertex and pixel stages. Each reader pins the matching entry while building its own pipeline. An exclusive writer still owns replacement. The shader key, capacity and eviction policy stay the same. See [the four-worker test](../../docs/Performance.md#simultaneous-requests-in-0220).
