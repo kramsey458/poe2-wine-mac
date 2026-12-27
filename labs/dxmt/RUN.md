@@ -268,6 +268,16 @@ Add `--case textures` to a source-built grid run. This case needs no shader comp
 
 For a CPU-only check on a Mac, run `python3 -IB labs/dxmt/tests/check46.py /path/to/patched/src` from the repository root. Point it at the applied source from the build. It exercises the cache and placement checks with address and undefined behavior sanitizers, including 80,000 concurrent lookups, reentry, collisions and invalid sizing results.
 
+## Texture views
+
+Use `--case views --case viewthreads --case companion` with a source build and a new scratch directory. These probes use no shader compiler. Avoid running the concurrent test on versions before [patch 49](patches/49-texture-views.patch). The old implementation could write the same list from multiple recorders.
+
+- `views` registers 1, 24, 512 or 8,192 render target views. Each process submits one warmup and three rounds of seven cases. Each case binds one or five views first, rebinds them 8,192 times and optionally binds the whole array. The probe clears and reads back the sampled views. The two instrumented processes check the exact number of wrappers created. The four timed processes use eager, demand, demand, eager order with those counters off. Read the medians as microseconds spent registering and binding the initial and optional full set. The logs separately time the repeated binds and release.
+- `viewthreads` uses one, four and eight recorders with separate command allocators, lists and descriptors. They resolve a shared key or distinct keys, record while a peer publishes more views, then register duplicate keys. Each run submits nine rounds and compares every layer and mip plus the recorder snapshots. The report counts how often all cold calls overlapped. Scheduling can make that count zero even with several workers.
+- `python3 -IB labs/dxmt/tests/check49.py /path/to/patched/src` compiles the patched registration and lookup methods with simulated Metal objects. It holds a reader or a publisher across other calls, forces allocation failures and verifies that old references remain valid. Address and undefined behavior sanitizers are enabled.
+
+The diagnostic control combines `DXMT_LAB_VIEWS=eager` and `DXMT_LAB_VIEW_INDEX=off`. It still synchronizes access to the old list. The default creates views on demand and uses an index starting at the 65th unique key on a texture. Small groups keep linear lookup. The index always checks the full descriptor and falls back to a scan on allocation failure.
+
 ## Metal render pass setup
 
 For a CPU measurement with real Metal texture handles on an Apple silicon Mac, run `python3 -IB labs/dxmt/tests/check47.py /path/to/patched/src` from the repository root. The default is the x86-64 process used by this Wine build. Add `--arch arm64` for the native control. The check compares both sides of the patch on fresh Metal descriptors. It binds depth and stencil, varies the color mask, and deliberately changes one native default to exercise the fallback.

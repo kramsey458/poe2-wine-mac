@@ -42,8 +42,10 @@ FILTERS = {
 ALLOCATOR_HELPERS = {"copy-burst": "clear-programs.cpp", "immediate": "immediate.cpp",
                      "transfers": "transfers.cpp"}
 BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings-inline": 3}
-SOURCE_CASES = (*BIND_CASES, "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
+    "views": "views.cpp",
+    "viewthreads": "viewthreads.cpp",
     "textures": "textures.cpp",
     "allocators": "clear-programs.cpp",
     "companion": "companion.c",
@@ -694,6 +696,114 @@ def stop_server(work, identity, env):
         raise ValueError("Scratch wineserver required forced shutdown")
 
 
+def view_lines(text, tag, expected):
+    """Read only probe records. Diagnostics can precede or follow stdout on close."""
+    lines = text.splitlines()
+    require(lines.count(expected) == text.count("PASS ") == 1 and not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text),
+            "Missing or conflicting texture view result")
+    data = [line for line in lines if tag in line]
+    require(len(data) == text.count(tag) and all(line.startswith(tag + " ") for line in data),
+            "Malformed texture view records")
+    return data
+
+
+def evaluate_views(text, *, traced=False, eager=False):
+    rows = view_lines(text, "RTVSET", "PASS views 22 submissions")
+    require(len(rows) == 23 and re.fullmatch(r"RTVSET qpc_hz=[1-9]\d*", rows[0]), "Missing view timer")
+    expected = [(0, 24, 0)]
+    for rep in range(1, 4):
+        expected.append((rep, 1, 0))
+        for n in (24, 512, 8192):
+            expected.extend([(rep, n, 1 - rep % 2), (rep, n, rep % 2)])
+    values = {}
+    for line, (rep, n, dense) in zip(rows[1:], expected):
+        used, checked = (1, 256) if n == 1 else (5, 836)
+        match = re.fullmatch(
+            rf"RTVSET rep={rep} views={n} dense={dense} used={used} "
+            r"register_us=(\d{1,12}\.\d{2}) cold_us=(\d{1,12}\.\d{2}) sparse_us=(\d{1,12}\.\d{2}) "
+            r"hot8192_us=(\d{1,12}\.\d{2}) catchup_us=(\d{1,12}\.\d{2}) release_us=(\d{1,12}\.\d{2}) "
+            rf"bytes={checked}", line)
+        require(match, "Unexpected view shape, order, timing or readback")
+        register, cold, sparse, hot, catchup, release = map(float, match.groups())
+        require(cold <= sparse and (dense or not catchup), "Inconsistent view timing")
+        if rep:
+            values.setdefault((n, dense), []).append((register + sparse + catchup, hot, release))
+    bins = []
+    if traced:
+        # The implicit full descriptor counts as a key even on array textures.
+        bins = [(0, 3, 3, 3, 0), (1, 7, 175, 175 if eager else 92, 0 if eager else 83),
+                (3, 12, 52236, 52236 if eager else 26142, 0 if eager else 26094)]
+    wanted = [f"LABVIEWS bin={i} textures={tex} keys={keys} made={made} unused={unused}"
+              for i, tex, keys, made, unused in bins]
+    require(text.count("LABVIEWS") == len(wanted) and
+            [line[line.index("LABVIEWS"):] for line in text.splitlines() if "LABVIEWS" in line] == wanted,
+            "Texture view count, dispatch policy or tracing mismatch")
+    return values
+
+
+def evaluate_viewthreads(text, workers):
+    require(workers in (1, 4, 8), "Invalid recorder count")
+    rows = view_lines(text, "THREADVIEWS", f"PASS viewthreads workers={workers} cases=9 lists={workers * 9}")
+    require(len(rows) == 10 and re.fullmatch(r"THREADVIEWS qpc_hz=[1-9]\d* batch=128 blocks=96", rows[0]),
+            "Missing recorder timer")
+    expected = [(0, 24, 1)]
+    for rep in (1, 2):
+        for n in (24, 512):
+            expected.extend([(rep, n, rep % 2), (rep, n, 1 - rep % 2)])
+    overlap = 0
+    for line, (rep, n, same) in zip(rows[1:], expected):
+        # 340 bytes per 8x8 RGBA mip chain plus one private readback per recorder.
+        extra = {1: 4, 4: 340, 8: 680}[workers] if not same else workers * 4
+        match = re.fullmatch(
+            rf"THREADVIEWS rep={rep} workers={workers} views={n} same={same} cold_overlap=([01]) "
+            r"cold_max_us=\d+\.\d{2} publish_us=\d+\.\d{2} duplicate_max_us=\d+\.\d{2} clean_p95_us=\d+\.\d{2} "
+            r"mixed_p95_us=(-1\.00|\d+\.\d{2}) mixed_max_us=(-1\.00|\d+\.\d{2}) inside=(\d+) "
+            rf"inside_p95_us=(-1\.00|\d+\.\d{{2}}) bytes={n * 85 + extra}", line)
+        require(match, "Unexpected recorder shape, order, timing or readback")
+        crossed, p95, worst, inside, inner = map(float, match.groups())
+        require(inside <= 96 * (workers - 1) and (inner < 0) == (inside == 0) and
+                (not crossed or workers > 1) and (p95 < 0) == (worst < 0) == (workers == 1)
+                and p95 <= worst and inner <= worst, "Inconsistent recorder activity")
+        overlap += int(crossed)
+    return overlap
+
+
+def run_views(case, work, identity, env, exe):
+    from statistics import median
+
+    def launch(i, *, workers=0, eager=False, trace=False):
+        check_prefix(work, identity, env)
+        opts = dict(env)
+        for key in ("DXMT_LAB_TIMING", "DXMT_LAB_HITCHES", "DXMT_LAB_VIEWS", "DXMT_LAB_VIEW_INDEX"):
+            opts.pop(key, None)
+        if eager:
+            opts.update(DXMT_LAB_VIEWS="eager", DXMT_LAB_VIEW_INDEX="off")
+        if trace:
+            opts["DXMT_LAB_HITCHES"] = "1"
+        mode = "eager" if eager else "demand"
+        log = work / f"{case}-{i:02d}-{mode}-{workers}.out"
+        argv = [opts["WINELOADER"], "C:\\" + exe.name]
+        command(argv + ([str(workers)] if workers else []), work / "Prefix/drive_c", opts, log, 90)
+        return log.read_text(errors="replace")
+
+    if case == "viewthreads":
+        overlap = 0
+        for i, count in enumerate((1, 4, 8)):
+            overlap += evaluate_viewthreads(launch(i, workers=count), count)
+        return f"PASS viewthreads 117 lists, 27 shared textures, {overlap}/18 parallel cold intervals overlapped"
+
+    for i in (0, 1):
+        evaluate_views(launch(i, eager=not i, trace=True), traced=True, eager=not i)
+    samples = [{}, {}]
+    for i, code in enumerate((0, 1, 1, 0), 2):
+        for group, values in evaluate_views(launch(i, eager=not code)).items():
+            samples[code].setdefault(group, []).extend(values)
+    def summary(group):
+        return "/".join(f"{median(row[0] for row in table[group]):.2f}" for table in samples)
+    return ("PASS views 22 submissions/process, registration + binds median us eager/demand "
+            + ", ".join(f"{n} {'all' if dense else 'first'} {summary((n, dense))}" for n, dense in samples[0]))
+
+
 def run_textures(work, identity, env, exe):
     """Use one binary and compare only allocation queries. Exercise mips separately."""
     import statistics
@@ -921,6 +1031,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 require(digest(bridge) == hashes["winemetal.so"] != BRIDGE, f"Unsafe {case} bridge")
             if case in BIND_CASES:
                 results[case] = run_bindings(case, work, identity, env, programs[case], report)
+                print(results[case], flush=True)
+                continue
+            if case in ("views", "viewthreads"):
+                results[case] = run_views(case, work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
             if case == "textures":

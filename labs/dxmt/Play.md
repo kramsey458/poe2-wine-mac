@@ -77,6 +77,12 @@ Omit `--explain` for JSON. The log can include previous launches and other priva
 - `presenting_thread` reports time in shader translation, library creation, graphics and compute pipelines, drawable acquisition and an unclassified remainder. `all_threads` counts completed operations across threads, so these durations can overlap. They do not establish which operation blocked the game.
 - Prefer rows with zero `flags`, `drop` and `lost`. The reader omits incomplete GPU or CPU groups and stops attributing rows if the renderer detects multiple presentation sources. Missing callbacks may leave the last interval unreported. These counters cannot measure controller-to-screen latency.
 
+### Interpreting texture counts
+
+After normal exit, a source build with [on-demand views](RUN.md#texture-views) can write `LABVIEWS` rows to the local log when `--hitches` is enabled. Each row groups released textures by their number of registered keys, including the implicit base view. Bins 0 through 3 cover 1–8, 9–64, 65–512 and 513 or more. Empty groups are omitted.
+
+`textures` counts resources, `keys` counts registered views, and `made` counts the wrappers created. `unused` sums the difference on textures that used at least one view. It can include a base view that only refers to the original texture. These counts help tell whether a sparse workload occurs in the game. They cannot measure avoided Metal calls or attribute a particular pause. A missing row after closing the game abruptly is inconclusive.
+
 ### Reading a pause in 0.23.0
 
 First look at the longest gap. The reader splits the time between two visible frames into time before the new request, time from the request through the observed GPU completion, and the remaining wait for display. If GPU evidence is incomplete, the reader leaves that portion unsplit. Other queues, presentation pacing and other software can all affect these numbers.
