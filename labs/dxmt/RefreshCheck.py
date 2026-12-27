@@ -163,9 +163,15 @@ class Refresh(unittest.TestCase):
         self.assertEqual(self.calls, ["build","play","play"])
 
     def test_refresh_019_before_older_slots_and_restore(self):
-        previous = dict(OLD, inputs="3071c819da8dda00262311b94cfa08b8d7d60cc9dda398fb8e4c9af589dd5621")
+        self.refresh_previous("3071c819da8dda00262311b94cfa08b8d7d60cc9dda398fb8e4c9af589dd5621")
+
+    def test_refresh_0194_before_older_slots_and_restore(self):
+        self.refresh_previous("b724c41cf68da2a90b3cd0bef594b0abf858990e5ae166ae0e0da878b9c5e01a")
+
+    def refresh_previous(self, inputs):
+        previous = dict(OLD, inputs=inputs)
         key = u.sha(p.encode(previous))
-        self.assertEqual(key, c.PREDECESSORS[0])
+        self.assertIn(key, c.PREDECESSORS)
         self.initial = self.package(self.build, "A", previous)
         put(self.root / u.STAMP, (self.build / u.STAMP).read_bytes())
         # An older slot also exists. Refresh must select the recent profile.

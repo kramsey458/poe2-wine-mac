@@ -22,7 +22,7 @@ Wine lets the Windows game run on macOS. DXMT turns the game’s graphics comman
 | The Windows installer only, or an existing **PoE 2 Wine.app** | The [Apple D3DMetal launcher](docs/Setup.md) supports the installer and has its own requirements. |
 | No game, just an interest in graphics work | Run the [offline renderer checks](labs/dxmt/Iteration.md) without signing in. |
 
-**Already on DXMT 0.17–0.19.3?** With the game closed, use **R** to pick up the [texture compatibility fix](labs/dxmt/README.md#texture-compatibility-in-0194). It keeps your existing profile. **B** starts a new one.
+**Already on DXMT 0.17–0.19.4?** Close the game and choose **R** to update the renderer in your current profile. This includes [texture detail](labs/dxmt/README.md#texture-detail-in-0195) and [color compatibility](labs/dxmt/README.md#texture-compatibility-in-0194) fixes. **B** starts a new profile.
 
 ### 1. Get the prerequisites
 

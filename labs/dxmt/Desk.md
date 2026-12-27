@@ -46,7 +46,7 @@ The command-line equivalent of choosing **2** is `python3 -IB labs/dxmt/desk.py 
 - **X · Recover** completes an interrupted switch. Until recovery finishes, the menu blocks new launches. Keep the files in place, free space if needed and repeat **X**. If the problem was a moved directory, return it to its original path.
 - **P · Previous profile** changes which installation you use. Choose **V** to undo a graphics update in your current installation.
 
-**Updating to 0.19.4 from 0.17 through 0.19.3** — use **R** to rebuild the DXMT renderer. This fixes how the driver handles certain color textures. The menu uses the selected profile first. If that selection is empty and this checkout has no current profile, it checks the saved 0.19 profile before the 0.17–0.18 profile. The menu prints the selected path when the refresh begins.
+**Updating to 0.19.5 from 0.17 through 0.19.4?** Use **R** to rebuild the Windows libraries and their matching Mac bridge together. This brings over the [texture fixes](README.md#texture-detail-in-0195). The menu checks your selection first. If you haven’t picked a profile and there’s no current build, it looks for a saved 0.19.4 profile, then 0.19.0–0.19.3, then 0.17–0.18. It prints the path before rebuilding.
 
 The first refresh of a menu-built trial expects the matching `driver-build` folder next to `session`. The driver must match your saved build digest and the same x64 grid Wine engine. A different Wine build needs its own trial. A renderer update keeps the profile but cannot renew an expired sign-in. Enter account details only in the game.
 

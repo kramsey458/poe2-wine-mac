@@ -16,6 +16,14 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
 
+## Texture detail in 0.19.5
+
+The game can ask for a sharper or softer version of the same texture at a given distance. The DXIL path could ignore that request and select the same level in all three cases. The source build now passes the requested bias to Metal for both fixed and changeable samplers. It handles cube textures too. When a DX12 shader specifies a minimum level for a sample, the translator now honors that limit.
+
+A color-coded test at a base level of 2 returned levels 2, 2, 2 for biases of −1, 0 and +1 before the change. With the Metal sampler it returned 1, 2, 3. This is a correctness fix. It leaves the game’s resolution, filtering preferences and frame timing choices alone.
+
+Use [**R · Refresh renderer**](Desk.md#refresh-without-importing-the-game-again) with the game closed. Keep the Windows DXMT libraries and Mac bridge together. The reference v0.81 bridge lacks the new sampler call. If Metal cannot allocate a biased sampler, the driver retries both views using the older behavior and logs a warning. A separate minimum level on a resource view is outside the scope of this fix.
+
 ## Texture compatibility in 0.19.4
 
 DX12 lets a game render color into a texture and then read the same bytes as integers. An optimization in grid 76 could prevent Metal from creating those views. The driver now keeps the required flag on R8 and RGBA8 targets, including sRGB. Eligible floating-point and BGRA targets keep their previous layout policy.

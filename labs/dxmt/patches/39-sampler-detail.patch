@@ -1,0 +1,298 @@
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -261,6 +261,8 @@
+ STATIC_ASSERT(sizeof(WMTSamplerInfo) == 32);
+
+ WINEMETAL_API obj_handle_t MTLDevice_newSamplerState(obj_handle_t device, struct WMTSamplerInfo *info);
++WINEMETAL_API obj_handle_t
++MTLDevice_newSamplerStateWithBias(obj_handle_t device, struct WMTSamplerInfo *info, float bias);
+
+ enum WMTStencilOperation : uint8_t {
+   WMTStencilOperationKeep = 0,
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -79,6 +79,11 @@
+   obj_handle_t device;
+   struct WMTMemoryPointer info;
+   obj_handle_t ret;
++};
++
++struct unixcall_mtldevice_newsamplerstate_bias {
++  struct unixcall_mtldevice_newsamplerstate base;
++  float bias;
+ };
+
+ struct unixcall_mtldevice_newdepthstencilstate {
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -192,6 +192,16 @@
+   WMT_MEMPTR_SET(params.info, info);
+   UNIX_CALL(19, &params);
+   return params.ret;
++}
++
++WINEMETAL_API obj_handle_t
++MTLDevice_newSamplerStateWithBias(obj_handle_t device, struct WMTSamplerInfo *info, float bias) {
++  struct unixcall_mtldevice_newsamplerstate_bias params = {0};
++  params.base.device = device;
++  WMT_MEMPTR_SET(params.base.info, info);
++  params.bias = bias;
++  UNIX_CALL(146, &params);
++  return params.base.ret;
+ }
+
+ WINEMETAL_API obj_handle_t
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -173,8 +173,7 @@
+ }
+
+ static NTSTATUS
+-_MTLDevice_newSamplerState(void *obj) {
+-  struct unixcall_mtldevice_newsamplerstate *params = obj;
++makeSamplerState(struct unixcall_mtldevice_newsamplerstate *params, float bias) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTSamplerInfo *info = params->info.ptr;
+
+@@ -189,6 +188,8 @@
+   sampler_desc.compareFunction = (MTLCompareFunction)info->compare_function;
+   sampler_desc.lodMaxClamp = info->lod_max_clamp;
+   sampler_desc.lodMinClamp = info->lod_min_clamp;
++  if (bias != 0.0f)
++    sampler_desc.lodBias = bias;
+   sampler_desc.maxAnisotropy = info->max_anisotroy;
+   sampler_desc.lodAverage = info->lod_average;
+   sampler_desc.normalizedCoordinates = info->normalized_coords;
+@@ -199,6 +200,17 @@
+   params->ret = (obj_handle_t)sampler;
+   [sampler_desc release];
+   return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++_MTLDevice_newSamplerState(void *obj) {
++  return makeSamplerState(obj, 0.0f);
++}
++
++static NTSTATUS
++_MTLDevice_newSamplerStateWithBias(void *obj) {
++  struct unixcall_mtldevice_newsamplerstate_bias *params = obj;
++  return makeSamplerState(&params->base, params->bias);
+ }
+
+ static NTSTATUS
+@@ -3379,6 +3391,7 @@
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_MTLDevice_newSamplerStateWithBias,
+ };
+
+ #ifndef DXMT_NATIVE
+@@ -3529,5 +3542,6 @@
+     &_MTLDevice_newIndirectCommandBuffer,
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
++    &_MTLDevice_newSamplerStateWithBias,
+ };
+ #endif
+--- a/src/dxmt/dxmt_sampler.hpp
++++ b/src/dxmt/dxmt_sampler.hpp
+@@ -17,7 +17,7 @@
+   uint64_t sampler_state_handle;
+   uint64_t sampler_state_cube_handle;
+
+-  static Rc<Sampler> createSampler(WMT::Device device, const WMTSamplerInfo &info, float lod_bias);
++  static Rc<Sampler> createSampler(WMT::Device device, const WMTSamplerInfo &info, float lod_bias, bool native_bias = false);
+
+ private:
+   WMTSamplerInfo info_;
+--- a/src/dxmt/dxmt_sampler.cpp
++++ b/src/dxmt/dxmt_sampler.cpp
+@@ -1,5 +1,6 @@
+ #include "dxmt_sampler.hpp"
+ #include "winemetal.h"
++#include "log/log.hpp"
+
+ namespace dxmt {
+
+@@ -15,13 +16,33 @@
+ };
+
+ Rc<Sampler>
+-Sampler::createSampler(WMT::Device device, const WMTSamplerInfo &info, float lod_bias) {
++Sampler::createSampler(WMT::Device device, const WMTSamplerInfo &info, float lod_bias, bool native_bias) {
+   Rc<Sampler> ret = new Sampler();
+   ret->info_ = info;
+
+-  ret->sampler_state = device.newSamplerState(ret->info_);
++  // A sampler can be used by both DXIL and DXBC. Apply its bias once,
++  // including to cube views. Leave the shader metadata zero on this path.
++  const bool biased = native_bias && lod_bias != 0.0f;
++  // Argument-buffer samplers share a device-wide configuration limit. If the
++  // biased pair cannot be created, release it and retry the legacy pair once.
++  auto retry = [&]() -> Rc<Sampler> {
++    if (!biased)
++      return nullptr;
++    static std::atomic_flag warned = ATOMIC_FLAG_INIT;
++    if (!warned.test_and_set(std::memory_order_relaxed))
++      WARN("D3D12: Biased sampler unavailable, using legacy samplers. DXIL texture detail can differ.");
++    ret = nullptr;
++    return createSampler(device, info, lod_bias, false);
++  };
++  auto make = [&](WMTSamplerInfo &desc) {
++    if (biased)
++      return WMT::Reference<WMT::SamplerState>(MTLDevice_newSamplerStateWithBias(device.handle, &desc, lod_bias));
++    return device.newSamplerState(desc);
++  };
++
++  ret->sampler_state = make(ret->info_);
+   if (!ret->sampler_state) {
+-    return nullptr;
++    return retry();
+   }
+   ret->sampler_state_handle = ret->info_.gpu_resource_id;
+
+@@ -37,12 +58,12 @@
+     cube_sampler_info.t_address_mode = WMTSamplerAddressModeClampToEdge;
+     cube_sampler_info.r_address_mode = WMTSamplerAddressModeClampToEdge;
+   }
+-  ret->sampler_state_cube = device.newSamplerState(cube_sampler_info);
++  ret->sampler_state_cube = make(cube_sampler_info);
+   if (!ret->sampler_state_cube) {
+-    return nullptr;
++    return retry();
+   }
+   ret->sampler_state_cube_handle = cube_sampler_info.gpu_resource_id;
+-  ret->lod_bias = lod_bias;
++  ret->lod_bias = biased ? 0.0f : lod_bias;
+
+   return ret;
+ };
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -604,5 +604,10 @@
+     WMTSamplerInfo info;
+     PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, *pDesc);
+-    auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, pDesc->MipLODBias);
++    float bias = pDesc->MipLODBias;
++    if (!(bias >= -16.0f && bias <= 15.99f))
++      return E_INVALIDARG;
++    auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, bias, true);
++    if (!sampler)
++      return E_OUTOFMEMORY;
+
+     samplers_[Index] = sampler;
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -449,7 +449,12 @@
+         WMTSamplerInfo info;
+         PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, desc.pStaticSamplers[i]);
+
+-        auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, desc.pStaticSamplers[i].MipLODBias);
++        float bias = desc.pStaticSamplers[i].MipLODBias;
++        if (!(bias >= -16.0f && bias <= 15.99f))
++          return E_INVALIDARG;
++        auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, bias, true);
++        if (!sampler)
++          return E_OUTOFMEMORY;
+         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
+         static_samplers_encoded_.push_back(sampler->sampler_state_cube_handle);
+         static_samplers_encoded_.push_back((uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias));
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -493,7 +493,8 @@
+   void STDMETHODCALLTYPE
+   CreateSampler(const D3D12_SAMPLER_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
+     auto [Heap, Index] = GetSamplerDescriptorHeap(this, Descriptor);
+-    Heap->AddSampler(Index, pDesc);
++    if (FAILED(Heap->AddSampler(Index, pDesc)))
++      ERR("D3D12: Failed to create sampler descriptor");
+   };
+
+   void STDMETHODCALLTYPE
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1999,6 +1999,19 @@
+     );
+   }
+
++  // DXIL uses undef for an omitted instruction-level minimum LOD.
++  llvm::Value *MinLOD = air.getFloat(0);
++  if (OpId != kOpSampleLevel && OpId != kOpSampleCmpLevelZero) {
++    unsigned Slot = OpId == kOpSample ? 10 : OpId == kOpSampleGrad ? 16 : 11;
++    if (Call.arg_size() <= Slot || !Call.getArgOperand(Slot)->getType()->isFloatTy())
++      return unsupported("dxil: malformed minimum LOD");
++    if (!isa<llvm::UndefValue>(Call.getArgOperand(Slot))) {
++      auto Clamp = Get(Call.getArgOperand(Slot));
++      if (!Clamp)
++        return Clamp.takeError();
++      MinLOD = *Clamp;
++    }
++  }
+   llvm::Value *Value = nullptr, *Residency = nullptr;
+   if (OpId == kOpSampleLevel) {
+     auto Level = Get(Call.getArgOperand(10));
+@@ -2012,7 +2025,9 @@
+     if (!Bias)
+       return Bias.takeError();
+     std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias});
++        air.CreateSample(
++            Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias}, sample_min_lod_clamp{MinLOD}
++        );
+   } else if (OpId == kOpSampleCmpLevelZero) {
+     auto Reference = Get(Call.getArgOperand(10));
+     if (!Reference)
+@@ -2025,12 +2040,9 @@
+     auto Reference = Get(Call.getArgOperand(10));
+     if (!Reference)
+       return Reference.takeError();
+-    auto Clamp = Get(Call.getArgOperand(11));
+-    if (!Clamp)
+-      return Clamp.takeError();
+     std::tie(Value, Residency) = air.CreateSampleCmp(
+         Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset,
+-        sample_bias{air.getFloat(0)}, sample_min_lod_clamp{*Clamp}
++        sample_bias{air.getFloat(0)}, sample_min_lod_clamp{MinLOD}
+     );
+   } else if (OpId == kOpSampleGrad) {
+     auto DDX0 = Get(Call.getArgOperand(10));
+@@ -2056,7 +2068,7 @@
+     case Texture::texture1d_array:
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+           Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX0}),
+-          MakeVec({*DDY0, *DDY0}), Offset
++          MakeVec({*DDY0, *DDY0}), MinLOD, Offset
+       );
+       break;
+     case Texture::texture2d:
+@@ -2065,7 +2077,7 @@
+     case Texture::depth2d_array:
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+           Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1}),
+-          MakeVec({*DDY0, *DDY1}), Offset
++          MakeVec({*DDY0, *DDY1}), MinLOD, Offset
+       );
+       break;
+     case Texture::texture3d:
+@@ -2075,7 +2087,7 @@
+     case Texture::depthcube_array:
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+           Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1, *DDX2}),
+-          MakeVec({*DDY0, *DDY1, *DDY2}), Offset
++          MakeVec({*DDY0, *DDY1, *DDY2}), MinLOD, Offset
+       );
+       break;
+     default:
+@@ -2083,7 +2095,9 @@
+     }
+   } else {
+     std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset);
++        air.CreateSample(
++            Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_min_lod_clamp{MinLOD}
++        );
+   }
+   if (!Value)
+     return unsupported("dxil: sampling operation failed");
