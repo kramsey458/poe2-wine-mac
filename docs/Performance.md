@@ -159,6 +159,22 @@ After a shader table moves within the same Metal buffer, [patch 51](../labs/dxmt
 
 Four processes each ran 16 measured pairs per direct case after warmup. Savings use pair differences, so they can differ from the difference between the two medians. All 1,040 offset images and 1,040 mesh control images matched, including indirect, geometry and mixed index widths. The direct cases showed no consistent reduction in GPU time. Do not add these numbers to the measurements of patch 48 from a different run.
 
+## Allocating large descriptor heaps
+
+DX12 lets a game reserve more texture and buffer slots than it immediately needs. [Patch 52](../labs/dxmt/patches/52-heap-payloads.patch) initializes one byte per slot and sets aside uninitialized storage for later clears. Only unordered access views need that extra CPU record. Tracking vertex textures still initializes the visible heap’s separate mirror.
+
+| Visible heap, direct writes | Through patch 51 | With patch 52 |
+| --- | ---: | ---: |
+| Create 65,536 slots, tracking on | 528 µs | 91 µs |
+| Create 1 million slots, tracking on | 12.59 ms | 1.48 ms |
+| Create 1 million slots, tracking off | 11.95 ms | 0.22 ms |
+| Fill 256 of 1 million slots, full sequence, tracking on | 13.36 ms | 1.67 ms |
+| Fill all 1 million slots, full sequence, tracking on | 26.52 ms | 13.81 ms |
+
+These are medians of five [offscreen runs per pattern](../labs/dxmt/RUN.md#descriptor-heaps) after one warmup on an M5 Pro. Creation rows use the sparse pattern. The full sequence includes creation, first fill, another direct fill, a copy and release. GPU checks run outside the timers. We have no count of large heaps created during PoE 2 combat, so these savings do not translate directly into FPS.
+
+The change saves initialization work. With tracking on, a staging heap reserves 41 bytes of CPU storage per slot instead of 40 on this build. Data pages are touched on demand. A workload that fills every slot with unordered access views can still pay the full cost of writing those pages.
+
 ## Frame delivery and input
 
 When an FPS counter looks fine during a freeze, use the [one-run timing report](../labs/dxmt/Play.md#investigating-pauses). As of 0.24.0 the renderer can time the actual calls that hand commands to Metal. Check the longest displayed interval first. Compare time between GPU completions with the change in the wait for display. A long interval with only a short GPU workload deserves investigation outside that workload.

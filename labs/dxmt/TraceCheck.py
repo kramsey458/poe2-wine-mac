@@ -9,6 +9,31 @@ import report
 import run
 
 
+class HeapStats(unittest.TestCase):
+    def test_heaps(self):
+        def rows(n):
+            for i in range(48):
+                v, d, c = i & 1, i >> 1 & 1, i >> 2 & 1
+                yield f"HEAPROW {n} {i//8} {v} {d} {c} {n if d else 256} {1+i//8} 2 3 4 5"
+            yield f"HEAPOK {n} 10000000 48 2 256"
+
+        for n in (65536, 1000000):
+            text = "\n".join(rows(n))
+            sample = run.evaluate_heaps(text, n)
+            self.assertEqual(sample["measuredRounds"], 5)
+            self.assertEqual(len(sample["groups"]), 8)
+            for stats in sample["groups"].values():
+                self.assertEqual(stats["total"], dict(roundZeroUs=1.5, medianUs=1.8, maxUs=2.0))
+                self.assertEqual(stats["createAndFirst"]["medianUs"], .6)
+            for bad in (text + "\n" + text, text.split("\n", 1)[1], text[:-1],
+                        text.replace(" 0 0 0 0 256 ", " 0 0 1 0 256 ", 1),
+                        text.replace(" 1 2 3 4 5", " 0 0 0 0 0", 1),
+                        text.replace(" 2 3 4 ", f" 2 {1 << 63} 4 ", 1),
+                        text.replace(" 10000000 ", " 0 ")):
+                with self.assertRaises(ValueError):
+                    run.evaluate_heaps(bad, n)
+
+
 class TypedBuffers(unittest.TestCase):
     @staticmethod
     def data():

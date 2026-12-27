@@ -1,0 +1,483 @@
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -24,6 +24,7 @@
+ #include <memory>
+ #include "util_env.hpp"
+ #include <cstdint>
++#include <type_traits>
+
+ #if UINTPTR_MAX == 0xffffffffffffffffULL
+ #define DXMT_USE_EMBEDDED_HEAP_POINTER
+@@ -112,7 +113,7 @@
+
+ static_assert(sizeof(EMBEDDED_DESCRIPTOR_HANDLE) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+
+-enum class ShaderVisibleDescriptorType {
++enum class ShaderVisibleDescriptorType : uint8_t {
+   Null,
+   SRVTexture,
+   ConstantBuffer,
+@@ -123,13 +124,10 @@
+   SRVBuffer,
+ };
+
+-struct SRVTextureCPUStorage {
+-  Texture *texture = nullptr;
+-  TextureViewKey view{};
+-  uintptr_t identity = 0;
+-};
+-
+-using UAVTextureCPUStorage = SRVTextureCPUStorage;
++struct UAVTextureCPUStorage {
++  Texture *texture;
++  TextureViewKey view;
++};
+
+ struct UAVTexelBufferCPUStorage {
+   Buffer *buffer = nullptr;
+@@ -137,11 +135,9 @@
+   BufferSlice slice{};
+ };
+
+-using SRVTexelBufferCPUStorage = UAVTexelBufferCPUStorage;
+-
+ struct CBVCommonStorage {
+-  uint64_t address = 0;
+-  uint64_t size = 0;
++  uint64_t address;
++  uint64_t size;
+ };
+
+ struct UAVBufferCPUStorage {
+@@ -149,32 +145,24 @@
+   BufferSlice slice{};
+ };
+
+-using SRVBufferCPUStorage = UAVBufferCPUStorage;
+-
+-struct ShaderVisibleDescriptorCPUStorage {
++// ClearUnorderedAccessView is the only operation that needs an original
++// resource and slice. Leave this storage untouched for every other kind.
++union UAVPayload {
++  UAVTextureCPUStorage UAVTexture;
++  UAVTexelBufferCPUStorage UAVTexelBuffer;
++  UAVBufferCPUStorage UAVBuffer;
++  UAVPayload() noexcept {}
++};
++static_assert(std::is_trivially_copyable_v<UAVPayload> && std::is_trivially_destructible_v<UAVPayload>);
++
++struct UAVLookup {
+   ShaderVisibleDescriptorType type;
+-  union {
+-    SRVTextureCPUStorage SRVTexture;
+-    CBVCommonStorage ConstantBuffer;
+-    UAVTextureCPUStorage UAVTexture;
+-    UAVTexelBufferCPUStorage UAVTexelBuffer;
+-    UAVBufferCPUStorage UAVBuffer;
+-    SRVTexelBufferCPUStorage SRVTexelBuffer;
+-    SRVBufferCPUStorage SRVBuffer;
+-  };
+-
+-  ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
++  const UAVPayload &payload;
+ };
+
+ class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+ public:
+   std::shared_ptr<VertexMirror> vertex_mirror;
+-  void trackView(UINT index, const ShaderVisibleDescriptorCPUStorage &storage) {
+-    if (vertex_mirror)
+-      vertex_mirror->entries[index].store(
+-          storage.type == ShaderVisibleDescriptorType::SRVTexture ? storage.SRVTexture.identity : 0,
+-          std::memory_order_release);
+-  }
+   virtual HRESULT
+   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) = 0;
+
+@@ -196,7 +184,7 @@
+
+   virtual HRESULT AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) = 0;
+
+-  virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
++  virtual UAVLookup GetUAV(UINT Index) = 0;
+
+   virtual void CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
+ };
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1903,11 +1903,11 @@
+       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
+   ) {
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
+-    auto &Descriptor = Heap->GetDescriptor(Index);
++    auto [type, Descriptor] = Heap->GetUAV(Index);
+     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
+     D3D12_RECT full_rect;
+     EndCommandListPass();
+-    switch (Descriptor.type) {
++    switch (type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+       full_rect = {
+@@ -1958,11 +1958,11 @@
+       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
+   ) {
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
+-    auto &Descriptor = Heap->GetDescriptor(Index);
++    auto [type, Descriptor] = Heap->GetUAV(Index);
+     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
+     D3D12_RECT full_rect;
+     EndCommandListPass();
+-    switch (Descriptor.type) {
++    switch (type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+       full_rect = {
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -22,6 +22,8 @@
+ #include "com/com_pointer.hpp"
+ #include "dxmt_sampler.hpp"
+ #include "log/log.hpp"
++#include <memory>
++#include <new>
+
+ namespace dxmt {
+
+@@ -61,11 +63,10 @@
+     SRVBufferGPUStorage SRVBuffer;
+     std::array<uint64_t, 4> ZeroFilled;
+   };
+-
+-  ShaderVisibleDescriptorGPUStorage();
+ };
+
+ static_assert(sizeof(ShaderVisibleDescriptorGPUStorage) == 32);
++static_assert(std::is_trivial_v<ShaderVisibleDescriptorGPUStorage>);
+
+ inline uint64_t
+ TextureMetadata(uint32_t array_length, float min_lod) {
+@@ -76,7 +77,27 @@
+
+   D3D12_DESCRIPTOR_HEAP_DESC desc_;
+
+-  std::vector<ShaderVisibleDescriptorCPUStorage> descriptors_;
++  using Type = ShaderVisibleDescriptorType;
++  // One independent byte per slot. Never pack adjacent writers into a
++  // shared word. Reserve the backing arrays once so writes cannot fail.
++  std::unique_ptr<Type[]> kinds_;
++  std::unique_ptr<UAVPayload[]> uavs_;
++  std::unique_ptr<uintptr_t[]> staging_ids_;
++
++  void publish(UINT index, Type type, uintptr_t identity = 0) {
++    kinds_[index] = type;
++    if (vertex_mirror)
++      vertex_mirror->entries[index].store(identity, std::memory_order_release);
++    else if (staging_ids_ && type == Type::SRVTexture)
++      staging_ids_[index] = identity;
++  }
++
++  uintptr_t textureIdentity(UINT index) const {
++    if (vertex_mirror)
++      return vertex_mirror->entries[index].load(std::memory_order_acquire);
++    return staging_ids_ ? staging_ids_[index] : 0;
++  }
++
+   Rc<Buffer> buffer_;
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
+@@ -97,10 +118,22 @@
+     default:
+       return E_INVALIDARG;
+     }
+-    descriptors_.resize(pDesc->NumDescriptors);
++    const size_t count = pDesc->NumDescriptors;
++    static_assert(Type{} == Type::Null);
++    kinds_.reset(new (std::nothrow) Type[count]{});
++    uavs_.reset(new (std::nothrow) UAVPayload[count]);
++    if (!kinds_ || !uavs_)
++      return E_OUTOFMEMORY;
++    if (TrackVertexTextures() && !(pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) {
++      // Only staging texture SRVs need a distinct identity. Visible ones
++      // already have an atomic mirror shared with the submission path.
++      staging_ids_.reset(new (std::nothrow) uintptr_t[count]);
++      if (!staging_ids_)
++        return E_OUTOFMEMORY;
++    }
+
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+-      const auto bytes = descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage);
++      const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
+       const auto tail = UseGroupedBufferReads() ? sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
+       buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
+
+@@ -119,19 +152,27 @@
+         buffer_ = nullptr;
+         return E_OUTOFMEMORY;
+       }
+-      if (TrackVertexTextures())
+-        vertex_mirror = std::make_shared<VertexMirror>(argument_buffer_gpu_address_, pDesc->NumDescriptors,
+-                                                        sizeof(ShaderVisibleDescriptorGPUStorage));
++      if (TrackVertexTextures()) {
++        try {
++          vertex_mirror = std::make_shared<VertexMirror>(argument_buffer_gpu_address_, pDesc->NumDescriptors,
++                                                          sizeof(ShaderVisibleDescriptorGPUStorage));
++        } catch (const std::bad_alloc &) {
++          // No residency registration yet. Never free a Metal mapping via free().
++          mapped_argument_buffer_ = nullptr;
++          buffer_ = nullptr;
++          return E_OUTOFMEMORY;
++        }
++      }
+       if (tail) {
+         // One immutable zero row outside the addressable descriptors. It
+         // shares the heap's residency, lifetime and command submission.
+         zero_address_ = argument_buffer_gpu_address_ + bytes;
+-        mapped_argument_buffer_[descriptors_.size()].ZeroFilled = {};
++        mapped_argument_buffer_[desc_.NumDescriptors].ZeroFilled = {};
+       }
+       device_->RegisterResidencyAndVA(buffer_->current());
+     } else {
+       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
+-          malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
++          malloc(desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
+       if (!mapped_argument_buffer_)
+         return E_OUTOFMEMORY;
+@@ -189,67 +230,50 @@
+
+   virtual HRESULT
+   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
+-    cpu_storage.SRVTexture.texture = Texture;
+-    cpu_storage.SRVTexture.view = View;
+-    if (TrackVertexTextures())
+-      cpu_storage.SRVTexture.identity = VertexIdentity(Texture->current());
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
++    const uintptr_t identity = (vertex_mirror || staging_ids_) ? VertexIdentity(Texture->current()) : 0;
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.SRVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
+     }
+-    trackView(Index, cpu_storage);
++    publish(Index, Type::SRVTexture, identity);
+     return S_OK;
+   }
+     virtual HRESULT
+   AddConstantBufferView(UINT Index, UINT64 VA, UINT32 SizeInBytes) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
+-    cpu_storage.ConstantBuffer.address = VA;
+-    cpu_storage.ConstantBuffer.size = SizeInBytes;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ConstantBuffer.address = VA;
+       gpu_storage.ConstantBuffer.size = SizeInBytes;
+     }
+-    trackView(Index, cpu_storage);
++    publish(Index, Type::ConstantBuffer);
+     return S_OK;
+   }
+
+   virtual HRESULT
+   AddUnorderedAccessView(UINT Index, Texture *Texture, TextureViewKey View) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
+-    cpu_storage.UAVTexture.texture = Texture; // 
+-    cpu_storage.UAVTexture.view = View;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
+     }
+-    trackView(Index, cpu_storage);
++    std::construct_at(&uavs_[Index].UAVTexture, UAVTextureCPUStorage{Texture, View});
++    publish(Index, Type::UAVTexture);
+     return S_OK;
+   }
+
+   virtual HRESULT
+   AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferViewKey View, BufferSlice Slice) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::UAVTexelBuffer;
+-    cpu_storage.UAVTexelBuffer.buffer = UAVBuffer;
+-    cpu_storage.UAVTexelBuffer.slice = Slice;
+-    cpu_storage.UAVTexelBuffer.view = View;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -261,18 +285,15 @@
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
+-    trackView(Index, cpu_storage);
++    std::construct_at(&uavs_[Index].UAVTexelBuffer, UAVTexelBufferCPUStorage{UAVBuffer, View, Slice});
++    publish(Index, Type::UAVTexelBuffer);
+     return S_OK;
+   }
+
+   virtual HRESULT
+   AddUnorderedAccessView(UINT Index, Buffer *UAVBuffer, BufferSlice Slice, Buffer *Counter, UINT CounterOffsetInBytes) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::UAVBuffer;
+-    cpu_storage.UAVBuffer.buffer = UAVBuffer;
+-    cpu_storage.UAVBuffer.slice = Slice;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -285,18 +306,14 @@
+         gpu_storage.UAVBuffer.counter_pointer = 0;
+       }
+     }
+-    trackView(Index, cpu_storage);
++    std::construct_at(&uavs_[Index].UAVBuffer, UAVBufferCPUStorage{UAVBuffer, Slice});
++    publish(Index, Type::UAVBuffer);
+     return S_OK;
+   }
+
+   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferViewKey View, BufferSlice Slice) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::SRVTexelBuffer;
+-    cpu_storage.SRVTexelBuffer.buffer = Buffer;
+-    cpu_storage.SRVTexelBuffer.slice = Slice;
+-    cpu_storage.SRVTexelBuffer.view = View;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -308,17 +325,13 @@
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
+     }
+-    trackView(Index, cpu_storage);
++    publish(Index, Type::SRVTexelBuffer);
+     return S_OK;
+   }
+
+   virtual HRESULT AddShaderResourceView(UINT Index, Buffer *Buffer, BufferSlice Slice) {
+-    if (Index >= descriptors_.size())
+-      return E_INVALIDARG;
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::SRVBuffer;
+-    cpu_storage.SRVBuffer.buffer = Buffer;
+-    cpu_storage.SRVBuffer.slice = Slice;
++    if (Index >= desc_.NumDescriptors)
++      return E_INVALIDARG;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -330,70 +343,68 @@
+       }
+       gpu_storage.SRVBuffer.padding = zero_address_;
+     }
+-    trackView(Index, cpu_storage);
++    publish(Index, Type::SRVBuffer);
+     return S_OK;
+   }
+
+   virtual HRESULT
+   AddShaderResourceView(UINT Index, D3D12_SHADER_RESOURCE_VIEW_DESC const *pDesc) {
+-    if (Index >= descriptors_.size())
++    if (Index >= desc_.NumDescriptors)
+       return E_INVALIDARG;
+     if (!pDesc)
+       return E_INVALIDARG;
+     /**
+      * TODO: support null descriptor properly (respect different view dimensions)
+      */
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::Null;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {0, 0, 0, zero_address_};
+     }
+-    trackView(Index, cpu_storage);
++    publish(Index, Type::Null);
+     return S_OK;
+   }
+
+   virtual HRESULT
+   AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) {
+-    if (Index >= descriptors_.size())
++    if (Index >= desc_.NumDescriptors)
+       return E_INVALIDARG;
+     if (!pDesc)
+       return E_INVALIDARG;
+     /**
+      * TODO: support null descriptor properly (respect different view dimensions)
+      */
+-    auto &cpu_storage = descriptors_[Index];
+-    cpu_storage.type = ShaderVisibleDescriptorType::Null;
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+     }
+-    trackView(Index, cpu_storage);
+-    return S_OK;
+-  }
+-
+-  virtual ShaderVisibleDescriptorCPUStorage const &
+-  GetDescriptor(UINT Index) {
+-    return descriptors_[Index];
++    publish(Index, Type::Null);
++    return S_OK;
++  }
++
++  virtual UAVLookup
++  GetUAV(UINT Index) {
++    return {kinds_[Index], uavs_[Index]};
+   }
+
+   virtual void
+   CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
+     auto *dst = static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo);
+     for (unsigned i = 0; i < CopyCount; i++) {
+-      const auto &origin = descriptors_[From + i];
+-      dst->descriptors_[DescriptorTo + i] = origin;
++      const auto kind = kinds_[From + i];
++      if (kind == Type::UAVTexture || kind == Type::UAVTexelBuffer || kind == Type::UAVBuffer)
++        dst->uavs_[DescriptorTo + i] = uavs_[From + i];
++      const uintptr_t identity = kind == Type::SRVTexture ? textureIdentity(From + i) : 0;
+       auto entry = mapped_argument_buffer_[From + i];
+       // A staging heap has no GPU address and a source heap can be
+       // released immediately. Resolve the guard in the destination.
+       if (dst->zero_address_) {
+-        if (origin.type == ShaderVisibleDescriptorType::SRVBuffer)
++        if (kind == Type::SRVBuffer)
+           entry.SRVBuffer.padding = dst->zero_address_;
+-        else if (origin.type == ShaderVisibleDescriptorType::Null)
++        else if (kind == Type::Null)
+           entry.ZeroFilled[3] = dst->zero_address_;
+       }
+       dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
+-      dst->trackView(DescriptorTo + i, origin);
++      dst->publish(DescriptorTo + i, kind, identity);
+     }
+   }
+ };
