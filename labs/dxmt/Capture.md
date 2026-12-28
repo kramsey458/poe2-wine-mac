@@ -51,6 +51,8 @@ If the game dies while it starts, leave Terminal open. `record` ends the leftove
 python3 -IB labs/dxmt/session.py report
 ```
 
+This reads the newest recording. Add a name such as `warm-up` to read another one. If you noted the time, add `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`.
+
 **A smooth recording does not prove that your normal game is smooth.** You normally play under the Kestrel HUD and guide. The copy runs neither, and under Rosetta frames can arrive late only while another window covers part of the game. [Test results](README.md#early-frame-handoff). A freeze that does show up here is real.
 
 Record the same route once more with `--option overlay`, then compare **All intervals** and the long gaps of the two reports.
@@ -58,8 +60,6 @@ Record the same route once more with `--option overlay`, then compare **All inte
 ```sh
 python3 -IB labs/dxmt/session.py record covered --option stalls --option overlay
 ```
-
-This reads the newest recording. Add a name such as `warm-up` to read another one. If you noted the time, add `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`.
 
 ## Name the cause of a freeze
 
@@ -97,7 +97,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | Name | Effect |
 | --- | --- |
 | `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. Without `overlay` nothing covers the game in the copy, so it may change nothing there. [Test results](README.md#early-frame-handoff) |
-| `overlay` | Shows a small clock above the game, like a HUD would be. Clicks go through it, it cannot take focus, and it reads no input and records nothing. It ends with the session. `record` and `report` print for how many seconds it was above the game. **Not checked yet** with the real game or in full screen. |
+| `overlay` | Shows a small clock above the game, like a HUD would be. Clicks go through it, it cannot take focus, and it reads no input and records nothing. It ends with the session. `record` and `report` print for how many seconds it was above the game. In four launches of the real game, it was above the full-screen game in 100 to 102 of 101 to 102 seconds and never had the focus. The game still entered full screen. |
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stage-store-reuse` | Uses the shaders that `stage-store-verify` kept and skips their conversion. Nothing is compared, so use it only after a verify launch ended with **Good.** The result shows how many were found. Missing ones are converted as usual and kept. After an update of macOS or the renderer, that is all of them. It cannot be combined with `stage-store-verify`. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
