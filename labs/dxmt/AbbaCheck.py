@@ -25,7 +25,7 @@ def rows(early, first, gpu, clears=2):
     return out
 
 
-def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched_on, every=7, jolt=0., seed=3, flags=lambda n: 0, base=11.):
+def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched_on, every=7, jolt=0., seed=3, flags=lambda n: 0, base=11., wait=0.):
     rng, body, shown = random.Random(seed), [], START
     for n in range(blocks * abba.BLOCK):
         on = rule(n + shift)
@@ -37,7 +37,7 @@ def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched
         made = [tuple(map(int, r)) for r in rows(on, first, gpu)] if kept else []
         packed = b"".join(passes.ROW.pack(kind, 0, 0, 1, 1000, 1000, 1, 0, 0, 0, 1, 1, 70, *(0,) * 9, draws, 0, 1, 0, 0, draws, 3 * draws, 1, 1, *times)
                           for kind, draws, *times in made)
-        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS, first, shown, first, first + gpu, gpu, 0,
+        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS - int((0 if on else wait) * MS), first, shown, first, first + gpu, gpu, 0,
                                 MS, first, 0, 0, len(made), 0, 0, 60, 0, 0, 0, 0, len(made), 0, 0, 0, 0, flags(n) | (passes.KEPT if kept else 0), 0, 0, 0, 0)
         body.append(head + packed)
     return passes.read_binary(capture(body, every)).frames
@@ -92,6 +92,22 @@ class AbbaCheck(unittest.TestCase):
             abba.compare(recording(9))
         with self.assertRaisesRegex(ValueError, "Too few detailed"):
             abba.compare(recording(14, every=1000))
+
+    def test_the_wait_after_present_is_read_from_the_age(self):
+        self.assertIn(f"!(((id - 1) / {abba.BLOCK} + 1) & 2)", (HERE / "present_lead.hpp").read_text())
+        for shift in (0, 300):
+            r, x = result(recording(24, wait=10, change=.02, shift=shift), pacing=True)
+            self.assertLessEqual(abs(r["shift"] - shift), 20)
+            for name in ("First command to screen, median", "First command to screen, p95"):
+                self.assertGreaterEqual(x[name]["pairs"], 11)
+                self.assertLess(abs(x[name]["change"] + 10), .1)
+            self.assertLess(abs(x["Uneven pictures, p95"]["change"]), .1)
+        out = io.StringIO()
+        abba.show(r, out)
+        self.assertIn("frames of the on blocks are 10.0 ms younger", out.getvalue())
+        r, x = result(recording(24), pacing=True)  # Nothing changed, so nothing is found and no count is invented.
+        self.assertEqual(r["shift"], 0)
+        self.assertLess(abs(x["First command to screen, median"]["change"]), .1)
 
     def test_a_pair_needs_both_blocks(self):
         frames = recording(14)

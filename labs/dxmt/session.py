@@ -95,6 +95,7 @@ RECORDS, NEAR = "record-reads", "near-zero-reads"
 PACKED = "packed-color"
 SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
 WAITS = ("vertex-waits", "vertex-waits-abba")
+PACED = ("fresh-pacing", "fresh-pacing-abba")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -115,6 +116,7 @@ OPTIONS = {
     **{name: dict(DXMT_LAB_VERTEX_WAITS=value) for name, value in zip(WAITS, ("1", "abba"))},
     "wait-log": dict(DXMT_LAB_LEAD_LOG="1"),
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
+    **{name: dict(DXMT_LAB_FRESH_PACING=value) for name, value in zip(PACED, ("1", "abba"))},
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
@@ -124,8 +126,9 @@ OPTIONS[FIGHTS] = {k: v for name in FIGHT_SET for k, v in OPTIONS[name].items()}
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 # Small tiles change nothing on targets that packed-color compresses, so use one of the two.
 # All that take turns would switch in the same frames, so that a recording could not tell them apart.
-TURNS = tuple(pair[1] for pair in (SPRITES, WAITS))
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), (RECORDS, FIGHTS), *itertools.product((PACKED, FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, *itertools.combinations(TURNS, 2))
+TURNS = tuple(pair[1] for pair in (SPRITES, WAITS, PACED))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), (RECORDS, FIGHTS), *itertools.product((PACKED, FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, *itertools.combinations(TURNS, 2),
+         ("lead-abba", PACED[1]))  # Both take the same turns of 240 frames.
 
 
 def require(ok, message):

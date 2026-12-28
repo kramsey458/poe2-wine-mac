@@ -282,6 +282,48 @@ On one M5 Pro in a stationary Clearfell scene, an earlier prototype alternated m
 
 The longer gaps with the map closed are why this stays optional. The prototype allowed up to two milliseconds of extra padding. The source here limits that to one. These measurements do not establish a hardware input-to-display gain or performance in combat.
 
+## Fresh pacing
+
+*Pending review. Not in a released build.*
+
+In a heavy fight the GPU always has a finished frame waiting. That frame gains no speed from waiting, but the controls it read get old. [Patch 80](patches/80-fresh-pacing.patch) starts the game's next frame later, so that it arrives just before the GPU runs dry. It replaces the pacing above, which starts over whenever a frame takes the GPU more than 14.8 ms.
+
+Set `DXMT_LAB_FRESH_PACING=1`. `abba` turns it off, on, on, off in blocks of 240 frames. It is off by default. The launcher has no switch for it. It needs the pixel grid and exactly two drawables (**Shorter Metal Queue**), and switches itself off without them. The log says `LABFRESH on` with the reserve, or `LABFRESH off` with the reason. **Smooth Frame Timing** has no effect while it is on.
+
+After `Present` it waits, for 15 ms at most, until the GPU has only this much work left:
+
+- the CPU time the game needs for a frame. A longer frame raises the estimate at once, and it falls by 0.11 ms a frame,
+- 1.5 ms, and up to 3 ms more after a wait that ended too late,
+- a reserve of 5 ms that hides a sudden long CPU frame. Set `DXMT_LAB_FRESH_RESERVE` to a whole number of milliseconds from 0 to 20. More hides longer stalls, and the controls get older by as much.
+
+The work left comes from the GPU time of the last five frames, and the shortest of them counts. There is no wait if those five differ by more than 5 ms, if the CPU is the limit, or if a frame is missing. Near 90 FPS the queue is short and there is nothing to gain. So the waits start when all five frames take the GPU at least 12.5 ms, and end when one takes less than 11.5 ms. It adds no frame to the queue, caps nothing and does not change a pixel.
+
+A wait that ends too late leaves the GPU idle. The driver sees that gap and adds up what it has cost. Beyond 9 ms in about four seconds, or 0.23 %, it stops for 300 frames, and for up to 1,200 if that happens again soon. A CPU frame longer than the margin and the reserve can hide ends the waits at once. After either, the waits come back over 400 frames, so a map load keeps the full queue. The log has a `LABFRESH` line every 1,200 frames with these counts.
+
+macOS ends a wait up to a quarter late, and 2 ms at most. So the wait takes several steps that each cover four fifths of the rest.
+
+**Simulated with invented loads.** `tests/fresh_pacing.cpp` runs the driver's own header with two drawables (**Shorter Metal Queue**) and the late timers above. Every number here comes from it, and [you can repeat it](RUN.md). The age runs from the moment the game can start a frame until that frame is on the screen. With 14 ms of GPU time and 6.5 ms of CPU time a frame, the median is:
+
+| | Off | Reserve 0 | Reserve 5 | Reserve 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Age | 34.8 ms | 23.2 ms | 28.2 ms | 31.2 ms |
+
+At 90 FPS, with 11.1 ms of GPU time, not one frame changed.
+
+**One long CPU frame can make a visible gap that the full queue hides.** This is the worst that a single one did, for any length from 8 to 80 ms and with a reserve of 5 ms:
+
+| GPU time per frame | 14 ms | 17 ms | 20 ms | 25 ms | 30 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Longest addition to one gap | 6.7 ms | 10.8 ms | 15.0 ms | 15.1 ms | 15.0 ms |
+
+The 15 ms limit on a wait is there to bound this.
+
+Motion gets less even when the GPU time varies strongly from frame to frame. With 14 ms, a standard deviation of 2 ms and no reserve, the p95 motion error rose from 4.8 to 7.7 ms.
+
+We also replayed private recordings of the game. We publish no figures from them.
+
+**A real GPU has not confirmed the gain yet, and it has not run in the game.** In a real DX12 window with two drawables, it switched on. But that window's queue is shorter than the game's. With 14 ms of GPU time there was nothing to gain. It does not raise the frame rate.
+
 ## Reproduce the source build
 
 Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.

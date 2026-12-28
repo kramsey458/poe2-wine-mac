@@ -56,6 +56,7 @@ SOURCE_PATCHES = (
     "75-zero-alpha",
     "77-early-discard",
     "76-vertex-waits",
+    "80-fresh-pacing",
 )
 
 

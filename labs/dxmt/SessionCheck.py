@@ -739,6 +739,7 @@ class Record(Case):
     # A setting that is 1, or takes turns with abba.
     TURNS = (
         ("VERTEX_WAITS", "vertex-waits", "vertex-waits-abba"),
+        ("FRESH_PACING", "fresh-pacing", "fresh-pacing-abba"),
     )
 
     def test_options_are_named_and_need_a_build_that_knows_them(self):
@@ -782,9 +783,10 @@ class Record(Case):
             left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
             left_out.update(pair[setting != taking] for setting, *pair in self.TURNS)
             left_out.update(["fights2", "packed-color"] if tiles else [])
+            left_out.update(["lead-abba"] if taking == "FRESH_PACING" else [])
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, None if tiles else "1", "1", "abba", value, "tested" if tiles else None])
+                             ["1", None, None if tiles else "1", "1", "1" if taking == "FRESH_PACING" else "abba", value, "tested" if tiles else None])
             for name, plain, text in self.PLAIN:
                 self.assertEqual(self.env.get("DXMT_LAB_" + plain), text, name)
             for turning, *names in self.TURNS:
@@ -850,7 +852,20 @@ class Record(Case):
         self.assertEqual((lead(), logged()), (["abba", "1", "1"], ["DXMT_LAB_LEAD=abba"]))
         self.run_tool("record", "none")
         self.assertEqual((lead(), logged()), (["1", "1", "1"], ["DXMT_LAB_LEAD=1"]))
-        self.assertFalse([p for p in session.APART if "lead-abba" in p])
+        self.assertEqual([p for p in session.APART if "lead-abba" in p], [("lead-abba", "fresh-pacing-abba")])
+        self.refused("lead-abba or fresh-pacing-abba, not both", "record", "blocks", "--option", "fresh-pacing-abba", "--option", "lead-abba")
+
+    def test_fresh_pacing_is_off_until_chosen(self):
+        pacing = lambda: self.env.get("DXMT_LAB_FRESH_PACING")
+        self.run_tool("record", "none")
+        self.assertIsNone(pacing())
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, session.OPTIONS["fresh-pacing"]) for k in d if k.startswith("DXMT_")])
+        self.prepare()
+        for option, value in zip(session.PACED, ("1", "abba")):
+            self.assertIn(f"Option {option}: DXMT_LAB_FRESH_PACING={value}", self.run_tool("record", "paced", "--option", option))
+            self.assertEqual((pacing(), self.env["POE_WINE_TWO"]), (value, "1"))
+        self.refused("fresh-pacing or fresh-pacing-abba, not both", "record", "none", *(x for n in session.PACED for x in ("--option", n)))
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
