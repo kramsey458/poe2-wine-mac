@@ -73,6 +73,7 @@ A pixel shader that can discard a pixel makes the GPU wait with the final depth 
 
 DXMT only does this where nothing but color can depend on it:
 
+- No color target blends, apart from the factors one and zero, which replace the old color.
 - The pipeline writes no depth, changes no stencil, has one sample per pixel, a full sample mask and no alpha to coverage.
 - The shader discards, and writes only ordinary colors: no depth, no coverage, no buffer or texture.
 - It asks nothing about its neighbors with quad or wave operations. Derivatives are fine.
@@ -80,7 +81,9 @@ DXMT only does this where nothing but color can depend on it:
 
 The depth function does not matter. Only an occlusion query could tell the difference, because it would count pixels that the shader discards later. While a query is active, DXMT uses a second pipeline without the change. It is made when a draw first needs it, and until then DXMT keeps the bytecode of every pipeline that may need one. `LABEARLY` reports how much that is, and how many second pipelines were made. The recorder's own pixel counts have the same effect: they include pixels that such a shader discards.
 
-**Only draws without blending gain.** In an offscreen fixture on an M5 Pro, with the depth buffer already filled, a shader with a discard took 13 to 50 % longer than the same shader without one, and 3 to 6 % longer when tested early. Blending with the factors one and zero behaves like no blending. With real transparency the discard cost 0 to 3 % either way. This is an upper limit, not a forecast, and nobody has measured a game with it.
+**Only draws without blending gain.** In an offscreen fixture on an M5 Pro, with the depth buffer already filled, a shader with a discard took 13 to 50 % longer than the same shader without one, and 3 to 6 % longer when tested early. With two very large triangles instead of a finer mesh, it was 6 and 4 %. Blending with the factors one and zero costs the same as no blending. This is an upper limit, not a forecast, and nobody has measured a game with it.
+
+With real transparency the discard cost 0 to 3 % either way, so DXMT leaves those draws alone. They would also not stay exactly the same. Any change to a shader can make Metal round differently where it blends into a 16-bit float target. In the D3D12 fixture that moved a few of 590,000 values by one step.
 
 ## Effects in many layers
 
@@ -118,7 +121,7 @@ Apple GPUs multiply and add in one step if a shader allows it. DXMT passes that 
 
 **A tiny difference can grow into a visible one** where a shader uses the result to choose a texture position or to discard a pixel. A fixture that feeds noise back into its own lookups ten times provokes this: 1.6 % of the pixels in its images changed, some of them completely. That shader is just as sensitive to how HLSL is compiled. Between its ordinary and its `-Gis` build, 16 % changed. Without the feedback, 206 of 11.6 million pixels changed, each by one step.
 
-In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
+In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. A shader like a lit material, with 54 `mad()` that are 12 % of its arithmetic, gained 2.6 to 2.8 % in another fixture. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
 
 ## Long frames and render setup in 0.23.0
 

@@ -260,9 +260,9 @@ and many mixes of blending, depth, stencil and coverage, first with late and
 then with early depth tests. Six layers overlap after a depth pass, and three
 of them have exactly the same depth. All three color targets, the stores and
 the occlusion counts must be the same. The pipeline lines of patch 71 must name
-exactly the 15 pipelines that may be tested early, and 50 must have been made a
-second time for a query. It repeats this with `DXMT_LAB_NEAR_ZERO` and with
-cached and stored shaders.
+exactly the 9 pipelines that may be tested early, and 29 must have been made a
+second time for a query. It repeats this with `DXMT_LAB_NEAR_ZERO`, without
+quad exits, and with cached and stored shaders.
 
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106

@@ -108,7 +108,7 @@ OPTIONS = {
     **{name: dict(DXMT_LAB_EFFECT_TILES=value) for name, value in zip(SPRITES, ("1", "abba", "dry"))},
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
-    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. The only option here that can change a pixel.
+    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. Rounds once instead of twice.
     "early-tests": dict(DXMT_LAB_EARLY_TESTS="1"),  # Patch 72.
     "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patches 69 and 71, for shaders.py.
 }
