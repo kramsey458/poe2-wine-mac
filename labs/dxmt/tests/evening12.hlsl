@@ -188,3 +188,6 @@ float4 ps_show(V v) : SV_Target0 { return float4(Cur.SampleLevel(Linear, v.p.xy 
 [numthreads(8, 8, 1)] void cs_fx(uint2 p : SV_DispatchThreadID) {
   if ((hash(p.x / 16 + p.y / 16 * 333 + seed) & 3) == 0) Fx[p] = colorOf(hash(p.x + p.y * 4099 + seed)) * .5;
 }
+[numthreads(8, 8, 1)] void cs_edge(uint2 p : SV_DispatchThreadID) {
+  if (all(p < size)) Fx[p + uint2(tint.xy)] = colorOf(hash(p.x / 5 + p.y / 3 * 99 + seed));
+}

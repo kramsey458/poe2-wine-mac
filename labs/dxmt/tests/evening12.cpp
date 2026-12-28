@@ -19,7 +19,8 @@
 //   been done with it for long. Both reads have to agree. WAYS adds up: 1 a copy out of a target, 2 out of a texture that is
 //   none, 4 raw words from a buffer, 8 a draw instead of a copy, 16 copies of whole targets, 32 copies at multiples of 32
 //   pixels, 64 a compute queue uploads packed words at the same time, 128 the CPU waits before the second pass, 256 targets of
-//   633 x 355 instead of 640 x 360. FORMAT is the DXGI number of a color or depth format, 26 is the packed one.
+//   633 x 355 instead of 640 x 360, 512 the copies go through a buffer, 1024 targets of 2432 x 1368, 2048 a
+//   draw changes only a part, 4096 a compute pass writes that part instead of a draw. FORMAT is the DXGI number of a color or depth format, 26 is the packed one.
 // memory CYCLES EARLY  makes, uses and releases the same areas again and again and prints the memory of the device.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -96,7 +97,7 @@ struct Game {
   ComPtr<ID3D12CommandQueue> queue, side;
   ComPtr<ID3D12Fence> fence, gate;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx;
+  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, edgeFx;
   ComPtr<ID3D12DescriptorHeap> views, staging, rtvs, dsvs;
   ComPtr<ID3D12CommandAllocator> alloc[Slots][3];
   ComPtr<ID3D12GraphicsCommandList> list[2], async;
@@ -196,7 +197,7 @@ struct Game {
     look = draws("vs_full", "ps_look", {U1});
     if (ed) edgeDepth = draws("vs_full", "ps_depth", {}, false, 1, true, ed);
     else edgeOne = draws("vs_full", ef == P ? "ps_edge" : "ps_edge4", {ef});
-    make = computes("cs_make"); fx = computes("cs_fx");
+    make = computes("cs_make"); fx = computes("cs_fx"); edgeFx = computes("cs_edge");
     auto heap = [&](D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n, bool visible) {
       D3D12_DESCRIPTOR_HEAP_DESC h{t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
       ComPtr<ID3D12DescriptorHeap> o;
@@ -814,7 +815,7 @@ struct Game {
     return table;
   }
   // ---- A write to a packed target and a read right behind it ----
-  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Pairs = 8 };
+  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Through = 512, Large = 1024, Inside = 2048, Compute = 4096, Pairs = 8 };
   UINT EW = 640, EH = 360;
   DXGI_FORMAT er = P, ef = P, ed = N; // resource, view and depth format
   void format(UINT n) {
@@ -823,7 +824,7 @@ struct Game {
     if (n == DXGI_FORMAT_D16_UNORM) { ed = ef; er = DXGI_FORMAT_R16_TYPELESS; ef = DXGI_FORMAT_R16_UNORM; }
     if (n == DXGI_FORMAT_D24_UNORM_S8_UINT) { ed = ef; er = DXGI_FORMAT_R24G8_TYPELESS; ef = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; }
   }
-  struct Pair { Tex from, plain, into, soon, later; D3D12_BOX box; UINT way; UINT64 frame; };
+  struct Pair { Tex from, plain, into, soon, later; Buf carry; D3D12_BOX box{}; UINT way = 0; UINT64 frame = 0; };
   Pair pairs[Slots][Pairs];
   Tex beside[Slots];
   Buf proof[Slots];
@@ -845,16 +846,36 @@ struct Game {
     if (source) c->SetGraphicsRootDescriptorTable(2, gpuAt(one(*source)));
     c->DrawInstanced(3, 1, 0, 0);
   }
-  void fill(Tex &t, UINT seed) {
-    if (!ed) return fullscreen(edgeOne.Get(), t, seed);
+  void fill(Tex &t, UINT seed, const D3D12_BOX *part = nullptr, bool compute = false) {
+    const D3D12_BOX box = part ? *part : D3D12_BOX{0, 0, 0, t.w, t.h, 1};
+    const D3D12_RECT s{LONG(box.left), LONG(box.top), LONG(box.right), LONG(box.bottom)};
+    if (compute) {
+      to(t, UAV);
+      at += 3;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+      v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      v.Format = ef;
+      d->CreateUnorderedAccessView(t.r.Get(), nullptr, &v, cpuAt(at - 1));
+      c->SetPipelineState(edgeFx.Get());
+      constants(seed, 0, box.right - box.left, box.bottom - box.top, float(box.left), float(box.top), 0, true);
+      c->SetComputeRootDescriptorTable(3, gpuAt(at - 3));
+      c->Dispatch((box.right - box.left + 7) / 8, (box.bottom - box.top + 7) / 8, 1);
+      return;
+    }
+    if (!ed) {
+      begin(edgeOne.Get(), {&t});
+      c->RSSetScissorRects(1, &s);
+      constants(seed, 0, t.w, t.h);
+      c->DrawInstanced(3, 1, 0, 0);
+      return;
+    }
     const D3D12_CPU_DESCRIPTOR_HANDLE h{dsvs->GetCPUDescriptorHandleForHeapStart().ptr};
     D3D12_DEPTH_STENCIL_VIEW_DESC v{ed, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_FLAG_NONE, {}};
     d->CreateDepthStencilView(t.r.Get(), &v, h);
     to(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    c->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+    if (!part) c->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
     begin(edgeDepth.Get(), {}, &h);
     const D3D12_VIEWPORT all{0, 0, float(t.w), float(t.h), 0, 1};
-    const D3D12_RECT s{0, 0, LONG(t.w), LONG(t.h)};
     c->RSSetViewports(1, &all);
     c->RSSetScissorRects(1, &s);
     constants(seed, 0, t.w, t.h);
@@ -881,17 +902,21 @@ struct Game {
   }
   void neighbours(UINT ways) {
     const UINT f = UINT(serial), slot = f % Slots;
-    const auto T = ed ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, C = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const auto C = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, T = ed ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : ways & Compute ? C | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : C;
     if (ways & Odd) { EW = 633; EH = 355; }
+    if (ways & Large) { EW = 2432; EH = 1368; }
+    const UINT count = ways & Large ? 2 : Pairs, bytes = er == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : er == DXGI_FORMAT_R16_TYPELESS ? 2 : 4;
     const UINT64 each = UINT64(pitch(EW, 4)) * EH;
     if (!proof[slot]) {
-      for (auto &x : pairs[slot]) {
+      for (UINT i = 0; i < count; ++i) {
+        Pair &x = pairs[slot][i];
+        if (ways & Through) x.carry = buffer(D3D12_HEAP_TYPE_DEFAULT, UINT64(pitch(EW, bytes)) * EH);
         x.from = texture(EW, EH, er, T); x.into = texture(EW, EH, er, T); x.soon = texture(EW, EH, U1, C); x.later = texture(EW, EH, U1, C);
         x.plain = texture(EW, EH, er, D3D12_RESOURCE_FLAG_NONE);
         x.way = 0;
       }
       beside[slot] = texture(EW, EH, P, C);
-      proof[slot] = buffer(D3D12_HEAP_TYPE_READBACK, each * 2 * Pairs);
+      proof[slot] = buffer(D3D12_HEAP_TYPE_READBACK, each * 2 * count);
     }
     if (done[slot]) waitFor(done[slot]);
     Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull};
@@ -899,7 +924,7 @@ struct Game {
     // Everything of the last round is done for long. Read its targets again.
     OK(alloc[slot][0]->Reset());
     open(slot, 0);
-    for (UINT i = 0; i < Pairs; ++i) {
+    for (UINT i = 0; i < count; ++i) {
       Pair &x = pairs[slot][i];
       if (!x.way) continue;
       fullscreen(look.Get(), x.later, 0, &x.into);
@@ -934,12 +959,17 @@ struct Game {
       OK(side->Signal(gate.Get(), besideDone[slot] = ++besides));
     }
     open(slot, 1);
-    for (Pair &x : pairs[slot]) {
+    for (UINT k = 0; k < count; ++k) {
+      Pair &x = pairs[slot][k];
       UINT way = 0;
       do way = 1u << rnd(4); while (!(way & ways));
       x.way = way;
       x.frame = f;
-      if (way == Draws) fill(x.into, rnd());
+      if (way == Draws) {
+        const UINT w = 40 + rnd(EW - 40), h = 40 + rnd(EH - 40), l = rnd(EW - w + 1), t = rnd(EH - h + 1);
+        x.box = ways & Inside ? D3D12_BOX{l, t, 0, l + w, t + h, 1} : D3D12_BOX{0, 0, 0, EW, EH, 1};
+        fill(x.into, rnd(), ways & Inside ? &x.box : nullptr, ways & Compute);
+      }
       else {
         fill(x.from, rnd());
         if (way == FromPlain) { to(x.from, SRC); to(x.plain, DST); c->CopyResource(x.plain.r.Get(), x.from.r.Get()); }
@@ -958,7 +988,18 @@ struct Game {
           Tex &s = way == FromPlain ? x.plain : x.from;
           to(s, SRC); to(x.into, DST);
           const auto from = whole(s.r.Get());
-          if (ways & Whole) c->CopyResource(x.into.r.Get(), s.r.Get()); else c->CopyTextureRegion(&into, l2, t2, 0, &from, &box);
+          if (ways & Through) {
+            const auto mid = inBuffer(x.carry.Get(), 0, ed ? ef : er, w, h, bytes);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Transition = {x.carry.Get(), 0, COMMON, DST};
+            c->ResourceBarrier(1, &b);
+            c->CopyTextureRegion(&mid, 0, 0, 0, &from, ways & Whole ? nullptr : &box);
+            b.Transition = {x.carry.Get(), 0, DST, SRC};
+            c->ResourceBarrier(1, &b);
+            c->CopyTextureRegion(&into, ways & Whole ? 0 : l2, ways & Whole ? 0 : t2, 0, &mid, nullptr);
+            b.Transition = {x.carry.Get(), 0, SRC, COMMON};
+            c->ResourceBarrier(1, &b);
+          } else if (ways & Whole) c->CopyResource(x.into.r.Get(), s.r.Get()); else c->CopyTextureRegion(&into, l2, t2, 0, &from, &box);
         }
       }
       if (ways & Strict) {

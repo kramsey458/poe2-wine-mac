@@ -40,7 +40,7 @@ EDGE = [(26, "RG11B10F", "packed", PACKED), (26, "RG11B10F", "off", {}),
           for arm, extra in (("off", {}), ("plain", {"DXMT_LAB_COLOR": "0"}))),
         (28, "RGBA8", "off", {}), (40, "D32F", "off", {}), (55, "D16", "off", {}), (45, "D24S8", "off", {})]
 SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
-           "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs"}
+           "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs", "cs_edge": "cs"}
 
 
 def shaders(work):
@@ -125,7 +125,7 @@ def main():
     p.add_argument("--early", type=int, default=160, help="play: from this frame on the queue waits for a signal that nobody has promised yet")
     p.add_argument("--cycles", type=int, default=64)
     p.add_argument("--format", type=int, action="append", help="edge: only these DXGI formats")
-    p.add_argument("--copies", type=int, help="edge: kinds of copies as in evening12.cpp instead of 3")
+    p.add_argument("--copies", type=int, help="edge: WAYS as in evening12.cpp instead of 3 and 513")
     p.add_argument("--rounds", type=int, default=300, help="edge: every round makes eight copies")
     p.add_argument("--raw", action="store_true", help="play: read every target back in every frame")
     p.add_argument("--arm", action="append", help="only these")
@@ -164,19 +164,20 @@ def main():
                 print(f"{arm:6} stores {what}: frames with a value that is not zero {dict(lit)}, messages {len(bad)}{'  WORSE THAN off: ' + str(worse) if worse else ''}", flush=True)
         print("FAIL reads that are zero today return something else" if wrong else "PASS nothing that is zero without the options is anything else with them")
     elif a.action == "edge":
-        # About one of 200 partial copies is wrong, so 300 rounds miss a fault only by a very unlikely accident.
-        ways = a.copies or 3
+        # One of 100 to 1000 partial copies is wrong. Run an arm three times before you call it clean.
         for code, what, arm, extra in EDGE:
             if a.format and code not in a.format or a.arm and arm not in a.arm:
                 continue
-            name = f"{a.name}-{code}-{arm}"
-            _, bad, seen = play(work, name, ["edge", a.rounds, ways, code], extra)
-            text = (work / (name + ".log")).read_text(errors="replace")
-            pairs, blocks = map(int, re.search(r"EDGE format \d+ ways \d+ pairs (\d+) wrong blocks (\d+)", text).groups())
-            rows = re.findall(r"^E .*", text, re.M)
-            wrong += bool(rows) or not pairs
-            print(f"{what:12} {arm:6} {len(rows)} of {pairs} copies are read too early, {blocks} blocks of 16 x 16, messages {len(bad)}", flush=True)
-            print("".join(f"   {s}\n" for s in rows[:2] + bad[:2]), end="", flush=True)
+            for ways in (a.copies,) if a.copies else (3, 513):
+                name = f"{a.name}-{code}-{arm}-{ways}"
+                _, bad, _ = play(work, name, ["edge", a.rounds, ways, code], extra)
+                text = (work / (name + ".log")).read_text(errors="replace")
+                pairs, blocks = map(int, re.search(r"EDGE format \d+ ways \d+ pairs (\d+) wrong blocks (\d+)", text).groups())
+                rows = re.findall(r"^E .*", text, re.M)
+                wrong += bool(rows) or not pairs
+                how = {3: "from a texture", 513: "from a buffer"}.get(ways, f"kind {ways}")
+                print(f"{what:12} {arm:6} {how:15} {len(rows)} of {pairs} copies are read too early, {blocks} blocks of 16 x 16, messages {len(bad)}", flush=True)
+                print("".join(f"   {s}\n" for s in rows[:2] + bad[:2]), end="", flush=True)
         print("FAIL the next pass reads old pixels" if wrong else "PASS the next pass reads what the copy wrote")
     else:
         for arm, extra in {"off": {}, "both": {**PACKED, **TILES}, "three": THREE}.items():
