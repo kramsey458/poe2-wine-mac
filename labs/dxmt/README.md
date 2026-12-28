@@ -63,9 +63,11 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 ## Uneven motion while macOS composites the game
 
+**Do not use this option for play. It makes motion worse.** A held picture still has to wait for the window server afterwards, so it appears about 15 ms later. The patch stays only as a record of the attempt.
+
 In full screen, macOS normally shows a finished picture at once. During a brightness change of the display it puts most pictures on a fixed 120 Hz grid instead and changes between the two about six times a second. Each change makes two or three pictures appear within a few milliseconds or leaves a gap of about three refreshes.
 
-[Patch 67](patches/67-even-present.patch) and its [header](present_even.h) can give each picture a target time in such a phase: 8 ms after the picture before it, and 8 ms after its own GPU work. **This trades age for evenness**, so it is off by default. It recognizes the phase from the times at which earlier pictures appeared. All other frames, and a game in a window, take the ordinary path. Turn it on with [`--option even-present`](Capture.md#extra-settings-for-one-launch) or [run the check](RUN.md#even-presentation).
+[Patch 67](patches/67-even-present.patch) and its [header](present_even.h) can give each picture a target time in such a phase: 8 ms after the picture before it, and 8 ms after its own GPU work. **This trades age for evenness**, so it is off by default. A held picture also keeps its drawable, so the game can wait a little longer for a free one. It recognizes the phase from the times at which earlier pictures appeared. All other frames, and a game in a window, take the ordinary path. [Its check](RUN.md#even-presentation) still passes, because its model of macOS has the same wrong assumption.
 
 ## Long frames and render setup in 0.23.0
 

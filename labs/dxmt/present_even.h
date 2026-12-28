@@ -3,6 +3,12 @@
 
 // Even pictures while macOS composites the game. Included by winemetal_unix.c only.
 //
+// DO NOT USE IN THE GAME. The rule assumed that a picture's waiting time and the window
+// server's 1.45 refreshes overlap. A run through Wine shows that they add up, so held
+// pictures come about 15 ms later than ordinary ones. With that, the recorded ramps get
+// less even, not more. A held picture also looks like proof of the grid. If macOS never
+// shows a timed picture directly, the rule never ends. Kept as a record, off by default.
+//
 // Normally the display shows a finished picture at once. While macOS ramps the
 // brightness, or slides a banner in, the window server puts most pictures on its
 // fixed 120 Hz grid instead, 1.45 to 2.45 refreshes after their GPU work. It changes
@@ -17,15 +23,16 @@
 //            that many milliseconds after its own GPU work
 //   m        a picture stays for at least 8 ms, enforced by Core Animation
 // This trades age for evenness, and only while macOS composites the game. Every other
-// frame takes the ordinary call. No frame is dropped, added or kept from the GPU, no
-// thread waits in this code, and no picture is held for more than 2.5 refreshes.
+// frame takes the ordinary call. No frame is dropped, added or kept from the GPU, and
+// no picture is held for more than 2.5 refreshes. No thread waits in this code, but a
+// held picture keeps its drawable, so the game's Present can wait longer for a free one.
 //
 // A picture that is late and exactly one or more refreshes after the one before it
 // is proof of the grid. Four begin an episode, each less than 0.12 s after the last,
-// since one alone is sometimes chance. The rule acts until 0.12 s after the last proof and then lets
-// its delay run out. Nothing begins unless most of the last 64 pictures were shown
-// directly: a game in a window is always composited, and nothing changes there. "!"
-// in front of the rules lifts that, for tests in a small window.
+// since one alone is sometimes chance. The rule acts until 0.12 s after the last proof
+// and then lets its delay run out. Nothing begins unless most of the last 64 pictures
+// were shown directly: a game in a window is always composited, and nothing changes
+// there. "!" in front of the rules lifts that, for tests in a small window.
 // All times are microseconds.
 
 #include <math.h>
