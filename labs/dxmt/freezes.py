@@ -10,6 +10,7 @@ The word before each cause says how well it is supported:
   same_thread   the presenting thread was inside that call, so the frame had to wait
   via_list      this frame submitted a list that another thread closed just as the pause ended
   via_pipeline  this frame used a pipeline that another thread finished just as the pause ended
+  via_pool      the presenting thread slept with the rest of a job pool until this thread, which was awake, let the frame go on
   via_lock      the presenting thread waited for a lock whose holder was in it
   gpu_wait      GPU work ended the pause, and the GPU was busy for the time named
   outside       the game's own code or its own wait
@@ -19,8 +20,9 @@ Work on another thread without such a link is an overlap, never a cause.
 A cause that covers less than half of the extra time is not named. Time that no
 record explains stays unexplained.
 
-A game can present from any thread of a job pool. The frame is then followed on
-the thread that presented it. That thread may have run another job before.
+A game can present from any thread of a job pool. The pool sleeps and wakes
+together, so a list that closed after a thread woke did not wake it. The pause
+is then followed on the thread that prepared the frame and was awake before.
 """
 import argparse
 import bisect
@@ -49,6 +51,8 @@ GROUP = dict(
     api_present="present", layer="present", api_resize="resize", api_fence="fence_call", cache="cache")
 WAITS = {"drawable": "drawable_wait", "gpu_wait": "gpu_wait", "fence_wait": "fence_wait", "slot_wait": "slot_wait",
          "queue_lock": "queue_lock", "memory_lock": "memory_lock"}
+# Nothing in these calls takes the memory lock, and a thread that waits for it does not hold it.
+ELSEWHERE = {*WAITS, "shader", "library", "render_pso", "compute_pso", "api_pipeline", "encode", "commit", "layer"}
 MEANING = dict(
     pipeline="shader conversion and pipeline creation", resource="creating buffers, textures or heaps", release="freeing objects",
     descriptors="descriptor work", allocator="command allocator creation or growth", recording="recording a list",
@@ -67,14 +71,17 @@ GAME = {"game_working", "game_waiting", "game_mixed", "between_calls", "first_wr
 MS = 1000000
 LONG_MS = 25
 ROUNDING_MS = 12.5  # One and a half refreshes at 120 Hz. A steady 16.7 ms frame reaches 25.0 ms by rounding alone
+PAGES = 100       # fewer extra page-ins than this explain no long gap
+PAGE_MS = .08, .16  # waiting time for each extra page-in, if one thread reads them one after another
 PAUSES = {"game_working", "game_waiting", "game_mixed", "first_writes", "fence_event", "frame_pacing", "idle_gpu_wait"}
 WAKE = MS         # a thread runs again within this time of what it waited for
+TICK = MS // 50   # what ends after a wait cannot have ended it, but for the time between two readings of the clock
 SLOTS = 512       # threads the recorder has room for
 NEAR = 41         # usual frames that a gap is compared with
 SAMPLES = 9       # of those, the ones with details. The recorder keeps one frame in 64
 Note = namedtuple("Note", "type kind thread frame begin end self detail cpu wall faults depth extra")
 Piece = namedtuple("Piece", "proof cause ns detail")
-Usual = namedtuple("Usual", "interval presents step busy parts")
+Usual = namedtuple("Usual", "interval presents step busy pageins parts")
 
 
 class Frame:
@@ -144,6 +151,8 @@ class Recording:
         for notes in self.windows.values():
             notes.sort(key=lambda n: n.end)
         self.returns = {t: [n.end for n in notes] for t, notes in self.windows.items()}
+        frames = Counter(t for notes in self.lists.values() for t in {n.detail for n in notes})
+        self.recorders = {t for t, n in frames.items() if t and n >= len(self.lists) / 10}
         # Without a count in the file, a full table still shows that later threads had no slot.
         self.refused = max((f.refused for f in self.frames), default=0)
         self.crowded = max([0, *self.threads, *self.windows]) >= SLOTS
@@ -380,16 +389,37 @@ def suspect(recording, thread, a, b, late):
     return next((found[w][1] for w in ("ended_with", "busy_in", "still_in") if w in found), {})
 
 
-def computing(recording, threads, a, b):
-    """A thread that certainly computed for at least half of a range, without a DXMT call."""
-    for thread in threads:
-        ns = sum(max(0, used(n)[0] - max(0, a - n.begin) - max(0, n.end - b)) for n in recording.overlapping(thread, a, b) if n.type == OUTSIDE)
-        if ns >= (b - a) / 2:
-            return thread
+def active(recording, thread, a, b):
+    """The time in a range that a thread was awake: in DXMT, between short calls, or computing."""
+    tally = Tally(recording, thread, a, b)
+    inner, between, *_ = short(recording, thread, a, b, tally.ns["short"])
+    awake = sum(v for k, v in tally.ns.items() if k != "short") + inner + between
+    for x, y, n in tally.pauses:
+        # Nobody knows when it computed in a pause that began earlier or goes on. If it did for most of that, count its share.
+        length, least = n.end - n.begin, used(n)[0]
+        awake += max(least - (length - y + x), least * (y - x) // length if least >= length / 2 else 0, 0)
+    return awake
 
 
-def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own):
-    """[Piece] for a stretch in which a thread made no DXMT call. A thread that only took over the frame is not its own."""
+def starter(recording, thread, a, b, lists):
+    """The thread that most likely let a pool of sleeping threads go on, or 0.
+
+    Threads of a job pool sleep and wake together, so the one that presents says nothing about the wait. The frame went on
+    when the thread that prepares frames was done. So look at the threads that record lists in many frames, and take those that
+    left DXMT just before the wake, or opened or closed a list for this frame then. It is the one that had been awake.
+    """
+    near = {l.detail for l in lists if abs(l.begin - b) <= WAKE or -WAKE <= l.end - b <= TICK}
+    near |= {t for t in recording.recorders if b - last_return(recording, t, b - MS // 20 + TICK) <= WAKE}
+    ns, other = max(((active(recording, t, a, b), t) for t in near - recording.internal - {0, thread}), default=(0, 0))
+    return other if ns >= WAKE else 0
+
+
+def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own, later=0):
+    """[Piece] for a stretch in which a thread made no DXMT call, and the thread that let it go on.
+
+    A thread that only took over the frame is not its own. It can have woken for another job before the frame
+    began, so the thread that let it go on later counts for that time as well.
+    """
     whole, most = used(n)
     # Only a part of the pause may be in the range. Nobody knows how its CPU time was spread.
     length, out = b - a, []
@@ -403,8 +433,8 @@ def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own):
             out.append(Piece("outside", "game_working", ns, {}))
     # The other order: it waited, then computed for as long as the CPU time says.
     fits = lambda t: a < t and b == n.end and abs(b - t - whole) <= WAKE
-    links = [(l.end, l.detail, "via_list") for l in lists if l.thread == thread and l.detail not in (0, thread) and ended(l.end)]
-    links += [(l.self, l.extra, "via_pipeline") for l in lists if l.detail == thread and l.extra not in (0, thread) and ended(l.self)]
+    links = [(l.end, l.detail, "via_list") for l in lists if l.thread == thread and l.detail not in (0, thread) and ended(l.end) and l.end <= b + TICK]
+    links += [(l.self, l.extra, "via_pipeline") for l in lists if l.detail == thread and l.extra not in (0, thread) and ended(l.self) and l.self <= b + TICK]
     fired = [t for t, who, _ in recording.fires[bisect.bisect_right(recording.fires, (a,)):bisect.bisect_right(recording.fires, (b + MS // 2,))]
              if who == thread and (least < .6 * length and ended(t) or fits(t))]
     i = bisect.bisect_right(recording.paces, b)
@@ -415,14 +445,14 @@ def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own):
         at, other, _ = max(links)
         held = inside(recording, other, a, min(at, b))
         if sum(held.values()) >= length / 2:
-            return [Piece("undecided", "game_working", length, dict(ended_with=held.most_common(1)[0][0], by_thread=other))]
+            return [Piece("undecided", "game_working", length, dict(ended_with=held.most_common(1)[0][0], by_thread=other))], 0
     elif links and max(links)[0] >= max(fired, default=0):
         at, other, proof = max(links)
         at = min(at, b)
         for p in parts(recording, other, a, at, (), missing, 0, deep + 1, own)[0]:
             out.append(Piece(p.proof if p.proof == "undecided" else proof, p.cause, p.ns, dict(p.detail, thread=other)))
         work(b - at)
-        return out
+        return out, 0
     if fired or paced:
         at = min(max(fired or paced), b)
         busy = recording.gpu(a, at)
@@ -431,7 +461,12 @@ def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own):
         if at - a > busy:
             out.append(Piece("undecided", "idle_gpu_wait", at - a - busy, suspect(recording, thread, a, at, 0)))
         work(b - at)
-        return out
+        return out, 0
+    other = (lists and starter(recording, thread, a, b, lists) or later) if length - most >= max(WAKE, length / 2) else 0
+    if other:
+        for p in parts(recording, other, a, b, (), missing, fresh, deep + 1)[0]:
+            out.append(Piece(p.proof if p.proof == "undecided" else "via_pool", p.cause, p.ns, dict(p.detail, thread=other)))
+        return out, other
     if least:
         # Process-wide counts name nobody. A buffer that this thread made for writing and the pages to match do.
         made = sum(c.detail & (1 << 63) - 1 for c in recording.overlapping(thread, a - 1000 * MS, a) if c.type == CALL and c.detail >> 63 and
@@ -454,10 +489,8 @@ def pause(recording, thread, a, b, n, lists, missing, fresh, deep, own):
             hint = dict(hint, gpu_busy_ms=round(length / MS, 1))  # It can have asked the GPU's fence between two naps.
         if missing and long:
             hint = dict(hint, not_recorded=missing)
-        # It idled until the frame needed it. Follow the threads that recorded this frame.
-        other = computing(recording, {l.detail for l in lists} - {0, thread}, a, b) if long and not own and not hint else None
-        out.append(Piece("undecided" if hint else "outside", "game_working" if other else "game_waiting", length - most, dict(thread=other) if other else hint))
-    return out
+        out.append(Piece("undecided" if hint else "outside", "game_waiting", length - most, hint))
+    return out, 0
 
 
 def parts(recording, thread, a, b, lists=(), missing="", fresh=0, deep=0, own=True):
@@ -482,10 +515,11 @@ def parts(recording, thread, a, b, lists=(), missing="", fresh=0, deep=0, own=Tr
             name, ns = group.most_common(1)[0] if group else (None, 0)
             out.append(Piece("same_thread", name if ns >= inner / 2 else "short_calls", inner,
                              {"short_calls": count, **{k + "_ms": round(v / MS, 1) for k, v in leaf.most_common(3) if v >= inner / 10}}))
-    for x, y, n in tally.pauses:
-        if deep > 1:
-            break  # A chain of three threads is not followed.
-        out += pause(recording, thread, x, y, n, lists, missing, fresh, deep, own)
+    later = 0
+    for x, y, n in reversed(tally.pauses if deep < 2 else ()):  # A chain of three threads is not followed.
+        found, other = pause(recording, thread, x, y, n, lists, missing, fresh, deep, own, later)
+        out += found
+        later = other if other and not own else later
     out = sorted(merge(out), key=lambda p: -p.ns)
     return out, max(0, b - a - sum(p.ns for p in out))
 
@@ -515,17 +549,75 @@ def merge(pieces):
         yield Piece(proof, cause, total, detail)
 
 
+def owner(recording, wait):
+    """(thread, innermost call, time in it) of the thread that held a lock during a wait, or (0, "", 0).
+
+    The note names the thread that took the lock last. That one can wait for it again itself, so go on to the one it waits for.
+    It can also have left already. Memory is only registered under the memory lock, so whoever did that held it.
+    """
+    least = (wait.end - wait.begin) / 2
+    thread, seen = wait.detail, {wait.thread}
+    while thread and thread not in seen:
+        seen.add(thread)
+        inner = Counter()
+        for x, y, stack in recording.timeline(thread, wait.begin, wait.end):
+            if stack and stack[-1].type == CALL:
+                inner[kind(stack[-1])] += y - x
+        name, ns = inner.most_common(1)[0] if inner else ("", 0)
+        if name != kind(wait):
+            if ns >= least:
+                return thread, name, ns
+            break
+        thread = max((n for n in recording.overlapping(thread, wait.begin, wait.end) if n.type == CALL and n.kind == wait.kind),
+                     key=lambda n: min(n.end, wait.end) - max(n.begin, wait.begin)).detail
+    if kind(wait) == "memory_lock":
+        held = {t: sum(y - x for x, y, stack in recording.timeline(t, wait.begin, wait.end) if stack and stack[-1].type == CALL and kind(stack[-1]) == "residency")
+                for t in recording.threads if t != wait.thread}
+        thread = max(held, key=held.get, default=0)
+        if thread and held[thread] >= least:
+            return thread, "residency", held[thread]
+    return 0, "", 0
+
+
+def unheld(recording, wait):
+    """The part of a wait for the memory lock in which no recorded thread can have held it. The waiting thread woke up late."""
+    a, b, taken = wait.begin, wait.end, []
+    for t in (set(recording.threads) | set(recording.windows)) - {wait.thread}:
+        if max(recording.ends.get(t, [0])[-1], recording.returns.get(t, [0])[-1]) <= a:
+            continue  # It never came back to DXMT.
+        taken += [(x, y) for x, y, stack in recording.timeline(t, a, b)
+                  if not stack or stack[-1].type == CALL and kind(stack[-1]) not in ELSEWHERE]
+    free, at = 0, a
+    for x, y in sorted(taken):
+        free, at = free + max(0, x - at), max(at, y)
+    return free + b - at
+
+
 def holder(recording, thread, a, b, cause, detail):
     waits = [n for n in recording.overlapping(thread, a, b) if n.type == CALL and WAITS.get(kind(n)) == cause and n.detail]
     if not waits:
         return "same_thread", detail
     longest = max(waits, key=lambda n: n.end - n.begin)
-    held = inside(recording, longest.detail, longest.begin, longest.end)
-    if held:
-        name, ns = held.most_common(1)[0]
-        if ns >= (longest.end - longest.begin) / 2:
-            return "via_lock", dict(detail, thread=longest.detail, holder=name)
+    other, name, _ = owner(recording, longest)
+    if other:
+        return "via_lock", dict(detail, thread=other, holder=WAITS.get(name, name))
     return "same_thread", dict(detail, thread=longest.detail)
+
+
+def locks(recording, gaps):
+    """Every recorded wait for the lock around memory registration, the longest first, and what its holder did."""
+    frame = recording.recorders | {f.thread for f in recording.frames}
+    late = {t: g.cur.ticket for g in gaps for t in range(g.prev.ticket + 1, g.cur.ticket + 1)}
+    out = []
+    for thread, notes in recording.threads.items():
+        for n in notes:
+            if n.type == CALL and kind(n) == "memory_lock":
+                other, name, ns = owner(recording, n)
+                call = next((kind(c) for c in recording.overlapping(thread, n.begin, n.end) if c.type == CALL and not c.depth & 0xffff), "")
+                out.append(dict(ms=(n.end - n.begin) / MS, at_s=(n.end - recording.frames[0].request) / 1e9, ticket=n.frame, gap=late.get(n.frame),
+                                thread=thread, for_frames=thread in frame, call=call, holder=other, holder_call=name, holder_ms=ns / MS,
+                                unheld_ms=unheld(recording, n) / MS))
+    return sorted(out, key=lambda w: (not w["for_frames"], -w["ms"]))
 
 
 class Habit:
@@ -574,7 +666,8 @@ class Habit:
         median = lambda f: statistics.median(f(p, c) for p, c in near)
         known = {k: statistics.median(d[k] for d in samples) for k in {k for d in samples for k in d}} if len(samples) >= 3 else None
         return Usual(median(lambda p, c: c.shown - p.shown), median(lambda p, c: c.ticket - p.ticket),
-                     median(lambda p, c: (c.request - p.request) / (c.ticket - p.ticket)), median(lambda p, c: c.busy * 1000), known)
+                     median(lambda p, c: (c.request - p.request) / (c.ticket - p.ticket)), median(lambda p, c: c.busy * 1000),
+                     median(lambda p, c: (c.pageins - p.pageins & 0xffffffff) / (c.ticket - p.ticket)), known)
 
 
 class Gap:
@@ -593,7 +686,7 @@ class Gap:
         missing = "notes" if self.lost or self.full else "threads" if crowded else ""
         self.moved = len({f.thread for f in between}) > 1
         self.read = max(0, cur.read - prev.read)
-        self.pageins = cur.pageins - prev.pageins & 0xffffffff
+        self.pageins, self.usual_pageins = cur.pageins - prev.pageins & 0xffffffff, round(presents * usual.pageins)
         self.fresh = (cur.faults - prev.faults & 0xffffffff) * recording.page
         self.process_cpu = cur.process - prev.process & 0xffffffff
         self.submitters = sorted({l.thread for l in lists} - {thread, 0})
@@ -645,13 +738,21 @@ class Gap:
         total = sum(p.ns for p in self.pieces) + unknown
         scale = min(1, self.excess / total) if total else 0
         self.share = [(p, round(p.ns * scale)) for p in self.pieces]
+        # The frame waited, and the time fits one thread that reads one page after another. The file does not say which one, or if it did.
+        idle, pages = sum(p.ns for p in self.pieces if p.cause == "game_waiting") / MS, self.pageins - self.usual_pageins
+        self.page_ms = idle / pages if pages >= PAGES and self.pageins >= 3 * self.usual_pageins and idle * MS >= self.excess / 2 else 0
+        self.paging = PAGE_MS[0] <= self.page_ms <= PAGE_MS[1]
         self.left = max(0, self.excess - sum(ns for _, ns in self.share))
         top = self.share[0] if self.share else None
         self.cause, self.proof, self.side = "unexplained", "none", "unknown"
         if top and top[1] >= self.excess / 2:
             self.cause, self.proof, self.side = top[0].cause, top[0].proof, side(top[0])
         elif self.left < self.excess / 2:
-            self.cause = "several"
+            self.cause, sides = "several", Counter()
+            for p, ns in self.share:
+                sides[side(p)] += ns
+            if sides and sides.most_common(1)[0][1] >= self.excess / 2:  # They can still have happened in the same place.
+                self.side = sides.most_common(1)[0][0]
 
     def late_gpu(self, between, usual):
         """Why the GPU finished this frame later after its present than the last shown one."""
@@ -704,6 +805,8 @@ class Gap:
             parts += [f"cause_ms={top.ns / MS:.1f}"] + [f"{k}={v}" for k, v in top.detail.items()]
             if self.read >= 1 << 20 and top.cause in GAME:
                 parts.append(f"disk_read_mib={self.read >> 20}")
+        if self.pageins >= 64:
+            parts.append(f"pageins={self.pageins} usual_pageins={self.usual_pageins}" + (f" hint_page_ms={self.page_ms:.2f}" if self.paging else ""))
         parts += [f"also_{p.cause}_ms={p.ns / MS:.1f}" for p in self.pieces[named:3] if p.ns >= 2 * MS]
         if self.left >= MS:
             parts.append(f"unexplained_ms={self.left / MS:.1f}")
@@ -720,7 +823,8 @@ class Gap:
                     present_step_ms=(self.cur.request - self.prev.request) / MS, gpu_change_ms=self.gpu / MS, display_change_ms=self.after / MS,
                     parts=[dict(proof=p.proof, cause=p.cause, side=side(p), ms=p.ns / MS, counted_ms=ns / MS, **p.detail) for p, ns in self.share],
                     unexplained_ms=self.left / MS, overlaps=[dict(cause=c, ms=ns / MS, thread=t) for ns, c, t in self.overlaps],
-                    disk_read_mib=self.read / (1 << 20), fresh_memory_mib=self.fresh / (1 << 20), pageins=self.pageins, not_recorded=self.doubts(),
+                    disk_read_mib=self.read / (1 << 20), fresh_memory_mib=self.fresh / (1 << 20), pageins=self.pageins, usual_pageins=self.usual_pageins,
+                    page_ms=self.page_ms, paging=self.paging, not_recorded=self.doubts(),
                     process_cpu_ms=self.process_cpu / 1000, submitting_threads=self.submitters, present_thread=self.cur.thread)
 
 
@@ -809,6 +913,7 @@ def analyse(recording, fight=None, scene=None):
         totals[g.side, g.proof, g.cause][1] += 1
     tickets = [f.ticket for f in recording.frames]
     return dict(normal_ms=normal / MS, guessed=not (fight or scene), gaps=gaps, small=small, holds=holds(gaps, steps), compiling=compiling(recording, steps),
+                locks=locks(recording, gaps),
                 totals=sorted(((k, v[0] / MS, v[1]) for k, v in totals.items()), key=lambda x: -x[1]),
                 hints=sorted(((*k, v) for k, v in hints.items()), key=lambda x: -x[2]),
                 rates={k: rates(groups[k]) for k in ("fight", "scene", "quiet") if groups[k]}, all=rates(steps),
@@ -918,8 +1023,8 @@ def doubts(recording, missing, moved):
     if missing:
         out.append(f"{missing} presents have no times. No gap is measured across them.")
     if moved:
-        out.append(f"Another thread than before presented in {moved} gaps. The frame is followed on the new one. "
-                   "What that thread did before its first call for the frame can have been another job.")
+        out.append(f"Another thread than before presented in {moved} gaps. The frame is followed on the new one, or on the thread that prepared it. "
+                   "What the new one did before its first call for the frame can have been another job.")
     if recording.full:
         out.append(f"The size limit was reached at frame {recording.full}, {recording.clock(recording.by_ticket[recording.full].request)}. "
                    "Later gaps have no details and stay unexplained.")
@@ -966,6 +1071,24 @@ def report_compiling(c, say):
             f"in {l['ended_with_one']} of {l['waits']}. Chance alone gives {l['chance'] * l['waits']:.0f}.")
 
 
+def report_locks(waits, say):
+    """Waits for the memory lock. They stop a frame inside the renderer, however short they are."""
+    mine = [w for w in waits if w["for_frames"]]
+    total = lambda v, k="ms": sum(w[k] for w in v)
+    say(f"\nWaits of 1 ms or more for the memory lock: {len(waits)}, {total(waits):.0f} ms together. {len(mine)} were in threads that record or present frames, {total(mine):.0f} ms.")
+    if not mine:
+        return
+    held = [w for w in mine if w["holder_call"] == "residency"]
+    say(f"In {len(held)} of these ({total(held):.0f} ms) another thread registered new memory with macOS meanwhile.")
+    if total(mine, "unheld_ms") >= 1:
+        say(f"For {total(mine, 'unheld_ms'):.0f} ms no recorded thread can have held the lock, so the waiting thread woke up late.")
+    say("Short waits are only listed around slow frames, so these are the least there were.")
+    say(f"{'ms':>9} {'at s':>7} {'frame':>7} {'waiter':>6}  {'its call':12} {'holder':>6}  {'innermost call':14} {'ms in it':>8} {'nobody ms':>9}  in a long gap")
+    for w in mine[:12]:
+        say(f"{w['ms']:9.1f} {w['at_s']:7.1f} {w['ticket']:7} {w['thread']:6}  {w['call']:12} {w['holder'] or '-':>6}  {w['holder_call'] or 'not seen':14} "
+            f"{w['holder_ms']:8.1f} {w['unheld_ms']:9.1f}  {w['gap'] or 'no'}")
+
+
 def report(recording, r, top=12, out=sys.stdout):
     say = lambda *a: print(*a, file=out)
     all_ = r["all"]
@@ -990,12 +1113,14 @@ def report(recording, r, top=12, out=sys.stdout):
         if g.overlaps:
             say("           overlap only: " + ", ".join(f"{c} {ns / MS:.1f} ms on thread {t}" for ns, c, t in g.overlaps))
         notes = [f"{g.read / (1 << 20):.0f} MiB read from disk"] if g.read >= 1 << 20 else []
-        notes += [f"{g.pageins} page-ins"] if g.pageins >= 64 else []
+        notes += [f"{g.pageins} page-ins (usually {g.usual_pageins})"] if g.pageins >= 64 else []
         notes += [f"{g.fresh / (1 << 20):.0f} MiB of memory touched for the first time by some thread"] if g.fresh >= 32 << 20 else []
         notes += [f"submitted by threads {g.submitters}"] if g.submitters else []
         notes += g.doubts()
         if notes:
             say("           " + ", ".join(notes))
+        if g.paging:
+            say(f"           hint, not a cause: {g.page_ms:.2f} ms of waiting for each extra page-in. That fits one thread that reads page after page from disk while the frame waits.")
     say(f"\nExtra time in gaps over {LONG_MS} ms, by cause. The second column counts the gaps named after it")
     say(f"{'ms':>9} {'gaps':>5}  where            cause")
     for (where, proof, cause), ms, count in r["totals"]:
@@ -1008,6 +1133,8 @@ def report(recording, r, top=12, out=sys.stdout):
     if h:
         say(f"\nLate pictures: in {h['gaps']} gaps ({h['per_minute']:.0f} a minute) the display was late, not the frame. The GPU ended {h['gpu_step_ms']:.1f} ms after the frame before "
             f"(usually {h['usual_gpu_step_ms']:.1f}), but the picture appeared {h['gpu_end_to_shown_ms']:.1f} ms after that (usually {h['usual_ms']:.1f}). The next one followed {h['next_ms']:.1f} ms later.")
+    if r["locks"]:
+        report_locks(r["locks"], say)
     if r["compiling"]:
         report_compiling(r["compiling"], say)
     say(f"\nPer minute{' (fights and scene changes are guessed from GPU load and loading)' if r['guessed'] else ''}")

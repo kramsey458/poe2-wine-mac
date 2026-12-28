@@ -67,7 +67,13 @@ With `--option stalls`, `report` also lists the longest gaps and what each one w
 
 A gap is compared with the usual frames around it, and only what **grew** counts. A cause is named only if it covers at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
 
-The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. Undecided time can still be the renderer's fault, because the game's own locks and events are not recorded. Read lines that start with **NOT RECORDED** before the table. [What each word means](RUN.md#how-a-cause-is-named).
+The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. Undecided time can still be the renderer's fault, because the game's own locks and events are not recorded. The word before the cause says how strong the evidence is. For example, **via_pool** means that the presenting thread slept with its job pool, so the reader followed the thread that prepared the frame.
+
+- Read lines that start with **NOT RECORDED** before the table.
+- **hint, not a cause** means that a wait fits the number of pages read from disk.
+- **Waits of 1 ms or more for the memory lock** is a list of its own. It also covers frames without a long gap.
+
+[What each word means](RUN.md#how-a-cause-is-named).
 
 ## Try another driver build
 
