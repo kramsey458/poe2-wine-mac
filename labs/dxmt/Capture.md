@@ -96,6 +96,8 @@ It lists the most expensive passes and, for each, its shaders by their share of 
 
 **A count is not a cost.** It is taken before Apple's compiler runs. A loop counts once however often it runs, and both sides of a branch count.
 
+If **mad** is large in an expensive pass, `--option fused-mad` may help. It turns on [patch 70](README.md#fuse-explicit-multiply-adds), which rounds differently. [Read what that can change](README.md#fuse-explicit-multiply-adds) first. Its shaders are new to macOS, so record a warm-up first. If **mad** is 0, the option does nothing.
+
 ## Name the cause of a freeze
 
 With `--option stalls`, `report` also lists the longest gaps and what each one waited for. [Patch 61](patches/61-stall-causes.patch) records this in a second file.

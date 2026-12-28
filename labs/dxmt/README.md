@@ -63,6 +63,16 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
 
+## Fuse explicit multiply-adds
+
+Apple GPUs multiply and add in one step if a shader allows it. DXMT passes that permission on for ordinary sums of products, but not for HLSL's explicit `mad()` in shader model 6. [Patch 70](patches/70-fused-mad.patch) adds it there. It is experimental and off by default. Set `DXMT_LAB_FUSED_MAD=1` in a lab process with a matching source-built bridge, or use the session option `fused-mad`.
+
+**It can change the last bits of a result**, because a fused operation rounds once instead of twice. HLSL allows both. A `mad()` that the shader marks as `precise`, or that was compiled with `-Gis`, stays as it is. Vertex shaders also stay as they are, so that two passes over one object still agree on its position.
+
+**A tiny difference can grow into a visible one** where a shader uses the result to choose a texture position or to discard a pixel. A fixture that feeds noise back into its own lookups ten times provokes this: 1.6 % of the pixels in its images changed, some of them completely. That shader is just as sensitive to how HLSL is compiled. Between its ordinary and its `-Gis` build, 16 % changed. Without the feedback, 206 of 11.6 million pixels changed, each by one step.
+
+In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

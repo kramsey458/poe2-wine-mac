@@ -762,7 +762,7 @@ class Record(Case):
         self.run_tool("record", "none")
         self.assertNotIn("DXMT_LAB_STAGE_STORE", self.env)
         self.assertNotIn("DXMT_LAB_SHADER_COUNTS", self.env)
-        names = {"records": "DXMT_LAB_RECORDS", "near-zero": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
+        names = {"records": "DXMT_LAB_RECORDS", "near-zero": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG", "fused-mad": "DXMT_LAB_FUSED_MAD"}
         self.assertFalse(set(names.values()) & set(self.env))
         self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
         for option, name in names.items():

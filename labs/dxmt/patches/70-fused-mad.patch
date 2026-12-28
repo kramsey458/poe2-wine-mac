@@ -1,0 +1,79 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -274,6 +274,7 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
++  SM50_SHADER_FLAG_FUSED_MAD = 1 << 7,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -392,6 +392,7 @@ llvm::Error convert_dxbc_pixel_shader(
+           .srvRecordRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_RECORD_ROW),
+           .srvNearZero = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+           .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
++          .fusedMad = bool(shader_flags & SM50_SHADER_FLAG_FUSED_MAD),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -113,6 +113,7 @@ public:
+   bool srvRecordRow = false;
+   bool srvNearZero = false;
+   bool checkBuffers = false;
++  bool fusedMad = false;
+ };
+ 
+ class AIRBuilder {
+@@ -134,6 +135,8 @@ public:
+   // that view. The original atomics and raw stores can.
+   bool checksBuffers() const { return options.checkBuffers; }
+ 
++  bool fusesMad() const { return options.fusedMad; }
++
+   /* Texture Operations */
+ 
+   std::pair<Value *, Value *>
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -2395,8 +2395,16 @@ Converter::EmitTertiary(const CallInst &Call, uint32_t OpId) {
+     return C.takeError();
+ 
+   switch (OpId) {
+-  case kOpFMad:
+-    return ir.CreateFAdd(ir.CreateFMul(*A, *B), *C);
++  case kOpFMad: {
++    auto Product = ir.CreateFMul(*A, *B), Sum = ir.CreateFAdd(Product, *C);
++    // A mad() may round once or twice, unless the shader declares it precise.
++    // DXC writes that as metadata, since a call has no fast-math flags here.
++    if (air.fusesMad() && !Call.getMetadata("dx.precise"))
++      for (auto V : {Product, Sum})
++        if (auto I = llvm::dyn_cast<llvm::Instruction>(V))
++          I->setHasAllowContract(true);
++    return Sum;
++  }
+   case kOpFma:
+     return air.CreateFMA(*A, *B, *C);
+   case kOpIMad:
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -50,6 +50,8 @@ static SM50_SHADER_FLAG
+ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device metal) {
+   static const bool expand = env::getEnvVar("DXMT_LAB_PIXEL_LOOPS") == "1";
+   static const bool quads = env::getEnvVar("DXMT_LAB_QUAD_EXIT") == "1";
++  // Pixel shaders only. Two vertex shaders must keep computing equal positions.
++  static const bool fused = env::getEnvVar("DXMT_LAB_FUSED_MAD") == "1";
+   bool vote = quads && desc->SampleDesc.Count == 1 && desc->RasterizerState.ForcedSampleCount == 0 &&
+               !desc->BlendState.AlphaToCoverageEnable && desc->SampleMask == ~0u &&
+               metal.supportsFamily(WMTGPUFamilyApple9);
+@@ -57,6 +59,7 @@ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device met
+                           (UseWholeRecordReads() ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
+                           (UseNearZeroReads() ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) |
+                           (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
++                          (fused ? SM50_SHADER_FLAG_FUSED_MAD : 0) |
+                           (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+ 

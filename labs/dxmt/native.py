@@ -55,6 +55,8 @@ FIXTURES = {
     "near-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
     "near-short": ("native/layer.hlsl", "LAYER_RS", []),
     "near-loop": ("native/stress.hlsl", "STRESS_RS", []),
+    "fused": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-DSTEADY=1"]),
+    "fused-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-DSTEADY=1", "-Gis"]),
     "forward": ("native/forward.hlsl", "FORWARD_RS", []),
     "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
     "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
@@ -166,7 +168,7 @@ def main():
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
         shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
         scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
-        near, raw = name.startswith("near"), name.endswith("-raw")
+        near, raw, fused = name.startswith("near"), name.endswith("-raw"), name.startswith("fused")
         made = re.findall(r"^LABCONVERT shaders ps 6\.(\d)=\d+ raw loads=(\d+)$", run.stdout, re.MULTILINE)
         require(len(made) == 1 and made[0][0] == ("2" if raw else "0") and (made[0][1] != "0") == raw,
                 f"{name} unexpected conversion counts")
@@ -183,8 +185,10 @@ def main():
         if FIXTURES[name][0] == "native/layer.hlsl":
             require(all((c["2d:auto"], c["2d:level"], c["discard"], c["targets"], c["loops"]) == ("3", "30", "3", "2", "0") for c in parts),
                     f"{name} wrong counts")
-        if name in ("rows", "short") or scene or whole or near:
-            votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
+        if fused:
+            require([bool(int(c["mad"])) for c in parts] == [True, name == "fused-strict"], f"{name} unexpected multiply-adds")
+        if name in ("rows", "short") or scene or whole or near or fused:
+            votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near or fused else []
             if name == "near-loop":
                 votes = [("3", "1")] * 2
             elif name.startswith("forward"):

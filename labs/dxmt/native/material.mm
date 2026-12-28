@@ -134,10 +134,10 @@ static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSD
 }
 static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
                                            NSData **capture = nullptr, bool quads = false, bool records = false,
-                                           bool near = false) {
+                                           bool near = false, bool fused = false) {
   const uint32_t flags = (grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) | (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
                          (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0) | (records ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
-                         (near ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0);
+                         (near ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) | (fused ? SM50_SHADER_FLAG_FUSED_MAD : 0);
   NSError *e = nil;
   auto d = [MTLRenderPipelineDescriptor new];
   if ([base isEqualToString:@"depth"])
@@ -260,6 +260,7 @@ static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigne
     return (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / steps;
   }
 }
+static unsigned farthest, flipped; // Of all images: the largest step of a channel, and pixels that appeared or vanished.
 static unsigned compare(int mode, int variant) {
   static std::vector<uint32_t> ref[2];
   unsigned errors = 0;
@@ -288,6 +289,8 @@ static unsigned compare(int mode, int variant) {
     if (!variant)
       ref[i].swap(data);
     check(touched > 0, "blank frame");
+    farthest = std::max(farthest, worst);
+    flipped += coverage;
     errors += bad;
   }
   return errors;
@@ -334,19 +337,24 @@ int main(int argc, char **argv) {
     check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
               @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even",
               @"quad", @"quad-strict", @"quad-records", @"quad-loop", @"whole", @"whole-strict",
-              @"near", @"near-strict", @"near-short", @"near-loop" ]
+              @"near", @"near-strict", @"near-short", @"near-loop", @"fused", @"fused-strict" ]
               containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
     bool quads = [name hasPrefix:@"quad"];
     bool whole = [name hasPrefix:@"whole"]; // Grouped reads and quad exits in both arms.
     bool near = [name hasPrefix:@"near"]; // The same, with another way to read zeros.
+    bool fused = [name hasPrefix:@"fused"]; // Grouped reads and quad exits in both arms, and other rounding in one.
     bool fixed = [name isEqualToString:@"loop-fixed"];
     bool even = [name isEqualToString:@"loop-even"];
     bool skipped = [name isEqualToString:@"loop-eight"] || fixed || even;
     unsigned start = [name isEqualToString:@"loop-eight"] ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
     NSData *baseline = nil, *candidate = nil;
-    id<MTLRenderPipelineState> p[] = {pipeline(name, loops || quads || whole || near, false, false, &baseline, whole || near),
-                                      pipeline(name, true, false, loops, &candidate, quads || whole || near, whole, near)};
+    id<MTLRenderPipelineState> p[] = {
+        pipeline(name, loops || quads || whole || near || fused, false, false, &baseline, whole || near || fused),
+        pipeline(name, true, false, loops, &candidate, quads || whole || near || fused, whole, near, fused)};
+    // With -Gis every mad() is precise, so the option must do nothing.
+    if (fused)
+      check([baseline isEqualToData:candidate] == [name hasSuffix:@"strict"], "precise mad() or ordinary mad()");
     if (skipped)
       check([baseline isEqualToData:candidate], "skipped loop changed AIR");
     unsigned errors = 0;
@@ -361,7 +369,11 @@ int main(int argc, char **argv) {
           errors += compare(m, r);
         }
     }
-    check(errors == 0, "image mismatch");
+    if (fused && errors) {
+      printf("FUSED values=%u farthest=%u flipped=%u\n", errors, farthest, flipped);
+      check(farthest <= 1 && !flipped, "more than rounding");
+    } else
+      check(errors == 0, "image mismatch");
     if (argc != 3)
       return 0;
     for (int m = 0; m < 3; m++) {

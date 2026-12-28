@@ -97,6 +97,7 @@ OPTIONS = {
     "records": dict(DXMT_LAB_RECORDS="1"),
     "near-zero": dict(DXMT_LAB_NEAR_ZERO="1"),
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
+    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. The only option here that can change a pixel.
     "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patch 69, for shaders.py.
 }
 

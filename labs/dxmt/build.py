@@ -47,6 +47,7 @@ SOURCE_PATCHES = (
     "59-stage-store",
     "61-stall-causes",
     "69-shader-counts",
+    "70-fused-mad",
 )
 
 

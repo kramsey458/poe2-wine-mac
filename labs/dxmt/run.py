@@ -1036,10 +1036,11 @@ def run_textures(work, identity, env, exe):
 
 
 def run_near_store(work, identity, env, exe):
-    """Give three sets of options one folder of converted shaders. None may be served a shader of another."""
+    """Give four sets of options one folder of converted shaders. None may be served a shader of another."""
     verdict = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
     # What the translator logs for each set, and only when it runs.
-    arms = {"groups": ((), []), "records": (("RECORDS",), ["LABRECORD 27"]), "near": (("NEAR_ZERO",), ["LABNEAR 27 2"])}
+    arms = {"groups": ((), []), "records": (("RECORDS",), ["LABRECORD 27"]), "near": (("NEAR_ZERO",), ["LABNEAR 27 2"]),
+            "fused": (("FUSED_MAD",), [])}
     stages = 0
     for step, mode in (("first", "reuse"), ("again", "reuse"), ("compare", "verify")):
         for arm, (options, marks) in arms.items():
