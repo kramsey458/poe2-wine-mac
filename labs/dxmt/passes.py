@@ -18,6 +18,8 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import freezes
 FILE = struct.Struct("<8s10I3Q")
 HEAD = struct.Struct("<2I12Q18I")
 BUFFER = struct.Struct("<4Q2I")
@@ -28,8 +30,8 @@ MAGIC, VERSION, FRAME = b"LABPASS2", 1, 0x46534150
 RUN = re.compile(rb"^LABRUN (\S+) ([\w./= -]+)$", re.M)
 HINTS = re.compile(rb"LABHINTS presents=(\d+) discards=(\d+) aliases=(\d+)")
 AMBIGUOUS = b"LABHITCH ambiguous=1"
-# Kept free for a later patch that logs why a gap happened: the present ticket
-# of the late frame, one word for the cause and optional numbers.
+# Why a gap happened: the present ticket of the late frame, one word for the
+# cause and optional numbers. freezes.py writes these from the record of patch 61.
 CAUSE = re.compile(rb"LABGAP n=(\d+) cause=([\w+.-]+)((?: \w+=[\w.+-]+)*)")
 KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER = [
     1 << i for i in range(11)]
@@ -102,7 +104,7 @@ class Capture:
     def __init__(self, frames, every, slow_us, block=0, legacy=False, torn=0, limit=0, opened=0, wall=0):
         self.frames, self.every, self.slow_us, self.block = frames, every, slow_us, block
         self.legacy, self.torn, self.limit, self.opened, self.wall = legacy, torn, limit, opened, wall
-        self.name = None
+        self.name, self.known = None, {}
 
     def clock(self, at):
         """Local time of day for a recorder time, if the file knows it."""
@@ -761,11 +763,12 @@ def overview(capture, log=None):
         raise ValueError("The capture has no frames.")
     result = dict(losses=losses(capture), intervals=intervals(capture.frames) if not capture.legacy else None,
                   self_check=self_check(capture), rule=dict(every=capture.every, slow_us=capture.slow_us))
-    silent, known = [], {}
+    silent, known = [], dict(capture.known)
     if log:
         result["options"], lines, rows = own_lines(capture, log)
         result.update(log=cross_check(capture, rows), ambiguous=any(AMBIGUOUS in line for line in lines))
-        silent, known = hints(lines, not rows and result["options"] is not None), causes(lines)
+        silent = hints(lines, not rows and result["options"] is not None)
+        known.update(causes(lines))
     if not capture.legacy:
         result.update(gaps=gaps(capture, known), crowding=crowding(capture.frames))
     return result, silent
@@ -826,12 +829,28 @@ ARITHMETIC = ("The columns divide each change by arithmetic: by how far the coun
 CAUSES = ("more_passes_ms", "more_pixels_ms", "more_draws_ms", "cost_per_draw_ms")
 
 
+def stalls(capture, path):
+    """The causes from the stall record of the same process, if the launch left one next to the capture."""
+    first = Path(path).with_name("Stalls-" + launch_name(Path(path).name).removeprefix("Passes-"))
+    requests = {f.head.ticket: f.head.request for f in capture.frames}
+    for p in family(first) if first.is_file() else ():
+        try:
+            record = freezes.Recording(p)
+            # Each process counts its own tickets. The request times tell two processes apart.
+            if sum(requests.get(f.ticket) == f.request for f in record.frames) * 2 > min(len(requests), len(record.frames)):
+                return causes(g.line().encode() for g in freezes.analyse(record)["gaps"])
+        except ValueError:
+            pass  # Another process of this launch, or a file that ended early.
+    return {}
+
+
 def usable(path):
     """(captures with frames, longest first, and a reason for each file without any) of one launch."""
     good, bad = [], []
     for p in family(path):
         try:
             c = read(p)
+            c.known = stalls(c, p)
             good.append(c) if c.frames else bad.append((p.name, "no frames"))
         except ValueError as e:
             bad.append((p.name, str(e)))

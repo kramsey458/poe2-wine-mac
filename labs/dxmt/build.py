@@ -43,6 +43,7 @@ SOURCE_PATCHES = (
     "52-heap-payloads",
     "58-pass-capture",
     "59-stage-store",
+    "61-stall-causes",
 )
 
 

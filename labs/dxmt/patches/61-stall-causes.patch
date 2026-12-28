@@ -1,0 +1,1541 @@
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -23,6 +23,10 @@
+ #include "log/log.hpp"
+ #include "util_string.hpp"
+ 
++#if defined(__x86_64__) || defined(__aarch64__)
++struct wmt_stall_table *wmt_stalls = nullptr;
++#endif
++
+ namespace dxmt {
+ 
+ Logger Logger::s_instance("d3d12.log");
+@@ -63,6 +67,12 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
+   if (!ppDevice)
+     return S_FALSE;
+ 
++#if defined(_WIN64)
++  // An older bridge has no such export. Nothing is recorded then.
++  if (const auto module = ::GetModuleHandleW(L"winemetal.dll"))
++    if (const auto table = reinterpret_cast<wmt_stall_table *(*)()>(::GetProcAddress(module, "WMTStallTableV1")))
++      wmt_stalls = table();
++#endif
+   return dxmt::CreateD3D12Device(dxgi_adapter_mtl.ptr(), MinimumFeatureLevel, riid, ppDevice);
+ }
+ 
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -115,6 +115,7 @@ CreateCommandAllocator(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, RE
+ // A failed growth must not invalidate earlier commands or their owner.
+ bool
+ MTLD3D12CommandAllocatorImpl::GrowCopyStorage(size_t required) {
++  StallScope stall(WMT_STALL_GROW, required);
+   const auto size = std::max<size_t>(kCPUHeapSize, required + 1);
+   auto storage = malloc(size);
+   if (!storage) return false;
+@@ -132,6 +133,7 @@ MTLD3D12CommandAllocatorImpl::GrowCopyStorage(size_t required) {
+ 
+ bool
+ MTLD3D12CommandAllocatorImpl::MapArgumentHeap() {
++  StallScope stall(WMT_STALL_GROW, kGPUHeapSize);
+   assert(!gpu_heap_ && !gpu_heap_buffer_);
+   WMTBufferInfo info{};
+   info.length = kGPUHeapSize;
+@@ -200,6 +202,7 @@ MTLD3D12CommandAllocatorImpl::QueryInterface(REFIID riid, void **ppvObject) {
+ 
+ HRESULT STDMETHODCALLTYPE
+ MTLD3D12CommandAllocatorImpl::Reset() {
++  StallScope stall(WMT_STALL_API_ALLOCATOR);
+   if (encoder_last)
+     return E_FAIL;
+ 
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -174,6 +174,7 @@ public:
+       auto aligned = cpu_heap_offset_ + adjustment;
+       cpu_heap_offset_ = aligned + Length;
+       if (unlikely(cpu_heap_offset_ >= cpu_heap_capacity_)) {
++        StallScope stall(WMT_STALL_GROW, kCPUHeapSize);
+         spilled_cpu_heap_.push_back(cpu_heap_);
+         cpu_heap_capacity_ = kCPUHeapSize;
+         cpu_heap_ = malloc(kCPUHeapSize);
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -470,11 +470,19 @@ public:
+     }
+   }
+ 
++  void
++  UsePipeline(const MTLD3D12PipelineState *pso) {
++    if (pso->stall_made <= stall.pipeline) return;
++    stall.pipeline = pso->stall_made;
++    stall.maker = pso->stall_maker;
++  }
++
+   void
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
+     pso_graphics_ = nullptr;
+     pso_compute_ = nullptr;
+     if (auto pso = static_cast<MTLD3D12PipelineState *>(pInitialPipelineState)) {
++      UsePipeline(pso);
+       if (!pso->IsComputePipelineState)
+         pso_graphics_ = static_cast<MTLD3D12GraphicsPipelineState *>(pInitialPipelineState);
+       else
+@@ -529,6 +537,8 @@ public:
+     if (allocator_ != allocator)
+       allocator_ = allocator;
+ 
++    stall = {};
++    stall.reset = StallScope::now();
+     ResetState(pInitialPipelineState);
+     before_first_draw_ = {};
+     encoder_count = std::numeric_limits<size_t>::max();
+@@ -565,6 +575,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Close() {
++    StallScope scope(WMT_STALL_API_LIST);
+     if (encoder_count < std::numeric_limits<size_t>::max())
+       return E_FAIL; // the command list has already been closed
+ 
+@@ -581,6 +592,8 @@ public:
+     targets_ = {};
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
++    stall.close = StallScope::now();
++    stall.closer = StallScope::thread();
+     if (packet_exhausted_)
+       return E_OUTOFMEMORY;
+     if (!cmdlist_valid_)
+@@ -590,6 +603,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
++    StallScope scope(WMT_STALL_API_LIST);
+     if (encoder_count == std::numeric_limits<size_t>::max())
+       return E_FAIL; // still recording
+     if (packet_exhausted_)
+@@ -864,6 +878,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if(!VertexCountPerInstance || !InstanceCount)
+       return;
+     WMTPrimitiveType primitive_type;
+@@ -949,6 +964,7 @@ public:
+       UINT IndexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, INT BaseVertexLocation,
+       UINT StartInstanceLocation
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if(!IndexCountPerInstance || !InstanceCount)
+       return;
+     WMTPrimitiveType primitive_type;
+@@ -1097,6 +1113,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   Dispatch(UINT X, UINT Y, UINT Z) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     // An empty grid issues no work. Do not consume a pending ordering
+     // edge or create an encoder just to dispatch zero threadgroups.
+     if (!X || !Y || !Z || !PreDispatch())
+@@ -1155,6 +1172,7 @@ public:
+   CopyBufferRegion(
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if (!pDstBuffer || !pSrcBuffer)
+       return;
+     if (!PreBlit())
+@@ -1174,6 +1192,7 @@ public:
+       const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc,
+       const D3D12_BOX *pSrcBox
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if (!pDst || !pSrc)
+       return;
+     if (!PreBlit())
+@@ -1372,6 +1391,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
+     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
+     if (!pDst || !pSrc || (pDst == pSrc))
+@@ -1420,6 +1440,7 @@ public:
+       ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource,
+       DXGI_FORMAT Format
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto *pDst = static_cast<MTLD3D12Resource *>(pDstResource);
+     auto *pSrc = static_cast<MTLD3D12Resource *>(pSrcResource);
+ 
+@@ -1528,6 +1549,7 @@ public:
+     }
+ 
+     auto pso = static_cast<MTLD3D12PipelineState *>(pPSO);
++    UsePipeline(pso);
+     if (pso->IsComputePipelineState) {
+       auto compute_pso = static_cast<MTLD3D12ComputePipelineState *>(pPSO);
+       if (pso_compute_.ptr() == compute_pso)
+@@ -1547,6 +1569,7 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if (auto *hints = HintCounts::active()) {
+       unsigned aliases = 0;
+       for (UINT i = 0; i < Count; ++i) aliases += barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+@@ -1757,6 +1780,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto index_buffer_allocation = pView ? device_->LookupBufferByVA(pView->BufferLocation, &index_offset) : nullptr;
+     if (index_buffer_allocation) {
+       index_buffer_address = pView->BufferLocation;
+@@ -1790,6 +1814,7 @@ public:
+       UINT NumRTV, const D3D12_CPU_DESCRIPTOR_HANDLE *RTVs, WINBOOL SingleDescriptor,
+       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if (!allocator_ || encoder_count != std::numeric_limits<size_t>::max()) return;
+     Targets next;
+     if (NumRTV > next.colors.size() || (NumRTV && (!RTVs || (SingleDescriptor && !RTVs[0].ptr)))) {
+@@ -1828,6 +1853,7 @@ public:
+       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
+       const D3D12_RECT *Rects
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto [Heap, Index] = GetRenderTargetHeap(device_, DSV);
+     auto AttachmentDesc = Heap->GetRenderTarget(Index);
+     if (!AttachmentDesc.Texture)
+@@ -1867,6 +1893,7 @@ public:
+   ClearRenderTargetView(
+       D3D12_CPU_DESCRIPTOR_HANDLE RTV, const FLOAT Color[4], UINT RectCount, const D3D12_RECT *Rects
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto [Heap, Index] = GetRenderTargetHeap(device_, RTV);
+     auto AttachmentDesc = Heap->GetRenderTarget(Index);
+     if (!AttachmentDesc.Texture)
+@@ -1907,6 +1934,7 @@ public:
+       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
+       const UINT Values[4], UINT RectCount, const D3D12_RECT *pRects
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
+     auto [type, Descriptor] = Heap->GetUAV(Index);
+     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
+@@ -1962,6 +1990,7 @@ public:
+       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
+       const float Values[4], UINT RectCount, const D3D12_RECT *pRects
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, CpuHandle);
+     auto [type, Descriptor] = Heap->GetUAV(Index);
+     auto color = std::array<float, 4>({Values[0], Values[1], Values[2], Values[3]});
+@@ -2060,6 +2089,7 @@ public:
+       ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT QueryCount, ID3D12Resource *pDstBuffer,
+       UINT64 AlignedDstBufferOffset
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     if (Type == D3D12_QUERY_TYPE_OCCLUSION || Type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
+       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+       OcclusionQueryResolveInfo info;
+@@ -2149,6 +2179,7 @@ public:
+       ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgBuffer,
+       UINT64 ArgBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
+   ) {
++    StallScope scope(WMT_STALL_API_RECORD);
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
+     if (!sig || !MaxCommandCount) return;
+     // Indirect arguments can require a compute prepass, which runs before
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -346,11 +346,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   dxmt::thread inflight_cmdbuf_wait_thread_;
+ 
+   dxmt::mutex mutex_commit_;
++  uint32_t commit_owner_ = 0;
+   QueueLog queue_log_;
+ 
+   void
+   CommandBufferWaitingThread() {
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
++    StallScope::internal();
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+ 
+     FrameCost cost{};
+@@ -393,7 +395,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       const auto before = probe_queue_ ? QueueTime() : 0;
+       const bool semaphore = bool(inflight.signal);
+       if (inflight.signal)
++      {
+         inflight.signal->release();
++        if (const auto now = StallScope::now()) StallScope::send(WMT_STALL_PACE, now, now, 0, 0);
++      }
+       const auto signaled = before && semaphore ? QueueTime() : before;
+ 
+       inflight = {};
+@@ -419,9 +424,12 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     if (seq > kCommandQueueSize) {
+       auto completed = completed_seq_.load(std::memory_order_acquire);
+       if (watch.entry) watch.full = completed < seq - kCommandQueueSize;
+-      while (completed < seq - kCommandQueueSize) {
+-        completed_seq_.wait(completed, std::memory_order_acquire);
+-        completed = completed_seq_.load(std::memory_order_acquire);
++      if (completed < seq - kCommandQueueSize) {
++        StallScope stall(WMT_STALL_SLOT_WAIT, kCommandQueueSize);
++        while (completed < seq - kCommandQueueSize) {
++          completed_seq_.wait(completed, std::memory_order_acquire);
++          completed = completed_seq_.load(std::memory_order_acquire);
++        }
+       }
+     }
+     if (watch.entry) {
+@@ -444,7 +452,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
+         queue(queue),
+         entry(queue->probe_queue_ ? QueueTime() : 0),
+-        lock(queue->mutex_commit_),
++        lock(StallScope::lock(queue->mutex_commit_, queue->commit_owner_, WMT_STALL_QUEUE_LOCK), std::adopt_lock),
+         watch(queue->queue_log_, entry),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+         inflight(queue->AcquireSlot(seq, watch)),
+@@ -603,6 +611,12 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
++    StallScope stall(WMT_STALL_API_EXECUTE, Count);
++    if (StallScope::now())
++      for (unsigned i = 0; i < Count; i++) {
++        const auto &list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->stall;
++        StallScope::send(WMT_STALL_LIST, list.reset, list.close, list.pipeline, list.closer, list.maker);
++      }
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+     const bool lead = lead_vertices();
+@@ -925,6 +939,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
++    StallScope stall(WMT_STALL_API_SIGNAL);
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "signal";
+     auto &cmdbuf = scope.inflight.cmdbuf;
+@@ -934,6 +949,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
++    StallScope stall(WMT_STALL_API_SIGNAL);
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "wait";
+     auto &cmdbuf = scope.inflight.cmdbuf;
+@@ -965,6 +981,7 @@ public:
+       IDXGIFactory1 *pFactory, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc, IDXGISwapChain1 **ppSwapChain
+   ) {
++    StallScope stall(WMT_STALL_API_RESIZE);
+     return dxmt::CreateSwapChain(pFactory, device_, this, hWnd, pDesc, pFullscreenDesc, ppSwapChain);
+   }
+ 
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -23,6 +23,7 @@
+ #include "com/com_object.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
++#include "sha1/sha1_util.hpp"
+ #include "util_env.hpp"
+ #include <chrono>
+ #include <array>
+@@ -125,6 +126,17 @@ struct TextureSizes {
+   }
+ };
+ 
++// The digest other traces use for a pixel shader. Only for a pipeline that was slow.
++static uint32_t
++StallShader(const D3D12_SHADER_BYTECODE &code) {
++  if (!code.pShaderBytecode || !code.BytecodeLength) return 0;
++  return strtoul(Sha1HashState::compute(code.pShaderBytecode, code.BytecodeLength).string().substr(0, 8).c_str(), nullptr, 16);
++}
++static bool
++StallSlow(const StallScope &stall) {
++  return stall.begin() && StallScope::now() - stall.begin() >= WMT_STALL_LONG;
++}
++
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   std::unique_ptr<TextureSizes> texture_sizes_;
+ 
+@@ -140,6 +152,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   bool advertise_numa_ = false;
+ 
+   dxmt::mutex residency_lock_;
++  uint32_t residency_owner_ = 0;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
+ 
+@@ -304,11 +317,13 @@ public:
+   CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppCommandQueue) {
+     if (pDesc->Flags)
+       WARN("CreateCommandQueue: flags ignored: ", pDesc->Flags);
++    StallScope stall(WMT_STALL_API_OTHER);
+     return dxmt::CreateCommandQueue(this, pDesc, riid, ppCommandQueue);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE Type, REFIID riid, void **ppCommandAllocator) {
++    StallScope stall(WMT_STALL_API_ALLOCATOR);
+     if (!time_allocators_ || unsigned(Type) >= 4)
+       return dxmt::CreateCommandAllocator(this, Type, riid, ppCommandAllocator);
+     using namespace std::chrono;
+@@ -328,12 +343,18 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+-    return dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
++    StallScope stall(WMT_STALL_API_PIPELINE);
++    HRESULT hr = dxmt::CreateGraphicsPipelineState(this, pDesc, riid, ppPipelineState);
++    if (StallSlow(stall)) stall.detail = uint64_t(StallShader(pDesc->VS)) << 32 | StallShader(pDesc->PS);
++    return hr;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState) {
+-    return dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
++    StallScope stall(WMT_STALL_API_PIPELINE);
++    HRESULT hr = dxmt::CreateComputePipelineState(this, pDesc, riid, ppPipelineState);
++    if (StallSlow(stall)) stall.detail = StallShader(pDesc->CS);
++    return hr;
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -345,6 +366,7 @@ public:
+     if (!pCommandAllocator || NodeMask > 1)
+       return E_INVALIDARG;
+     auto allocator = static_cast<MTLD3D12CommandAllocator *>(pCommandAllocator);
++    StallScope stall(WMT_STALL_API_LIST);
+     return allocator->CreateCommandList(NodeMask, Type, pInitialPipelineState, riid, ppCommandList);
+   };
+ 
+@@ -586,6 +608,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc, REFIID riid, void **ppDescriptorHeap) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     return dxmt::CreateDescriptorHeap(this, pDesc, riid, ppDescriptorHeap);
+   };
+ 
+@@ -607,6 +630,7 @@ public:
+   CreateRootSignature(
+       UINT NodeMask, const void *pBytecode, SIZE_T BytecodeLength, REFIID riid, void **ppRootSignature
+   ) {
++    StallScope stall(WMT_STALL_API_OTHER);
+     return dxmt::CreateRootSignature(this, NodeMask, pBytecode, BytecodeLength, riid, ppRootSignature);
+   };
+ 
+@@ -623,6 +647,7 @@ public:
+   CreateShaderResourceView(
+       ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
+   ) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     if (!pResource) {
+       auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
+       Heap->AddShaderResourceView(Index, pDesc);
+@@ -637,6 +662,7 @@ public:
+       ID3D12Resource *pResource, ID3D12Resource *pCounter, const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc,
+       D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
+   ) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     if (!pResource) {
+       auto [Heap, Index] = GetShaderVisibleDescriptorHeap(this, Descriptor);
+       Heap->AddUnorderedAccessView(Index, pDesc);
+@@ -650,6 +676,7 @@ public:
+   CreateRenderTargetView(
+       ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
+   ) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     if (!pResource) {
+       auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
+       Heap->AddRenderTarget(Index, nullptr);
+@@ -663,6 +690,7 @@ public:
+   CreateDepthStencilView(
+       ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor
+   ) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     if (!pResource) {
+       auto [Heap, Index] = GetRenderTargetHeap(this, Descriptor);
+       Heap->AddRenderTarget(Index, nullptr);
+@@ -674,6 +702,7 @@ public:
+ 
+   void STDMETHODCALLTYPE
+   CreateSampler(const D3D12_SAMPLER_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     auto [Heap, Index] = GetSamplerDescriptorHeap(this, Descriptor);
+     if (FAILED(Heap->AddSampler(Index, pDesc)))
+       ERR("D3D12: Failed to create sampler descriptor");
+@@ -686,6 +715,7 @@ public:
+       const D3D12_CPU_DESCRIPTOR_HANDLE *SrcDescriptorRangeOffsets, const UINT *SrcDescriptorRangeSizes,
+       D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType
+   ) {
++    StallScope stall(WMT_STALL_API_DESCRIPTORS);
+     unsigned int dst_range_idx, dst_idx, src_range_idx, src_idx;
+     unsigned int dst_range_size, src_range_size, copy_count;
+ 
+@@ -786,6 +816,9 @@ public:
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+   ) {
++    StallScope stall(WMT_STALL_API_RESOURCE);
++    if (pDesc && pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++      stall.detail = pDesc->Width | (pHeapProps && pHeapProps->Type != D3D12_HEAP_TYPE_DEFAULT ? WMT_STALL_MAPPED : 0);
+     InitReturnPtr(ppResource);
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(pHeapProps, HeapFlags, advertise_numa_);
+@@ -823,6 +856,8 @@ public:
+     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
+     if (FAILED(hr))
+       return hr;
++    StallScope stall(WMT_STALL_API_HEAP, pDesc->SizeInBytes |
++        (pDesc->Properties.Type != D3D12_HEAP_TYPE_DEFAULT ? WMT_STALL_MAPPED : 0));
+     return dxmt::CreateHeap(this, pDesc, riid, ppHeap);
+   };
+ 
+@@ -831,6 +866,7 @@ public:
+       ID3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+   ) {
++    StallScope stall(WMT_STALL_API_RESOURCE);
+     InitReturnPtr(ppResource);
+     if (!pHeap)
+       return E_INVALIDARG;
+@@ -896,6 +932,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateFence(UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void **ppFence) {
++    StallScope stall(WMT_STALL_API_OTHER);
+     return dxmt::CreateFence(this, InitialValue, Flags, riid, ppFence);
+   };
+ 
+@@ -1016,6 +1053,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
++    StallScope stall(WMT_STALL_API_OTHER);
+     return dxmt::CreateQueryHeap(this, pDesc, riid, ppHeap);
+   };
+ 
+@@ -1315,6 +1353,7 @@ public:
+     if (Type != D3D12_COMMAND_LIST_TYPE_DIRECT && Type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+         Type != D3D12_COMMAND_LIST_TYPE_COPY)
+       return E_INVALIDARG;
++    StallScope stall(WMT_STALL_API_LIST);
+     return CreateClosedCommandList(this, Type, riid, ppCommandList);
+   }
+ 
+@@ -1465,7 +1504,8 @@ public:
+ 
+   HRESULT
+   RegisterResidency(WMT::Allocation allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::mutex> lock(
++        StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     residency_set_.addAllocations(&allocation, 1);
+     residency_set_.commit();
+     return S_OK;
+@@ -1473,7 +1513,8 @@ public:
+ 
+   HRESULT
+   UnregisterResidency(WMT::Allocation allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::mutex> lock(
++        StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     residency_set_.removeAllocations(&allocation, 1);
+     residency_set_.commit();
+     return S_OK;
+@@ -1481,7 +1522,8 @@ public:
+ 
+   HRESULT
+   RegisterResidencyAndVA(BufferAllocation *allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::mutex> lock(
++        StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     interval_map_.emplace(allocation->gpuAddress(), allocation);
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+@@ -1493,7 +1535,8 @@ public:
+ 
+   HRESULT
+   UnregisterResidencyAndVA(BufferAllocation *allocation) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::mutex> lock(
++        StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     interval_map_.erase(allocation->gpuAddress());
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+@@ -1505,7 +1548,8 @@ public:
+ 
+   BufferAllocation *
+   LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::unique_lock<dxmt::mutex> lock(
++        StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     auto iter = interval_map_.upper_bound(VA);
+     if (iter == interval_map_.begin()) {
+       *pOffset = 0;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -62,6 +62,12 @@ public:
+   EncoderData *entry = nullptr;
+   size_t encoder_count = 0;
+   size_t visibility_result_count = 0;
++  // Zero unless stalls are recorded. Who closed the list and when, and the
++  // end and maker of the newest pipeline it uses.
++  struct {
++    uint64_t reset, close, pipeline;
++    uint32_t closer, maker;
++  } stall = {};
+ };
+ 
+ class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
+@@ -181,6 +187,8 @@ public:
+ class MTLD3D12PipelineState : public ID3D12PipelineState {
+ public:
+   UINT IsComputePipelineState;
++  uint64_t stall_made = 0;
++  uint32_t stall_maker = 0;
+ 
+   static HRESULT
+   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -61,17 +61,20 @@ public:
+ 
+   UINT64 STDMETHODCALLTYPE
+   GetCompletedValue() {
++    StallScope stall(WMT_STALL_API_FENCE);
+     return fence->completedValue();
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetEventOnCompletion(UINT64 Value, HANDLE Event) {
++    StallScope stall(WMT_STALL_API_FENCE);
+     if (GetCompletedValue() >= Value) {
+       if (Event)
+         SetEvent(Event);
+       return S_OK;
+     }
+     if (!Event) {
++      StallScope wait(WMT_STALL_FENCE_WAIT);
+       fence->wait(Value);
+       return S_OK;
+     }
+@@ -81,6 +84,7 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   Signal(UINT64 Value) {
++    StallScope stall(WMT_STALL_API_FENCE);
+     fence->signal(Value);
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -135,6 +135,8 @@ CreateComputePipelineState(
+   HRESULT hr = pso->Initialize(pDesc);
+   if (FAILED(hr))
+     return hr;
++  pso->stall_made = StallScope::now();
++  pso->stall_maker = StallScope::thread();
+   return pso->QueryInterface(riid, ppPipelineState);
+ };
+ 
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1389,6 +1389,8 @@ CreateGraphicsPipelineState(
+   HRESULT hr = pso->Initialize(pDesc);
+   if (FAILED(hr))
+     return hr;
++  pso->stall_made = StallScope::now();
++  pso->stall_maker = StallScope::thread();
+   return pso->QueryInterface(riid, ppPipelineState);
+ };
+ 
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -506,6 +506,7 @@ public:
+ 
+   HRESULT
+   ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT Flags) {
++    StallScope stall(WMT_STALL_API_RESIZE);
+     if (Width == 0 || Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+     } else {
+@@ -740,6 +741,7 @@ public:
+ 
+   HRESULT
+   PresentBase(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
++    StallScope stall(WMT_STALL_API_PRESENT);
+     HRESULT hr = S_OK;
+     if (desc_.Width == 0 || desc_.Height == 0)
+       hr = DXGI_STATUS_OCCLUDED;
+--- a/src/winemetal/airconv_thunks.c
++++ b/src/winemetal/airconv_thunks.c
+@@ -2,6 +2,14 @@
+ #include "wineunixlib.h"
+ #include "airconv_thunks.h"
+ 
++#if defined(_WIN64) || !defined(_WIN32)
++extern struct wmt_stall_table *wmt_stalls;
++extern NTSTATUS stall_call(unsigned code, void *params);
++#undef UNIX_CALL
++#define UNIX_CALL(code, params)                                                                                        \
++  (__builtin_expect(!wmt_stalls, 1) ? WINE_UNIX_CALL(unix_##code, params) : stall_call(unix_##code, params))
++#endif
++
+ AIRCONV_API int
+ SM50Initialize(
+     const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
+--- a/src/winemetal/main.c
++++ b/src/winemetal/main.c
+@@ -2,12 +2,22 @@
+ #include "winbase.h"
+ #include "wineunixlib.h"
+ 
++#ifdef _WIN64
++extern void stall_open(UINT32 (*allocate)(void), BOOL (WINAPI *keep)(DWORD, void *));
++static UINT32 stall_index(void) { return TlsAlloc(); }
++#endif
++
+ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+     return TRUE;
+ 
+   DisableThreadLibraryCalls(instance);
+-  return !__wine_init_unix_call();
++  if (__wine_init_unix_call())
++    return FALSE;
++#ifdef _WIN64
++  stall_open(stall_index, TlsSetValue);
++#endif
++  return TRUE;
+ }
+ 
+ extern BOOL WINAPI DllMainCRTStartup(HANDLE hDllHandle, DWORD dwReason,
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -154,6 +154,15 @@ static void h_post(void) {
+   dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, h_drain);
+ }
+ 
++// Numbers taken at each present, before the interval lock. Totals, so a
++// frame that goes missing does not spoil the next difference.
++struct s_mark {
++  uint64_t read;
++  uint32_t cpu, process, faults, pageins, footprint, thread;
++};
++struct h_frame;
++static void s_frame(const struct h_frame *f);
++
+ // Begin interval accounting
+ enum { H_AIR, H_LIB, H_RENDER, H_COMPUTE, H_ACQ, H_KINDS, H_CAP = 64 };
+ enum { H_PARTIAL = 1, H_CALLER = 2, H_DROP = 4, H_CLOCK = 8, H_CPU = 16 };
+@@ -186,6 +195,7 @@ struct h_frame {
+   struct h_cpu local, total;
+   unsigned flags;
+   bool got_gpu, got_show, gpu_anchor;
++  struct s_mark mark;
+ };
+ struct h_row {
+   struct h_frame prev, curr;
+@@ -406,6 +416,7 @@ static bool h_take(struct h_row *r) {
+     struct h_frame f = h_slots[h_next % H_CAP];
+     if (f.ticket != h_next || !f.got_gpu || !f.got_show) break;
+     ++h_next;
++    s_frame(&f);
+     // A subsequent command can start before a dropped present completes.
+     // Clip once at the last *visible* boundary, then union all known work.
+     if (!h_drop) h_visible.count = 0;
+@@ -1418,6 +1429,347 @@ static void p_drain(void *unused) {
+ }
+ // End pass capture
+ 
++// Begin stall record
++// Names what each thread was doing before a late frame. The layout and the
++// per-thread slots are in winemetal.h. Notes arrive here by value, already
++// finished, and go through one bounded ring to one utility worker. A full
++// ring drops and counts the note. Nothing here waits for the worker, and no
++// note points at a frame. The worker keeps recent notes and writes those that
++// touch a slow frame, long calls at once, and every frame's times.
++#include <libproc.h>
++#include <mach/mach_init.h>
++#include <mach/task.h>
++#include <mach/task_info.h>
++enum { S_RING = 1 << 14, S_KEEP = 1 << 15, S_SPANS = 64, S_BATCH = 1 << 10, S_EVERY = 64 };
++#define S_SLOW UINT64_C(20000000)       // a frame gap worth its details
++#define S_NOW UINT64_C(5000000)         // a call worth writing without a slow frame
++#define S_LIMIT (UINT64_C(256) << 20)
++struct s_file { char magic[8]; uint32_t version, record, kinds, page; uint64_t slow, threshold, limit, opened, wall; };
++_Static_assert(sizeof(struct s_file) == 64, "Stall file layout");
++struct s_cell { _Atomic(uint64_t) turn; struct wmt_stall_note note; };
++static const char *s_path;
++static struct wmt_stall_table *s_table;
++static struct s_cell *s_ring;
++static struct wmt_stall_note *s_keep;
++static dispatch_queue_t s_queue;
++static _Atomic(uint64_t) s_head, s_keys;
++static _Atomic(uint32_t) s_lost;
++static _Atomic(bool) s_busy;
++static uint64_t s_tail;
++static _Thread_local uint16_t s_id;
++static bool s_ticks; // Rosetta reports CPU time in 24 MHz ticks, not in nanoseconds
++static uint64_t s_cpu(void) {
++  const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++  return s_ticks ? t * 125 / 3 : t;
++}
++
++static bool s_push(const struct wmt_stall_note *n) {
++  uint64_t pos = atomic_load_explicit(&s_head, memory_order_relaxed);
++  for (;;) {
++    struct s_cell *c = &s_ring[pos % S_RING];
++    const int64_t d = (int64_t)(atomic_load_explicit(&c->turn, memory_order_acquire) - pos);
++    if (!d) {
++      if (!atomic_compare_exchange_weak_explicit(&s_head, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) continue;
++      c->note = *n;
++      atomic_store_explicit(&c->turn, pos + 1, memory_order_release);
++      return true;
++    }
++    if (d < 0) {
++      atomic_fetch_add_explicit(&s_lost, 1, memory_order_relaxed);
++      return false;
++    }
++    pos = atomic_load_explicit(&s_head, memory_order_relaxed);
++  }
++}
++static void s_drain(void *);
++static void s_kick(void) {
++  if (!atomic_exchange_explicit(&s_busy, true, memory_order_acq_rel)) dispatch_async_f(s_queue, NULL, s_drain);
++}
++// The PE side reads the time stamp counter. Rosetta scales it to nanoseconds.
++static bool s_sync(bool check) {
++#if defined(__x86_64__)
++  uint64_t a = p_clock(), c = __builtin_ia32_rdtsc(), b = p_clock();
++  if (check) {
++    const uint64_t first = a + (b - a) / 2, start = c, used = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    while (p_clock() < first + 2000000) {}
++    a = p_clock(); c = __builtin_ia32_rdtsc(); b = p_clock();
++    const int64_t drift = (int64_t)(c - start) - (int64_t)(a + (b - a) / 2 - first);
++    if (drift > 4000 || drift < -4000) return false;
++    s_ticks = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - used < 200000;
++  }
++  const uint64_t offset = c - (a + (b - a) / 2), old = __atomic_load_n(&s_table->offset, __ATOMIC_RELAXED);
++  // Only a sleeping Mac moves it. Never step back over a short disturbance.
++  if (b - a < 2000 && (offset - old > 500 && old - offset > 500))
++    __atomic_store_n(&s_table->offset, offset, __ATOMIC_RELAXED);
++#endif
++  return true;
++}
++static uint64_t s_open(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *path = getenv("DXMT_LAB_STALLS"), *reason = NULL;
++    if (!path || path[0] != '/') return;
++    if (!h_on()) reason = "hitches";
++    else {
++      s_table = calloc(1, sizeof(*s_table));
++      s_ring = malloc(sizeof(*s_ring) * S_RING);
++      s_keep = calloc(S_KEEP, sizeof(*s_keep));
++      s_queue = dispatch_queue_create("dxmt.stalls",
++          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++      if (!s_table || !s_ring || !s_keep || !s_queue) reason = "storage";
++      else if (!s_sync(true)) reason = "clock";
++    }
++    if (reason) {
++      fprintf(stderr, "\nLABSTALLS off reason=%s\n", reason);
++      s_table = NULL; // The process is small this early. Nothing else holds these.
++      return;
++    }
++    memset(s_ring, 0, sizeof(*s_ring) * S_RING); // Touch the pages now.
++    for (uint64_t i = 0; i < S_RING; ++i) atomic_store_explicit(&s_ring[i].turn, i, memory_order_relaxed);
++    s_table->frame = 1;
++    s_path = path;
++  });
++  return (uint64_t)s_table;
++}
++
++static uint64_t s_describe(unsigned code, const void *obj) {
++  switch (code) {
++  default: return 0;
++  case unix_sm50_initialize: return ((const struct sm50_initialize_params *)obj)->bytecode_size;
++  case unix_sm50_compile: {
++    const char *name = ((const struct sm50_compile_params *)obj)->func_name;
++    return name && strlen(name) == 15 && !strncmp(name, "ps_main", 7) ? strtoul(name + 7, NULL, 16) : 0;
++  }
++  case 18: return ((const struct WMTBufferInfo *)((const struct unixcall_mtldevice_newbuffer *)obj)->info.ptr)->length;
++  case 141: return ((const struct WMTBufferInfo *)((const struct unixcall_mtlheap_newbuffer *)obj)->info.ptr)->length;
++  case 138: return ((const struct WMTHeapInfo *)((const struct unixcall_mtldevice_newheap *)obj)->info.ptr)->size;
++  case 21: case 142: {
++    const struct WMTTextureInfo *t = code == 21 ? ((const struct unixcall_mtldevice_newtexture *)obj)->info.ptr
++                                                : ((const struct unixcall_mtlheap_newtexture *)obj)->info.ptr;
++    return (uint64_t)t->width << 32 | t->height;
++  }
++  case 25: {
++    const dispatch_data_t data = (dispatch_data_t)((const struct unixcall_mtldevice_newlibrary *)obj)->data;
++    return data ? dispatch_data_get_size(data) : 0;
++  }
++  }
++}
++// Runs on the thread the note is about.
++static void s_note(struct wmt_stall_note *n, const void *params) {
++  if (!s_table || !n) return;
++  if (n->type == WMT_STALL_END) {
++    fprintf(stderr, "\nLABSTALLS off reason=slot\n");
++    return;
++  }
++  if (!n->thread || n->thread > WMT_STALL_THREADS) return;
++  struct wmt_stall_thread *t = &s_table->thread[n->thread - 1];
++  s_id = n->thread;
++  const uint64_t now = p_clock();
++  if (n->type == WMT_STALL_CALL || n->type == WMT_STALL_OUTSIDE || now - t->sampled > 1000000) {
++    const uint64_t cpu = s_cpu();
++    n->cpu = (uint32_t)((cpu - t->cpu) / 1000);
++    n->wall = t->sampled ? (uint32_t)((now - t->sampled) / 1000) : 0;
++    t->cpu = cpu;
++    t->sampled = now;
++  }
++  if (t->internal) n->depth |= 1u << 31;
++  if (n->type == WMT_STALL_SUM) {
++    uint64_t inside = 0, calls = 0;
++    for (unsigned k = 0; k < WMT_STALL_KINDS; ++k) {
++      inside += t->ns[k];
++      calls += t->calls[k];
++      if (t->ns[k] >= 100000 || t->outer[k] >= 100000) {
++        struct wmt_stall_note sum = *n;
++        sum.kind = k;
++        sum.self = t->ns[k];
++        sum.detail = t->calls[k];
++        sum.extra = t->outer[k];
++        s_push(&sum);
++      }
++    }
++    memset(t->ns, 0, sizeof(t->ns));
++    memset(t->outer, 0, sizeof(t->outer));
++    memset(t->calls, 0, sizeof(t->calls));
++    n->kind = 255;
++    n->self = inside;
++    n->detail = calls;
++    if (calls) s_push(n);
++    return;
++  }
++  if (n->type == WMT_STALL_CALL) {
++    const uint64_t detail = n->extra ? s_describe((unsigned)n->extra, params) : 0;
++    if (detail) n->detail = detail;
++  }
++  s_push(n);
++  if ((n->type == WMT_STALL_CALL && n->end - n->begin >= S_NOW) ||
++      atomic_load_explicit(&s_head, memory_order_relaxed) - __atomic_load_n(&s_tail, __ATOMIC_RELAXED) > S_RING / 2)
++    s_kick();
++}
++// An event the game waits for outside DXMT.
++static uint64_t s_arm(void) {
++  if (!s_table) return 0;
++  struct wmt_stall_note n = {.type = WMT_STALL_ARM, .thread = s_id, .begin = p_clock()};
++  n.frame = __atomic_load_n(&s_table->frame, __ATOMIC_RELAXED);
++  n.end = n.begin;
++  n.detail = atomic_fetch_add_explicit(&s_keys, 1, memory_order_relaxed) + 1;
++  s_push(&n);
++  return n.detail;
++}
++static void s_fire(uint64_t key, uint64_t when) {
++  struct wmt_stall_note n = {.type = WMT_STALL_FIRE, .begin = when, .end = when, .detail = key};
++  n.frame = __atomic_load_n(&s_table->frame, __ATOMIC_RELAXED);
++  s_push(&n);
++}
++static struct s_mark s_sample(void) {
++  struct s_mark m = {0};
++  if (!s_table) return m;
++  s_sync(false);
++  m.thread = s_id;
++  m.cpu = (uint32_t)(s_cpu() / 1000);
++  struct rusage_info_v4 use;
++  if (!proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&use)) {
++    // 24 MHz ticks, also under Rosetta, whose own timebase says nanoseconds.
++    m.process = (uint32_t)((use.ri_user_time + use.ri_system_time) / 24);
++    m.read = use.ri_diskio_bytesread;
++    m.pageins = (uint32_t)use.ri_pageins;
++    m.footprint = (uint32_t)(use.ri_phys_footprint >> 20);
++  }
++  task_events_info_data_t events;
++  mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
++  if (!task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count)) m.faults = (uint32_t)events.faults;
++  return m;
++}
++static void s_presented(uint64_t ticket) {
++  if (!s_table) return;
++  __atomic_store_n(&s_table->frame, (uint32_t)ticket + 1, __ATOMIC_RELAXED);
++  s_kick();
++}
++static void s_halt(void) {
++  if (!s_table) return;
++  s_push(&(struct wmt_stall_note){.type = WMT_STALL_END, .begin = p_clock()});
++  s_kick();
++}
++// Under h_lock, once per ticket and in order, when both times are known.
++static void s_frame(const struct h_frame *f) {
++  if (!s_table) return;
++  const struct h_feed *g = &f->feed;
++  const struct h_times *gpu = &h_timeslots[f->ticket % H_CAP];
++  uint64_t busy = 0;
++  for (unsigned k = 0; k < gpu->count; ++k) busy += gpu->windows[k].last - gpu->windows[k].first;
++  struct wmt_stall_note n = {.type = WMT_STALL_FRAME, .thread = (uint16_t)f->mark.thread, .frame = (uint32_t)f->ticket,
++                             .begin = f->request * 1000, .end = f->shown * 1000, .self = f->gpu_end * 1000, .detail = busy,
++                             .cpu = f->mark.cpu, .wall = f->mark.process, .faults = f->mark.faults,
++                             .depth = f->mark.pageins, .extra = f->mark.read};
++  s_push(&n);
++  n = (struct wmt_stall_note){.type = WMT_STALL_FRAME_GPU, .thread = n.thread, .frame = n.frame, .cpu = f->flags,
++                              .wall = f->mark.footprint, .faults = (uint32_t)h_lost,
++                              .depth = atomic_load_explicit(&s_lost, memory_order_relaxed)};
++  if (!g->bad && g->count) {
++    n.begin = g->enter * 1000;
++    n.end = g->leave * 1000;
++    n.self = g->start * 1000;
++    n.detail = g->before << 32 | (uint32_t)g->inside;
++    n.extra = g->first * 1000;
++  }
++  s_push(&n);
++}
++
++// Worker only from here on.
++static int s_fd = -1;
++static bool s_failed;
++static uint64_t s_written, s_kept, s_spans, s_anchor, s_prior_request, s_prior_shown;
++static struct { uint64_t begin, end; } s_span[S_SPANS];
++static struct wmt_stall_note s_batch[S_BATCH];
++static unsigned s_count;
++static void s_flush(void) {
++  if (!s_count || s_failed) {
++    s_count = 0;
++    return;
++  }
++  if (s_fd < 0) {
++    // The launcher may hand over to a second process with the same settings.
++    char name[1024];
++    for (unsigned i = 0; s_fd < 0 && i < 10; ++i) {
++      const int n = i ? snprintf(name, sizeof(name), "%s.%u", s_path, i) : snprintf(name, sizeof(name), "%s", s_path);
++      if (n <= 0 || n >= (int)sizeof(name)) break;
++      s_fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
++      if (s_fd < 0 && errno != EEXIST) break;
++    }
++    const struct s_file file = {.magic = {'L', 'A', 'B', 'S', 'T', 'A', 'L', 'L'}, .version = 1,
++                                .record = sizeof(struct wmt_stall_note), .kinds = WMT_STALL_KINDS, .page = (uint32_t)getpagesize(),
++                                .slow = S_SLOW, .threshold = WMT_STALL_LONG, .limit = S_LIMIT,
++                                .opened = p_clock(), .wall = (uint64_t)time(NULL)};
++    if (s_fd < 0 || write(s_fd, &file, sizeof(file)) != sizeof(file)) {
++      s_failed = true;
++      fprintf(stderr, "\nLABSTALLS off reason=file\n");
++      return;
++    }
++    s_written = sizeof(file);
++    fprintf(stderr, "\nLABSTALLS on\n");
++  }
++  const size_t size = s_count * sizeof(s_batch[0]);
++  if (write(s_fd, s_batch, size) != (ssize_t)size) {
++    s_failed = true; // The reader stops at an incomplete record.
++    fprintf(stderr, "\nLABSTALLS stopped reason=write\n");
++  }
++  s_written += size;
++  s_count = 0;
++}
++static void s_put(const struct wmt_stall_note *n) {
++  const bool frame = n->type >= WMT_STALL_FRAME;
++  // Frame times continue for a while after the detail budget is gone.
++  if (s_written + s_count * sizeof(*n) >= S_LIMIT + (frame ? S_LIMIT / 8 : 0)) return;
++  s_batch[s_count++] = *n;
++  if (s_count == S_BATCH) s_flush();
++}
++static bool s_touch(const struct wmt_stall_note *n, uint64_t begin, uint64_t end) {
++  return n->type && n->begin <= end && n->end >= begin;
++}
++static void s_take(const struct wmt_stall_note *n) {
++  if (n->type >= WMT_STALL_FRAME) {
++    s_put(n);
++    if (n->type != WMT_STALL_FRAME) return;
++    const uint64_t end = n->end > n->begin ? n->end : n->begin, begin = s_anchor;
++    const bool slow = (s_prior_request && n->begin - s_prior_request >= S_SLOW) ||
++                      (n->end && s_prior_shown && n->end - s_prior_shown >= S_SLOW) || n->frame % S_EVERY == 0;
++    s_prior_request = n->begin;
++    if (n->end) {
++      s_prior_shown = n->end;
++      s_anchor = n->begin;
++    }
++    if (!slow || !begin) return;
++    s_span[s_spans % S_SPANS].begin = begin;
++    s_span[s_spans++ % S_SPANS].end = end;
++    for (uint64_t i = s_kept > S_KEEP ? s_kept - S_KEEP : 0; i < s_kept; ++i) {
++      struct wmt_stall_note *k = &s_keep[i % S_KEEP];
++      if (!s_touch(k, begin, end)) continue;
++      s_put(k);
++      k->type = 0;
++    }
++    return;
++  }
++  bool now = n->type == WMT_STALL_CALL && n->end - n->begin >= S_NOW;
++  for (uint64_t i = s_spans > S_SPANS ? s_spans - S_SPANS : 0; !now && i < s_spans; ++i)
++    now = s_touch(n, s_span[i % S_SPANS].begin, s_span[i % S_SPANS].end);
++  if (now) s_put(n);
++  else s_keep[s_kept++ % S_KEEP] = *n;
++}
++static void s_drain(void *unused) {
++  (void)unused;
++  atomic_store_explicit(&s_busy, false, memory_order_release);
++  // A bound keeps one pass short. Whoever fills the ring next asks again.
++  for (unsigned i = 0; i < 2 * S_RING; ++i) {
++    struct s_cell *c = &s_ring[s_tail % S_RING];
++    if (atomic_load_explicit(&c->turn, memory_order_acquire) != s_tail + 1) break;
++    const struct wmt_stall_note n = c->note;
++    atomic_store_explicit(&c->turn, s_tail + S_RING, memory_order_release);
++    __atomic_store_n(&s_tail, s_tail + 1, __ATOMIC_RELAXED);
++    s_take(&n);
++  }
++  s_flush();
++}
++// End stall record
++
+ static char h_layer_key, h_queue_key, h_buffer_key;
+ static void h_commit(id<MTLCommandBuffer> cmd) {
+   p_commit(cmd);
+@@ -1434,6 +1786,7 @@ static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
+   id queue = cmd.commandQueue;
+   bool warn = false;
+   uint64_t i = 0;
++  const struct s_mark mark = s_sample();
+   os_unfair_lock_lock(&h_lock);
+   if (!h_stop && layer && queue && !h_seq) {
+     objc_setAssociatedObject(layer,&h_layer_key,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+@@ -1448,15 +1801,17 @@ static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
+   } else if (!h_stop && layer && queue && objc_getAssociatedObject(layer,&h_layer_key) &&
+              objc_getAssociatedObject(queue,&h_queue_key)) {
+     i = h_reserve(h_us(CACurrentMediaTime()));
++    h_slots[i % H_CAP].mark = mark;
+   } else if (!h_stop) {
+     warn = h_stop = true;
+     atomic_store_explicit(&h_pipe.armed, false, memory_order_release);
+   }
+   os_unfair_lock_unlock(&h_lock);
+   if (warn) fprintf(stderr,"\nLABHITCH ambiguous=1\n");
+-  if (warn) p_halt();
++  if (warn) { p_halt(); s_halt(); }
+   if (!i) return;
+   p_present(cmd, i);
++  s_presented(i);
+   objc_setAssociatedObject(cmd,&h_buffer_key,@(i),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+   [drawable addPresentedHandler:^(id<MTLDrawable> result) {
+     h_shown(i,result.presentedTime);
+@@ -4119,6 +4474,7 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+   shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
+   const uint64_t start = wake_start();
+   if (start) atomic_fetch_add_explicit(&wake_arms, 1, memory_order_relaxed);
++  const uint64_t key = s_arm();
+   [(id<MTLSharedEvent>)params->shared_event
+       notifyListener:q->shared_listener
+              atValue:params->value
+@@ -4135,7 +4491,9 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+                  const uint64_t enqueued = start ? wake_start() : 0;
+                  CFRunLoopPerformBlock(q->runloop_ref, kCFRunLoopCommonModes, ^{
+                    const uint64_t run = start ? wake_start() : 0;
++                   const uint64_t set = key ? p_clock() : 0;
+                    NTSTATUS status = NtSetEvent(nt_event_handle, NULL);
++                   if (key) s_fire(key, set);
+                    if (start)
+                      wake_note((struct wake_event){start, callback, enqueued, run, wake_start(), 1, status != STATUS_SUCCESS});
+                  });
+@@ -4468,6 +4826,12 @@ _MTLCommandBuffer_property(void *obj) {
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+   double ns = 1000000000;
+   switch (params->arg) {
++  case WMT_STALL_OPEN_V1:
++    params->ret = s_open();
++    break;
++  case WMT_STALL_NOTE_V1:
++    s_note((struct wmt_stall_note *)params->handle, (const void *)params->ret);
++    break;
+   case WMT_TRY_PRESENT_DIRECT_V1: {
+     const obj_handle_t handle = params->ret;
+     params->ret = 0;
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -45,6 +45,286 @@ wmt_add_time(struct WMTTimeRange *w, unsigned *count, unsigned cap, uint64_t a,
+ }
+ // End exact GPU intervals
+ 
++// Begin stall record
++// DXMT_LAB_STALLS names a new local file and needs DXMT_LAB_HITCHES. Without
++// it the table pointer stays NULL and each hook below is one test of it.
++// Every thread that calls DXMT owns one slot. The slot holds the time of the
++// last return and totals for the current frame. Calls and pauses of at least
++// one millisecond are sent to the bridge as they end, by value. Numbers only.
++// freezes.py reads the file and must agree with these numbers.
++#define WMT_STALL_OPEN_V1 UINT64_C(0x44584d5453544101)
++#define WMT_STALL_NOTE_V1 UINT64_C(0x44584d5453544201)
++#define WMT_STALL_LONG UINT64_C(1000000)
++#define WMT_STALL_BIG (UINT64_C(16) << 20)
++#define WMT_STALL_MAPPED (UINT64_C(1) << 63)
++enum { WMT_STALL_THREADS = 512, WMT_STALL_KINDS = 40 };
++enum wmt_stall_kind {
++  // Calls into the Metal bridge
++  WMT_STALL_BRIDGE, WMT_STALL_SHADER, WMT_STALL_LIBRARY, WMT_STALL_RENDER_PSO, WMT_STALL_COMPUTE_PSO,
++  WMT_STALL_BUFFER, WMT_STALL_TEXTURE, WMT_STALL_HEAP, WMT_STALL_RESIDENCY, WMT_STALL_RELEASE,
++  WMT_STALL_UPLOAD, WMT_STALL_DRAWABLE, WMT_STALL_LAYER, WMT_STALL_COMMIT, WMT_STALL_ENCODE,
++  WMT_STALL_GPU_WAIT, WMT_STALL_CACHE, WMT_STALL_STATE,
++  // DX12 entry points and the waits inside them
++  WMT_STALL_API_PIPELINE, WMT_STALL_API_RESOURCE, WMT_STALL_API_HEAP, WMT_STALL_API_DESCRIPTORS,
++  WMT_STALL_API_ALLOCATOR, WMT_STALL_GROW, WMT_STALL_API_LIST, WMT_STALL_API_RECORD, WMT_STALL_API_EXECUTE,
++  WMT_STALL_API_PRESENT, WMT_STALL_API_SIGNAL, WMT_STALL_API_FENCE, WMT_STALL_FENCE_WAIT, WMT_STALL_SLOT_WAIT,
++  WMT_STALL_QUEUE_LOCK, WMT_STALL_MEMORY_LOCK, WMT_STALL_API_RESIZE, WMT_STALL_API_OTHER,
++};
++enum wmt_stall_type {
++  WMT_STALL_CALL = 1, // one long call. detail: size, shader or the thread that held a lock
++  WMT_STALL_OUTSIDE,  // a thread made no call. begin: its last return, end: its next entry
++  WMT_STALL_SUM,      // one kind on one thread in one frame. self: time without nested calls,
++                      // detail: calls, extra: time as the outermost call. Kind 255 is the total
++  WMT_STALL_LIST,     // a submitted list. begin: reset, end: close, detail: the thread that closed it,
++                      // self and extra: end and thread of its newest pipeline
++  WMT_STALL_ARM,      // a thread asked for an event. detail: key
++  WMT_STALL_FIRE,     // that event was set
++  WMT_STALL_PACE,     // the frame latency semaphore was released
++  WMT_STALL_FRAME,
++  WMT_STALL_FRAME_GPU,
++  WMT_STALL_END,
++};
++struct wmt_stall_note {
++  uint8_t type, kind;
++  uint16_t thread;
++  uint32_t frame;               // the present being prepared
++  uint64_t begin, end;          // nanoseconds, CLOCK_UPTIME_RAW
++  uint64_t self;                // begin to end without nested calls
++  uint64_t detail;
++  uint32_t cpu, wall;           // microseconds of CPU and of time since this thread's last note
++  uint32_t faults, depth;
++  uint64_t extra;
++};
++struct wmt_stall_thread {
++  uint64_t last, child, cpu, sampled, first;
++  uint32_t id, frame, depth, internal;
++  uint64_t ns[WMT_STALL_KINDS], outer[WMT_STALL_KINDS];
++  uint32_t calls[WMT_STALL_KINDS];
++};
++struct wmt_stall_table {
++  uint64_t offset;              // counter minus nanoseconds
++  void (*send)(struct wmt_stall_note *note, unsigned code, const void *params);
++  int (*keep)(uint32_t tls, void *slot); // TlsSetValue
++  uint32_t tls, frame, threads, unused;
++  struct wmt_stall_thread thread[WMT_STALL_THREADS];
++};
++struct wmt_stall_scope {
++  struct wmt_stall_thread *thread;
++  uint64_t begin, child;
++};
++STATIC_ASSERT(sizeof(struct wmt_stall_note) == 64);
++
++#if defined(__x86_64__) || defined(__aarch64__)
++#ifdef __cplusplus
++extern "C" struct wmt_stall_table *wmt_stalls;
++#else
++extern struct wmt_stall_table *wmt_stalls; // one in each module that has hooks
++#endif
++#if !defined(__x86_64__)
++#include <time.h>
++#endif
++static inline uint64_t
++wmt_stall_clock(const struct wmt_stall_table *t) {
++#if defined(__x86_64__)
++  // Rosetta counts nanoseconds here. The bridge checks that before it opens
++  // the table and corrects the offset at each present.
++  return __builtin_ia32_rdtsc() - __atomic_load_n(&t->offset, __ATOMIC_RELAXED);
++#else
++  (void)t;
++  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#endif
++}
++#if !defined(_WIN32)
++extern __thread struct wmt_stall_thread *wmt_stall_slot;
++#endif
++static inline struct wmt_stall_thread *
++wmt_stall_self(const struct wmt_stall_table *t) {
++#if defined(_WIN32)
++  // TlsGetValue, which would also clear the caller's last error. This Wine
++  // hands out the expansion indexes first.
++  const uint64_t i = t->tls;
++  struct wmt_stall_thread *s, **more;
++  if (i < 64) {
++    __asm__ volatile("movq %%gs:0x1480(,%1,8), %0" : "=r"(s) : "r"(i));
++    return s;
++  }
++  __asm__ volatile("movq %%gs:0x1780, %0" : "=r"(more));
++  return more ? more[i - 64] : 0;
++#else
++  (void)t;
++  return wmt_stall_slot;
++#endif
++}
++static __attribute__((noinline, unused)) struct wmt_stall_thread *
++wmt_stall_join(struct wmt_stall_table *t) {
++  if (__atomic_load_n(&t->threads, __ATOMIC_RELAXED) >= WMT_STALL_THREADS) return 0;
++  const uint32_t i = __atomic_fetch_add(&t->threads, 1, __ATOMIC_RELAXED);
++  if (i >= WMT_STALL_THREADS) return 0;
++  struct wmt_stall_thread *s = &t->thread[i];
++  s->id = i + 1;
++#if defined(_WIN32)
++  t->keep(t->tls, s);
++#else
++  wmt_stall_slot = s;
++#endif
++  return s;
++}
++// The first call of a thread in a frame, or its first call after a pause.
++static __attribute__((noinline, unused)) void
++wmt_stall_turn(struct wmt_stall_table *t, struct wmt_stall_thread *s, uint64_t now, uint32_t frame) {
++  struct wmt_stall_note n;
++  if (s->last && now > s->last && now - s->last >= WMT_STALL_LONG) {
++    __builtin_memset(&n, 0, sizeof(n));
++    n.type = WMT_STALL_OUTSIDE;
++    n.thread = (uint16_t)s->id;
++    n.frame = frame;
++    n.begin = s->last;
++    n.end = now;
++    n.self = now - s->last;
++    t->send(&n, 0, 0);
++  }
++  if (s->frame != frame) {
++    __builtin_memset(&n, 0, sizeof(n));
++    n.type = WMT_STALL_SUM;
++    n.thread = (uint16_t)s->id;
++    n.frame = s->frame;
++    n.begin = s->first;
++    n.end = s->last;
++    t->send(&n, 0, 0);
++    s->frame = frame;
++    s->first = now;
++  }
++}
++static inline struct wmt_stall_scope
++wmt_stall_enter(struct wmt_stall_table *t) {
++  struct wmt_stall_scope scope = {0, 0, 0};
++  if (__builtin_expect(!t, 1)) return scope;
++  struct wmt_stall_thread *s = wmt_stall_self(t);
++  if (__builtin_expect(!s, 0) && !(s = wmt_stall_join(t))) return scope;
++  uint64_t now = wmt_stall_clock(t);
++  if (!s->depth) {
++    const uint32_t frame = __atomic_load_n(&t->frame, __ATOMIC_RELAXED);
++    if (__builtin_expect(now - s->last >= WMT_STALL_LONG || s->frame != frame, 0)) {
++      wmt_stall_turn(t, s, now, frame);
++      now = wmt_stall_clock(t);
++    }
++  }
++  scope.thread = s;
++  scope.begin = now;
++  scope.child = s->child;
++  s->child = 0;
++  ++s->depth;
++  return scope;
++}
++static inline void
++wmt_stall_leave(struct wmt_stall_table *t, const struct wmt_stall_scope *scope, unsigned kind, uint64_t detail,
++                unsigned code, const void *params) {
++  struct wmt_stall_thread *s = scope->thread;
++  if (__builtin_expect(!s, 1)) return;
++  const uint64_t now = wmt_stall_clock(t), total = now > scope->begin ? now - scope->begin : 0;
++  const uint64_t self = total > s->child ? total - s->child : 0;
++  s->ns[kind] += self;
++  ++s->calls[kind];
++  s->child = scope->child + total;
++  s->last = now;
++  if (!--s->depth) s->outer[kind] += total;
++  // The bytes of a large allocation explain a later pause in the game that fills it.
++  const bool big = (kind == WMT_STALL_API_RESOURCE || kind == WMT_STALL_API_HEAP) &&
++                   (detail & ~WMT_STALL_MAPPED) >= WMT_STALL_BIG;
++  if (__builtin_expect(total < WMT_STALL_LONG && !big, 1)) return;
++  struct wmt_stall_note n;
++  __builtin_memset(&n, 0, sizeof(n));
++  n.type = WMT_STALL_CALL;
++  n.kind = (uint8_t)kind;
++  n.thread = (uint16_t)s->id;
++  n.frame = s->frame;
++  n.begin = scope->begin;
++  n.end = now;
++  n.self = self;
++  n.detail = detail;
++  n.depth = s->depth;
++  t->send(&n, code, params);
++  if (!s->depth) s->last = wmt_stall_clock(t);
++}
++#endif
++
++#if defined(__cplusplus) && defined(_WIN64) && defined(__x86_64__)
++namespace dxmt {
++class StallScope {
++  wmt_stall_scope scope_;
++
++public:
++  unsigned kind;
++  uint64_t detail;
++  StallScope(unsigned kind, uint64_t detail = 0) : scope_(wmt_stall_enter(wmt_stalls)), kind(kind), detail(detail) {}
++  ~StallScope() { wmt_stall_leave(wmt_stalls, &scope_, kind, detail, 0, nullptr); }
++  StallScope(const StallScope &) = delete;
++  StallScope &operator=(const StallScope &) = delete;
++  uint64_t begin() const { return scope_.begin; }
++  // Zero while nothing is recorded.
++  static uint64_t now() { return wmt_stalls ? wmt_stall_clock(wmt_stalls) : 0; }
++  static uint32_t thread() {
++    const auto *s = wmt_stalls ? wmt_stall_self(wmt_stalls) : nullptr;
++    return s ? s->id : 0;
++  }
++  static void send(unsigned type, uint64_t begin, uint64_t end, uint64_t self, uint64_t detail, uint64_t extra = 0) {
++    auto *s = wmt_stalls ? wmt_stall_self(wmt_stalls) : nullptr;
++    if (!s) return;
++    wmt_stall_note n{};
++    n.type = uint8_t(type);
++    n.thread = uint16_t(s->id);
++    n.frame = s->frame;
++    n.begin = begin;
++    n.end = end;
++    n.self = self;
++    n.detail = detail;
++    n.extra = extra;
++    wmt_stalls->send(&n, 0, nullptr);
++  }
++  // DXMT's own workers are never the game.
++  static void internal() {
++    auto *s = wmt_stalls ? wmt_stall_self(wmt_stalls) : nullptr;
++    if (wmt_stalls && !s) s = wmt_stall_join(wmt_stalls);
++    if (s) s->internal = 1;
++  }
++  // Take a lock. Only a contended one is a scope, naming the thread that held it.
++  template <typename Mutex>
++  static Mutex &lock(Mutex &mutex, uint32_t &owner, unsigned kind) {
++    if (!wmt_stalls) {
++      mutex.lock();
++      return mutex;
++    }
++    if (!mutex.try_lock()) {
++      StallScope wait(kind, __atomic_load_n(&owner, __ATOMIC_RELAXED));
++      mutex.lock();
++    }
++    __atomic_store_n(&owner, thread(), __ATOMIC_RELAXED);
++    return mutex;
++  }
++};
++} // namespace dxmt
++#elif defined(__cplusplus)
++namespace dxmt {
++class StallScope {
++public:
++  unsigned kind;
++  uint64_t detail;
++  StallScope(unsigned kind, uint64_t detail = 0) : kind(kind), detail(detail) {}
++  ~StallScope() {}
++  uint64_t begin() const { return 0; }
++  static uint64_t now() { return 0; }
++  static uint32_t thread() { return 0; }
++  static void send(unsigned, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t = 0) {}
++  static void internal() {}
++  template <typename Mutex> static Mutex &lock(Mutex &mutex, uint32_t &, unsigned) {
++    mutex.lock();
++    return mutex;
++  }
++};
++} // namespace dxmt
++#endif
++// End stall record
++
+ #ifdef _WIN32
+ #define WINEMETAL_IMPORT __declspec(dllimport)
+ #else
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -9,12 +9,45 @@
+ #include "assert.h"
+ #include "string.h"
+ 
++#if defined(_WIN64) || !defined(_WIN32)
++struct wmt_stall_table *wmt_stalls;
++#ifndef _WIN32
++__thread struct wmt_stall_thread *wmt_stall_slot;
++#endif
++static const uint8_t stall_kinds[] = {
++#define K(code, kind) [code] = WMT_STALL_##kind
++    K(1, RELEASE), K(11, ENCODE), K(12, COMMIT), K(13, GPU_WAIT), K(17, ENCODE), K(18, BUFFER), K(19, STATE),
++    K(20, STATE), K(21, TEXTURE), K(22, TEXTURE), K(23, TEXTURE), K(25, LIBRARY), K(26, LIBRARY),
++    K(29, COMPUTE_PSO), K(30, ENCODE), K(31, ENCODE), K(32, ENCODE), K(33, ENCODE), K(34, RENDER_PSO),
++    K(35, RENDER_PSO), K(36, ENCODE), K(37, ENCODE), K(38, ENCODE), K(45, UPLOAD), K(47, ENCODE), K(48, ENCODE),
++    K(67, DRAWABLE), K(70, LAYER), K(71, LAYER), K(72, LAYER), K(73, LAYER), K(74, SHADER), K(76, SHADER),
++    K(81, SHADER), K(82, SHADER), K(83, SHADER), K(84, SHADER), K(85, SHADER), K(88, SHADER), K(93, LAYER),
++    K(97, LAYER), K(98, LIBRARY), K(99, LAYER), K(100, LAYER), K(101, LAYER), K(102, ENCODE), K(107, UPLOAD),
++    K(112, CACHE), K(113, CACHE), K(115, CACHE), K(116, CACHE), K(117, CACHE), K(118, CACHE), K(120, TEXTURE),
++    K(126, GPU_WAIT), K(131, RENDER_PSO), K(132, RESIDENCY), K(133, RESIDENCY), K(134, RESIDENCY),
++    K(135, RESIDENCY), K(136, RESIDENCY), K(137, RESIDENCY), K(138, HEAP), K(141, BUFFER), K(142, TEXTURE),
++    K(144, LIBRARY), K(146, STATE),
++#undef K
++};
++__attribute__((noinline)) NTSTATUS
++stall_call(unsigned code, void *params) {
++  const struct wmt_stall_scope scope = wmt_stall_enter(wmt_stalls);
++  NTSTATUS status = WINE_UNIX_CALL(code, params);
++  wmt_stall_leave(wmt_stalls, &scope, code < sizeof(stall_kinds) ? stall_kinds[code] : WMT_STALL_BRIDGE, 0, code, params);
++  return status;
++}
++#define TIMED_UNIX_CALL(code, params)                                                                                  \
++  (__builtin_expect(!wmt_stalls, 1) ? WINE_UNIX_CALL(code, params) : stall_call(code, params))
++#else
++#define TIMED_UNIX_CALL(code, params) WINE_UNIX_CALL(code, params)
++#endif
++
+ #ifdef NDEBUG
+-#define UNIX_CALL(code, params) WINE_UNIX_CALL(code, params)
++#define UNIX_CALL(code, params) TIMED_UNIX_CALL(code, params)
+ #else
+ #define UNIX_CALL(code, params)                                                                                        \
+   {                                                                                                                    \
+-    NTSTATUS status = WINE_UNIX_CALL(code, params);                                                                    \
++    NTSTATUS status = TIMED_UNIX_CALL(code, params);                                                                   \
+     assert(!status && "unix call failed");                                                                             \
+   }
+ #endif
+@@ -1177,6 +1210,36 @@ MTLCommandBuffer_property(obj_handle_t cmdbuf, enum WMTCommandBufferProperty pro
+   return params.ret;
+ }
+ 
++
++#if defined(_WIN64) || !defined(_WIN32)
++static void
++stall_send(struct wmt_stall_note *note, unsigned code, const void *params) {
++  if (code) note->extra = code;
++  struct unixcall_generic_obj_uint64_uint64_ret call = {PtrToUInt64(note), WMT_STALL_NOTE_V1, PtrToUInt64(params)};
++  (void)WINE_UNIX_CALL(WMTCommandBufferPropertyCall, &call);
++}
++// Once, before any other thread can call this module.
++void
++stall_open(uint32_t (*allocate)(void), int (*keep)(uint32_t, void *)) {
++  struct unixcall_generic_obj_uint64_uint64_ret call = {0, WMT_STALL_OPEN_V1, 0};
++  if (WINE_UNIX_CALL(WMTCommandBufferPropertyCall, &call) || !call.ret) return;
++  struct wmt_stall_table *t = (struct wmt_stall_table *)(uintptr_t)call.ret;
++  t->tls = allocate ? allocate() : 0;
++  t->send = stall_send;
++  t->keep = keep;
++  if (t->tls < 64 + 1024) {
++    wmt_stalls = t;
++    return;
++  }
++  struct wmt_stall_note end = {.type = WMT_STALL_END};
++  stall_send(&end, 0, 0);
++}
++WINEMETAL_API struct wmt_stall_table *
++WMTStallTableV1(void) {
++  return wmt_stalls;
++}
++#endif
++
+ WINEMETAL_API uint32_t
+ MTLCommandBuffer_tryPresentDirectV1(obj_handle_t cmdbuf, obj_handle_t drawable) {
+   if (cmdbuf <= 1 || drawable <= 1)

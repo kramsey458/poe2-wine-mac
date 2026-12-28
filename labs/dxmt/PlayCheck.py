@@ -153,14 +153,14 @@ class Recipe(unittest.TestCase):
                     play.environment(Path("trial"), "tester", grid, game=True, hitches="all")
 
     def test_pass_capture_is_opt_in_and_shares_every_ticket(self):
-        keys, path = ("DXMT_LAB_HITCHES", "DXMT_LAB_PASSES"), Path("/trial/Logs/Passes-1.bin")
+        keys, path = ("DXMT_LAB_HITCHES", "DXMT_LAB_PASSES", "DXMT_LAB_STALLS"), Path("/trial/Logs/Passes-1.bin")
         with patch.dict(os.environ, dict.fromkeys((*keys, "DXMT_LAB_PASSES_RULE"), "1")):
             for grid in (True, False):
                 base = play.environment(Path("trial"), "tester", grid, game=True)
                 self.assertFalse({*keys, "DXMT_LAB_PASSES_RULE"} & base.keys())
                 for hitches in (True, False):
                     traced = play.environment(Path("trial"), "tester", grid, game=True, hitches=hitches, passes=path)
-                    self.assertEqual([traced.pop(k) for k in keys], ["all", str(path)])
+                    self.assertEqual([traced.pop(k) for k in keys], ["all", str(path), "/trial/Logs/Stalls-1.bin"])
                     self.assertEqual(traced, base)
                 for options in (dict(passes=path), dict(game=True, passes=True), dict(game=True, passes=Path("near"))):
                     with self.assertRaises(ValueError):
@@ -284,7 +284,8 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch", "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h"} <= names)
+                         "52-heap-payloads.patch", "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
+                         "61-stall-causes.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

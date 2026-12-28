@@ -359,3 +359,27 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 - When two stages run at the same moment, the reader gives each half of that moment. Row totals therefore match the GPU time. How a shared moment is divided is an assumption.
 - Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
 - The numbers describe the presenting queue. Work on other queues has its own total.
+
+## Freeze causes
+
+`python3 -IB labs/dxmt/tests/check61_wine.py` causes 17 known situations in a DX12 window, such as a pipeline on the presenting thread, a pipeline another thread needs first, a burst nobody waits for, a sleep, a full submission queue and a slow GPU frame. `check` compares each with the cause that `freezes.py` names. `bench` measures the cost against no recording and against frame intervals alone. The reader has its own CPU-only tests in `python3 -IB labs/dxmt/StallCheck.py`. See [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
+
+### How a cause is named
+
+A gap is followed along the thread that presents, from one present to the next. The word before the cause says how strong the evidence is.
+
+| Word | Meaning |
+| --- | --- |
+| **same_thread** | The presenting thread was inside that renderer call. The frame had to wait. |
+| **via_list**, **via_pipeline** | The frame used a command list or pipeline that another thread finished after the pause began. |
+| **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
+| **gpu_wait** | The presenting thread slept until GPU work finished. |
+| **outside** | The presenting thread made no renderer call. The game computed, waited, loaded or filled fresh memory. A renderer patch cannot shorten this. |
+| **gpu**, **display** | The present was on time. The GPU or the display took longer. |
+| **none:unexplained** | The record does not explain it. |
+
+Work on another thread without such a link is listed as **overlap only**. It is never called a cause. A cause is named only if it covers at least half of the extra time, and whatever is left is printed as unexplained.
+
+The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
+
+Outside the launchers, set `DXMT_LAB_STALLS` to the absolute path of a new file and `DXMT_LAB_HITCHES=all`.

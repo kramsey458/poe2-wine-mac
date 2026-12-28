@@ -23,7 +23,7 @@ STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
 TEXTURES = ("off", "verify", "reuse")
 STORES = ("off", "verify", "reuse")
-PATHS = ("DXMT_LAB_PASSES", "DXMT_LAB_STAGE_STORE_PATH")
+PATHS = ("DXMT_LAB_PASSES", "DXMT_LAB_STALLS", "DXMT_LAB_STAGE_STORE_PATH")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
@@ -262,7 +262,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_HITCHES"] = "1"
         if passes:
             # Every displayed frame and its passes share one present ticket.
-            env.update(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES=str(passes))
+            env.update(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES=str(passes),
+                       DXMT_LAB_STALLS=str(stall_file(passes)))
         if scaled:
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
@@ -403,6 +404,11 @@ def capture_file(root):
     return path
 
 
+def stall_file(passes):
+    """What each long gap waited for, next to the passes of the same launch."""
+    return passes.with_name("Stalls-" + passes.name.removeprefix("Passes-"))
+
+
 def launch(args, account):
     root = probe.local(args.profile)
     with locked(root):
@@ -465,6 +471,8 @@ def launch(args, account):
             files = sorted(p for p in passes.parent.glob(passes.name + "*") if p.is_file())
             for path in files or ["was not written. See Logs/Game.log."]:
                 print("Pass capture", path)
+            for path in sorted(p for p in passes.parent.glob(stall_file(passes).name + "*") if p.is_file()):
+                print("Stall record", path)
             print("Recorded with", run, flush=True)
         if stage_store != "off":
             distrusted(root)
@@ -498,7 +506,7 @@ def main():
             p.add_argument("--hitches", action="store_true",
                            help="Record sparse frame timing counters in the private game log")
             p.add_argument("--passes", action="store_true",
-                           help="Record every frame interval and sampled GPU pass costs for this launch")
+                           help="Record every frame interval, sampled GPU pass costs and the cause of long gaps for this launch")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
                            help="Optional grid 76 picture filter")
             p.add_argument("--shaders", choices=SHADERS, default="off",

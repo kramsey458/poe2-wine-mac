@@ -49,6 +49,12 @@ python3 -IB labs/dxmt/session.py report
 
 This reads the newest recording. Add a name such as `warm-up` to read another one. If you noted the time, add `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`.
 
+## Name the cause of a freeze
+
+A recording made with `--option stalls` has a second file. `report` reads both and lists the longest gaps with what each one waited for, using [patch 61](patches/61-stall-causes.patch).
+
+A cause is named only if it covers at least half of the extra time. Everything else stays **unexplained**. **outside DXMT** means that the game itself computed, waited or loaded, so a renderer patch cannot shorten that gap. Work on another thread that the frame did not need is listed as **overlap only**. [What each word means](RUN.md#how-a-cause-is-named).
+
 ## Delete the copy
 
 ```sh
