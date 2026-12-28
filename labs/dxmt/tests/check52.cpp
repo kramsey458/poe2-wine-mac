@@ -195,8 +195,9 @@ struct Expected {
     }
     Expected copied(const Heap &dest) const {
         auto e = *this;
-        if (dest.zero_address_ && (kind == Kind::Null || kind == Kind::SRVBuffer))
-            e.gpu[3] = dest.zero_address_;
+        const bool near = UseNearZeroReads();
+        if (dest.zero_address_ && (kind == Kind::Null || (kind == Kind::SRVBuffer && !(near && gpu[0]))))
+            e.gpu[near ? 2 : 3] = dest.zero_address_;
         return e;
     }
 };
@@ -214,10 +215,12 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
     e.gpu = bytes(h, i);
     auto &v = e.gpu;
     const bool near = UseNearZeroReads();
+    // Near reads of a null view start at the third word.
+    const Words null = near ? Words{0, 0, h.zero_address_, 0} : Words{0, 0, 0, h.zero_address_};
     switch (op) {
     case 0:
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
-        v = {0, 0, 0, h.zero_address_};
+        v = null;
         break;
     case 1:
         assert(h.AddUnorderedAccessView(i, &nullU) == S_OK);
@@ -262,7 +265,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             assert(h.AddShaderResourceView(i, &o.raw, slice) == S_OK);
             e.kind = Kind::SRVBuffer;
             v[3] = h.zero_address_;
-            if (near) v[2] = (o.raw.zeros - o.raw.address) / 4 - n;
+            if (near) v[2] = o.raw.address + 4 * n, v[3] = (o.raw.zeros - o.raw.address) / 4 - n;
         } else {
             assert(h.AddUnorderedAccessView(i, &o.raw, slice, op == 10 ? &o.counter : nullptr, 16) == S_OK);
             e.kind = Kind::UAVBuffer;
@@ -278,12 +281,12 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         nullS.Format = op == 12 ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
         nullS.Buffer.Flags = op == 12 ? 0 : D3D12_BUFFER_SRV_FLAG_RAW;
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
-        v = {0, 0, 0, h.zero_address_};
+        v = null;
         break;
     case 14: {
         nullS.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
-        v = {0, 0, 0, h.zero_address_};
+        v = null;
         break;
     }
     case 15: {
@@ -294,7 +297,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         assert(h.AddShaderResourceView(i, &o.raw, s) == S_OK);
         assert(!near || !s.byteLength || reported > before);
         e.kind = Kind::SRVBuffer;
-        if (near) v = {0, 0, 0, h.zero_address_};
+        if (near) v = null;
         else v[0] = o.raw.address + s.byteOffset, v[1] = s.byteLength, v[3] = h.zero_address_;
         break;
     }

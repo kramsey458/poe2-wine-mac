@@ -42,10 +42,10 @@ static int verifyEdges(NSString *name) {
   unsigned checked = 0;
   for (unsigned mode : {0, 1}) {
     for (unsigned phase : {0, 5, 10, 15}) {
-      Root root{{}, {}, srvs.gpuAddress, samps.gpuAddress, params.gpuAddress};
+      Root root{{}, {}, srvs[0].gpuAddress, samps.gpuAddress, params.gpuAddress};
       memcpy(root.grid, &phase, sizeof(phase));
       float args[4] = {width, height, float(mode), 0};
-      id<MTLResource> inputs[] = {srvs, samps, params, samples[0]};
+      id<MTLResource> inputs[] = {srvs[0], samps, params, samples[0]};
       for (int k : {0, 1}) {
         auto cb = [q commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:pass];

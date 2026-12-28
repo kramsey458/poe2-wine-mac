@@ -86,26 +86,35 @@
  struct SM50_SHADER_COMMON_DATA {
 --- a/src/airconv/dxbc_binding_rootsig.cpp
 +++ b/src/airconv/dxbc_binding_rootsig.cpp
-@@ -281,7 +281,7 @@
+@@ -281,17 +281,25 @@ public:
          Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset
      );
  
 -    llvm::Value *zero = nullptr;
-+    llvm::Value *zero = nullptr, *near = nullptr;
++    llvm::Value *zero = nullptr, *base = nullptr, *near = nullptr;
      if (Builder.hasSRVZeroRow() && SRV.structure_stride) {
-       // The fourth word is populated only by the matching D3D12 heap.
+-      // The fourth word is populated only by the matching D3D12 heap.
++      // The last two words are populated only by the matching D3D12 heap.
        auto &b = Builder.builder;
-@@ -290,8 +290,12 @@
-       auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), b.getInt64Ty(), type});
-       auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
-       zero = b.CreateLoad(type, b.CreateGEP(entry, table, {slot, Builder.getInt(3)}));
-+      if (Builder.hasSRVNearZero())
-+        near = b.CreateTrunc(
-+            b.CreateLoad(b.getInt64Ty(), b.CreateGEP(entry, table, {slot, Builder.getInt(2)})), Builder.getIntTy()
-+        );
+       auto *slot = b.CreateAdd(b.CreateSub(Index, Builder.getInt(SRV.range.lower_bound)), Builder.getInt(DescriptorOffset));
+       auto *type = Builder.getIntTy()->getPointerTo(1);
+-      auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), b.getInt64Ty(), type});
+-      auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
+-      zero = b.CreateLoad(type, b.CreateGEP(entry, table, {slot, Builder.getInt(3)}));
++      auto word = [&](unsigned i, llvm::Type *third, llvm::Type *fourth) {
++        auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), third, fourth});
++        auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
++        return b.CreateLoad(entry->getElementType(i), b.CreateGEP(entry, table, {slot, Builder.getInt(i)}));
++      };
++      if (!Builder.hasSRVNearZero()) {
++        zero = word(3, b.getInt64Ty(), type);
++      } else if (SRV.structure_stride <= 2048) {
++        base = word(2, type, b.getInt64Ty());
++        near = b.CreateTrunc(word(3, type, b.getInt64Ty()), Builder.getIntTy());
++      }
      }
 -    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero};
-+    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero, near};
++    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero, base, near};
    }
  
    virtual llvm::Optional<BufferDescriptor>
@@ -250,11 +259,14 @@
  
 --- a/src/airconv/nt/dxbc_binding_map.hpp
 +++ b/src/airconv/nt/dxbc_binding_map.hpp
-@@ -33,6 +33,8 @@
+@@ -33,6 +33,11 @@ struct BufferDescriptor {
    uint32_t StructureStride;
    bool GlobalCoherent;
    llvm::Value *ZeroRow = nullptr;
-+  // Words from Pointer to 2048 zero bytes behind the same resource.
++  // Pointer again, or zeros in the descriptor heap if the view is null. Writes
++  // that miss their view go to the null address, so never read zeros there.
++  llvm::Value *NearBase = nullptr;
++  // Words from NearBase to 2048 zero bytes, usually behind the same resource.
 +  llvm::Value *NearZero = nullptr;
  };
  
@@ -291,7 +303,7 @@
  #include "../dxbc_converter.hpp"
  #include "dxil_constants.hpp"
  
-@@ -135,6 +136,9 @@
+@@ -135,6 +136,9 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
      std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
    if (read_records_ && group_log && group_log[0] == '1' && !group_log[1])
      std::fprintf(stderr, "LABRECORD %u\n", read_records_);
@@ -301,7 +313,7 @@
    return block_map_[&entry.function->getEntryBlock()];
  }
  
-@@ -1180,6 +1184,20 @@
+@@ -1180,6 +1184,20 @@ Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Va
    );
  }
  
@@ -322,24 +334,34 @@
  llvm::Expected<llvm::Value *>
  Converter::EmitBufferStore(CallInst &Call) {
    auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
-@@ -1323,7 +1341,15 @@
+@@ -1309,7 +1327,8 @@ Converter::EmitBufferLoad(CallInst &Call) {
+ 
+   Value *Words = Constant::getNullValue(FixedVectorType::get(ir.getInt32Ty(), 4));
+   unsigned field = 0, mask = 0;
+-  if (Handle->resource_class == ResourceClass::SRV && Buffer->ZeroRow && Buffer->Metadata && !Buffer->GlobalCoherent)
++  if (Handle->resource_class == ResourceClass::SRV && (Buffer->ZeroRow || Buffer->NearZero) && Buffer->Metadata &&
++      !Buffer->GlobalCoherent)
+     mask = structuredReadMask(Call, Buffer->StructureStride, field);
+   if (mask) {
+     // Compare the element index before byte multiplication can wrap. Even
+@@ -1323,7 +1342,15 @@ Converter::EmitBufferLoad(CallInst &Call) {
      unsigned within = (field % 8) + span <= 8 ? field % 8 : 0;
      auto *start = ir.CreateMul(*Index, ir.getInt32(Buffer->StructureStride / 4));
      Value *ptr = nullptr;
 -    if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
-+    if (Buffer->NearZero && Buffer->StructureStride <= 2048) {
++    if (Buffer->NearZero) {
 +      // Zeros at a known distance behind this resource let an invalid index
 +      // pick another index instead of another pointer. The base then stays
 +      // the same for every pixel that uses this descriptor.
 +      auto *index = ir.CreateSelect(ir.CreateICmpULT(*Index, length), start, Buffer->NearZero);
-+      ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->NearBase, {ir.CreateZExt(index, ir.getInt64Ty())});
 +      within = field;
 +      ++near_records_;
 +    } else if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
        // These heaps end in 2048 zero bytes, the largest legal D3D12 stride.
        // Every field of a longer record can then share one check. Choose the
        // base and the first word apart so the reads keep a 32-bit index.
-@@ -1349,6 +1375,17 @@
+@@ -1349,6 +1376,17 @@ Converter::EmitBufferLoad(CallInst &Call) {
        ++read_triples_;
      else if (mask == 15)
        ++read_quads_;
@@ -350,14 +372,14 @@
 +    for (unsigned i = 0; i < 4; i++) {
 +      auto *word = ir.CreateAdd(Base, ir.getInt32(i));
 +      auto *index = ir.CreateSelect(ir.CreateICmpULT(word, length), word, Buffer->NearZero);
-+      auto *p = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      auto *p = ir.CreateGEP(ir.getInt32Ty(), Buffer->NearBase, {ir.CreateZExt(index, ir.getInt64Ty())});
 +      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(i));
 +    }
 +    ++near_words_;
    } else {
      for (unsigned i = 0; i < 4; i++) {
        auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
-@@ -1598,9 +1635,11 @@
+@@ -1598,9 +1636,11 @@ Converter::EmitRawBufferStore(CallInst &Call) {
    bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
    auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
    auto *TyElement = (*Component0)->getType();
@@ -370,7 +392,7 @@
        ),
        TyElement->getPointerTo(BufferAddrSpace)
    );
-@@ -1611,7 +1650,7 @@
+@@ -1611,7 +1651,7 @@ Converter::EmitRawBufferStore(CallInst &Call) {
      auto Component = Get(Call.getArgOperand(4 + i));
      if (!Component)
        return Component.takeError();
@@ -379,7 +401,7 @@
      if (Coherent)
        air.CreateDeviceCoherentStore(*Component, Ptr);
      else
-@@ -1637,6 +1676,9 @@
+@@ -1637,6 +1677,9 @@ Converter::EmitRawBufferLoad(CallInst &Call) {
    if (!Mask)
      return unsupported("dxil: non-constant rawBufferLoad mask");
  
@@ -389,7 +411,7 @@
    Value *ByteOffset = *Index;
    if (Buffer->StructureStride != 0) {
      auto ElementOffset = Get(Call.getArgOperand(3));
-@@ -2488,7 +2530,8 @@
+@@ -2488,7 +2531,8 @@ Converter::EmitAtomicRMW(const CallInst &Call) {
        ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
      }
      auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
@@ -399,7 +421,7 @@
      auto Value = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
      if (!Value)
        return unsupported("dxil: atomic operation failed");
-@@ -2553,7 +2596,8 @@
+@@ -2553,7 +2597,8 @@ Converter::EmitAtomicCmpXchg(const CallInst &Call) {
        ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
      }
      auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
@@ -463,7 +485,7 @@
      return S_OK;
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -134,7 +134,7 @@
+@@ -134,7 +134,7 @@ public:
  
      if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
        const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
@@ -472,28 +494,56 @@
        const auto tail = UseGroupedBufferReads() ? rows * sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
        buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
  
-@@ -344,6 +344,21 @@
+@@ -344,6 +344,25 @@ public:
          gpu_storage.SRVBuffer.metadata = 0;
        }
        gpu_storage.SRVBuffer.padding = zero_address_;
 +      if (UseNearZeroReads()) {
-+        // The distance is relative to the view, so a copy stays valid.
++        // Near reads start at the third word. For a live view that is its own
++        // pointer. The distance is relative to it, so a copy stays valid.
++        // With the two words swapped, Metal rounded a few pixels differently.
 +        const bool empty = !Buffer || !Slice.byteLength;
 +        std::optional<uint32_t> words;
 +        if (!empty)
 +          words = NearZeroWords(gpu_storage.SRVBuffer.pointer, Buffer->current()->zeroAddress());
 +        if (words) {
-+          gpu_storage.SRVBuffer.counter_pointer = *words;
++          gpu_storage.SRVBuffer.counter_pointer = gpu_storage.SRVBuffer.pointer;
++          gpu_storage.SRVBuffer.padding = *words;
 +        } else {
 +          if (!empty)
 +            ERR("D3D12DescriptorHeap: buffer view at ", Slice.byteOffset, " reads as zero");
-+          // Like a null view. Its near reads stay within the first 2 KiB.
-+          gpu_storage.SRVBuffer = {0, 0, 0, zero_address_};
++          // Like a null view. Its near reads get the zeros of this heap. The
++          // pointer stays null for all other reads.
++          gpu_storage.SRVBuffer = {0, 0, zero_address_, 0};
 +        }
 +      }
      }
      publish(Index, Type::SRVBuffer);
      return S_OK;
+@@ -360,7 +379,8 @@ public:
+      */
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+-      gpu_storage.ZeroFilled = {0, 0, 0, zero_address_};
++      gpu_storage.ZeroFilled = {};
++      gpu_storage.ZeroFilled[UseNearZeroReads() ? 2 : 3] = zero_address_;
+     }
+     publish(Index, Type::Null);
+     return S_OK;
+@@ -400,10 +420,9 @@ public:
+       // A staging heap has no GPU address and a source heap can be
+       // released immediately. Resolve the guard in the destination.
+       if (dst->zero_address_) {
+-        if (kind == Type::SRVBuffer)
+-          entry.SRVBuffer.padding = dst->zero_address_;
+-        else if (kind == Type::Null)
+-          entry.ZeroFilled[3] = dst->zero_address_;
++        const bool live = UseNearZeroReads() && entry.SRVBuffer.pointer;
++        if (kind == Type::Null || (kind == Type::SRVBuffer && !live))
++          entry.ZeroFilled[UseNearZeroReads() ? 2 : 3] = dst->zero_address_;
+       }
+       dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
+       dst->publish(DescriptorTo + i, kind, identity);
 --- a/src/d3d12/d3d12_descriptor_heap.hpp
 +++ b/src/d3d12/d3d12_descriptor_heap.hpp
 @@ -22,6 +22,7 @@

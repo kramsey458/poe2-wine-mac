@@ -236,10 +236,12 @@ geometry shaders in shader model 5 and 6.2. Each of the 234 writer runs must
 fill its own view, change nothing else in the buffer and leave the zeros
 intact. The 22 reader runs load past a live view and from null views with
 nonzero memory around them. The driver does not check the loads of shader model
-6.2, so past the end of a live view those are not judged. The case also writes
-a little too much into two mapped buffers and requires a logged refusal of a 16
-GiB buffer. Wine's HLSL compiler has no atomics on raw buffers, so shader model
-5 uses structured ones.
+6.2, so past the end of a live view those are not judged. In another 72 runs a
+compute queue drops stores and atomics while a pixel shader reads null, empty
+and live views, written in place or copied from heaps that are gone by then.
+The case also writes a little too much into two mapped buffers and requires a
+logged refusal of a 16 GiB buffer. Wine's HLSL compiler has no atomics on raw
+buffers, so shader model 5 uses structured ones.
 
 `--case near-store` needs patch 59. It runs the `near` program with grouped
 reads, with `DXMT_LAB_RECORDS` and with `DXMT_LAB_NEAR_ZERO`, and gives all

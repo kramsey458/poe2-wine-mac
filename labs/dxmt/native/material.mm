@@ -15,11 +15,11 @@ static id<MTLDevice> gpu;
 static id<MTLCommandQueue> q;
 static id<MTLFunction> vertex;
 static id<MTLTexture> outRT[2], samples[3];
-static id<MTLBuffer> coeff, rows, params, srvs, samps;
+static id<MTLBuffer> coeff, rows, params, srvs[2], samps; // The second table is for near zeros.
 static id<MTLSamplerState> linearRepeat;
 static const MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
 struct Record {
-  uint64_t ptr, len, near, zero;
+  uint64_t ptr, len, third, fourth;
 };
 constexpr size_t zeroBytes = 2048, poisonBytes = 64;
 // Structured data as the driver allocates it, with zeros for one record of the
@@ -34,11 +34,14 @@ static id<MTLBuffer> padded(const void *data, size_t length) {
   return b;
 }
 static Record structured(id<MTLBuffer> b, size_t offset, size_t length) {
-  return {b.gpuAddress + offset, length, (b.length - zeroBytes - poisonBytes - offset) / 4, 0};
+  return {b.gpuAddress + offset, length, 0, (b.length - zeroBytes - poisonBytes - offset) / 4};
 }
 // Zeros for one record of the largest legal stride follow the table. Poison
-// after them exposes a read that runs past the end.
-template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N]) {
+// after them exposes a read that runs past the end. As in the driver, the
+// fourth word leads to them. For near zeros it is the distance to those behind
+// the buffer, from the start in the third word. That is the pointer again, or
+// for a null view the zeros after the table.
+template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N], bool near = false) {
   auto buf = [gpu newBufferWithLength:sizeof(table) + zeroBytes + poisonBytes options:MTLResourceStorageModeShared];
   if (!buf || !buf.gpuAddress)
     return nil;
@@ -47,7 +50,10 @@ template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N]) {
   memset(dest + N, 0, zeroBytes);
   memset((char *)(dest + N) + zeroBytes, 0xab, poisonBytes);
   for (unsigned k = 0; k < N; k++)
-    dest[k].zero = buf.gpuAddress + sizeof(table);
+    if (near)
+      dest[k].third = table[k].fourth ? table[k].ptr : buf.gpuAddress + sizeof(table);
+    else
+      dest[k].fourth = buf.gpuAddress + sizeof(table);
   return buf;
 }
 struct Root {
@@ -214,10 +220,11 @@ static void setup() {
   params = populate(128 * 4);
   records[3] = structured(coeff, 0, 1024 * 4 * 4);
   records[4] = structured(rows, 0, 1024 * 3 * 4);
-  srvs = makeTable(records);
-  check(srvs && samps, "descriptor tables");
+  for (int i = 0; i < 2; i++)
+    srvs[i] = makeTable(records, i);
+  check(srvs[0] && srvs[1] && samps, "descriptor tables");
 }
-static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3) {
+static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3, bool near = false) {
   @autoreleasepool {
     auto cb = [q commandBuffer];
     auto desc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -233,11 +240,11 @@ static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigne
     float rate = mode == 2 ? .18f : 1.f;
     Root root{{rate / W, rate / H, th[0], .5f},
               {seed, 11u, 0, 0},
-              srvs.gpuAddress,
+              srvs[near].gpuAddress,
               samps.gpuAddress,
               params.gpuAddress};
     memcpy(root.mode + 2, th + 1, 8);
-    id<MTLResource> inputs[] = {srvs, samps, coeff, rows, params, samples[0], samples[1], samples[2]};
+    id<MTLResource> inputs[] = {srvs[near], samps, coeff, rows, params, samples[0], samples[1], samples[2]};
     for (int i = 0; i < steps; i++) {
       auto enc = [cb renderCommandEncoderWithDescriptor:desc];
       [enc setRenderPipelineState:p];
@@ -350,7 +357,7 @@ int main(int argc, char **argv) {
                [name isEqualToString:@"loop-varying"] ? i : fixed ? 12 : seed + start);
       for (int m = 0; m < 3; m++)
         for (int r : {0, 1}) {
-          measure(p[r], m, 1, seed);
+          measure(p[r], m, 1, seed, near && r);
           errors += compare(m, r);
         }
     }
@@ -365,7 +372,7 @@ int main(int argc, char **argv) {
         double interval = 0;
         for (int k : {0, 1, 1, 0}) {
           int v = k ^ (rep & 1);
-          auto us = measure(p[v], m, 3);
+          auto us = measure(p[v], m, 3, 3, near && v);
           if (rep >= 0)
             data[v].push_back(us);
           interval += (v ? -1 : 1) * us * .5;

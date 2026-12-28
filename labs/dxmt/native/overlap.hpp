@@ -14,7 +14,7 @@ struct Overlap {
   // one to three pixels. Every layer uses its own instances.
   static constexpr unsigned counts[] = {1, 160, 6000, 20000}, maxLayers = 16;
   id<MTLTexture> color[2], depth, copy;
-  id<MTLBuffer> table, samplers, view, quads[4], hits;
+  id<MTLBuffer> table[2], samplers, view, quads[4], hits;
   id<MTLDepthStencilState> test;
   id<MTLFunction> sprite;
   NSMutableArray<id<MTLResource>> *inputs = [NSMutableArray new];
@@ -225,9 +225,11 @@ struct Overlap {
     views[9] = records(surfaces.data(), surfaces.size() * 4);
     for (int i = 0; i < 16; i++)
       views[10 + i].ptr = images[1 + i % 3].gpuResourceID._impl;
-    table = makeTable(views);
-    check(table != nil, "overlap table");
-    [inputs addObject:table];
+    for (int i = 0; i < 2; i++) {
+      table[i] = makeTable(views, i);
+      check(table[i] != nil, "overlap table");
+      [inputs addObject:table[i]];
+    }
     hits = [gpu newBufferWithLength:8 options:MTLResourceStorageModeShared];
   }
 
@@ -252,7 +254,7 @@ struct Overlap {
   }
 
   // Milliseconds of one command buffer. Optionally count surviving samples.
-  double draw(id<MTLRenderPipelineState> p, int mode, int layers, float cutoff, uint64_t *kept = nullptr) {
+  double draw(id<MTLRenderPipelineState> p, int mode, int layers, float cutoff, uint64_t *kept = nullptr, bool near = false) {
     @autoreleasepool {
       auto pass = [MTLRenderPassDescriptor new];
       for (int i = 0; i < 2; i++) {
@@ -277,7 +279,7 @@ struct Overlap {
       for (id<MTLResource> r in inputs)
         all.push_back(r);
       [e useResources:all.data() count:all.size() usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-      const Root root{{cutoff, 2.f, .02f, 1.5f}, {16, 0, 0, 0}, table.gpuAddress, samplers.gpuAddress, view.gpuAddress};
+      const Root root{{cutoff, 2.f, .02f, 1.5f}, {16, 0, 0, 0}, table[near].gpuAddress, samplers.gpuAddress, view.gpuAddress};
       [e setFragmentBytes:&root length:sizeof root atIndex:0];
       [e setVertexBuffer:quads[mode] offset:0 atIndex:0];
       for (int l = 0; l < layers; l++)
@@ -342,7 +344,7 @@ static int verifyOverlap(NSString *name, bool timed) {
         scene.draw(p[0], mode, layers, cutoff, &kept);
         auto a = scene.pixels();
         for (int k = 1; k < arms; k++) {
-          scene.draw(p[k], mode, layers, cutoff);
+          scene.draw(p[k], mode, layers, cutoff, nullptr, k == 2);
           auto b = scene.pixels();
           for (size_t i = 0; i < a.size(); i++)
             differs[k] += a[i] != b[i];
@@ -368,7 +370,7 @@ static int verifyOverlap(NSString *name, bool timed) {
       double t[arms + 1]{};
       for (int i = 0; i < 2 * (arms + 1); i++) {
         const int k = i <= arms ? i : 2 * arms + 1 - i;
-        t[k] += .5 * scene.draw(p[k % arms], mode, layers, cutoff);
+        t[k] += .5 * scene.draw(p[k % arms], mode, layers, cutoff, nullptr, k == 2);
       }
       if (block < 0)
         continue;

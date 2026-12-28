@@ -45,16 +45,13 @@ static int verifyRows(NSString *shader) {
             if (lengths[k])
               records[k] = structured(data, 4ull * skip * rowWords[k], 4ull * lengths[k] * rowWords[k]);
           }
-          // An empty view has no data. Near zeros need a base for it.
           id<MTLBuffer> heaps[3];
           for (int k = 0; k < 3; k++) {
-            heaps[k] = makeTable(records);
+            heaps[k] = makeTable(records, k);
             check(heaps[k] != nil, "record table");
-            for (unsigned j = 0; k && j < 4; j++)
-              if (auto &r = ((Record *)heaps[k].contents)[j]; !r.len)
-                r.ptr = r.zero;
-              else if (k == 2)
-                r.near = (far.gpuAddress + skipped - r.ptr) / 4;
+            for (unsigned j = 0; k == 2 && j < 4; j++)
+              if (auto &r = ((Record *)heaps[k].contents)[j]; r.len)
+                r.fourth = (far.gpuAddress + skipped - r.third) / 4;
           }
           const uint32_t n = len + (shape == 2 ? 4 : 0);
           struct {

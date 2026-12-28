@@ -302,9 +302,11 @@ Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material
 
 Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off, and the Finder launcher does not set it. It takes the place of `DXMT_LAB_RECORDS`.
 
-D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the unused third word of the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
+D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
 
-The zeros are outside the resource. A committed buffer gets a longer allocation, with the zeros in its last 2,048 bytes. A 256-byte buffer then takes 2,304 bytes, one of 16 KiB takes 32 KiB and one of 64 KiB takes 80 KiB. A heap that accepts buffers gets one extra 16 KiB page, which no resource can be placed on. `GetDesc`, views, copies and clears keep the requested size. Creation fails with a message in the log if the zeros cannot be allocated, or if a buffer or heap reaches 16 GiB, the range of the 32-bit index. A view that is empty or misaligned, or that starts past the zeros, becomes a null view. The last two are logged. A null view has a null pointer, as it does without the switch.
+The zeros are outside the resource. A committed buffer gets a longer allocation, with the zeros in its last 2,048 bytes. A 256-byte buffer then takes 2,304 bytes, one of 16 KiB takes 32 KiB and one of 64 KiB takes 80 KiB. A heap that accepts buffers gets one extra 16 KiB page, which no resource can be placed on. `GetDesc`, views, copies and clears keep the requested size. Creation fails with a message in the log if the zeros cannot be allocated, or if a buffer or heap reaches 16 GiB, the range of the 32-bit index. A view that is empty or misaligned, or that starts past the zeros, becomes a null view. The last two are logged.
+
+The driver sends every store that misses its view to the null address, so a read there can return what another queue has just dropped. With the switch, reads start from the third word of the view instead of the first. A live view has its own pointer there too. A null view has the address of 2,048 zero bytes at the end of its descriptor heap, which nothing writes to. The driver sets that address again when it copies the view to another heap. The first word of a null view stays null, as it does without the switch, so nothing changes for null textures and raw loads. Other stages, byte-address buffers and raw loads still read null views at the null address, with and without the switch. So do pixel shaders without the switch if the offset of the field is known only at run time.
 
 The switch also adds bounds checks. D3D12 drops a write or an atomic past the end of a view in a descriptor table. The original translator checks shader model 5 stores, but not atomics of either shader format or the raw stores that shader model 6.2 and later uses for structured buffers too. Without a check, a valid program could overwrite the zeros. With the switch on, atomics and raw stores are checked in pixel, vertex, geometry and compute shaders, and their byte offsets of 2 GiB or more no longer count as negative. Reads change only in pixel shaders.
 
@@ -318,13 +320,13 @@ On one M5 Pro, three runs of 20 paired blocks gave these median GPU savings per 
 
 | Fixture | Layers | Normal math | Strict math |
 | --- | ---: | ---: | ---: |
-| `overlap`, full screen | 16 | 0.681 of 7.672 ms | 0.720 of 8.547 ms |
-| `overlap`, sprites | 16 | 0.886 of 11.136 ms | 1.104 of 12.563 ms |
-| `overlap`, small triangles | 16 | 0.239 of 3.453 ms | 0.274 of 3.763 ms |
-| `forward`, full screen | 4 | 0.238 of 4.251 ms | 0.247 of 6.328 ms |
-| `forward`, sprites | 4 | 0.291 of 5.857 ms | 0.276 of 8.748 ms |
-| `forward-dynamic`, full screen | 4 | 0.321 of 4.420 ms | not measured |
-| `forward-dynamic`, sprites | 4 | 0.444 of 6.090 ms | not measured |
+| `overlap`, full screen | 16 | 0.612 of 7.464 ms | 0.698 of 8.346 ms |
+| `overlap`, sprites | 16 | 0.803 of 10.665 ms | 0.941 of 11.877 ms |
+| `overlap`, small triangles | 16 | 0.239 of 3.393 ms | 0.273 of 3.738 ms |
+| `forward`, full screen | 4 | 0.223 of 4.181 ms | 0.222 of 6.220 ms |
+| `forward`, sprites | 4 | 0.298 of 5.668 ms | 0.290 of 8.511 ms |
+| `forward-dynamic`, full screen | 4 | 0.311 of 4.354 ms | not measured |
+| `forward-dynamic`, sprites | 4 | 0.418 of 5.933 ms | not measured |
 
 `overlap` sprites at a 60% cutoff saved under 1%. The material with 48-byte records saved 0.177 of 5.139 ms at full coverage. The materials with shorter records (`near-short`, `near-loop`) did not change measurably. These are synthetic GPU timings and do not predict a frame rate.
 
