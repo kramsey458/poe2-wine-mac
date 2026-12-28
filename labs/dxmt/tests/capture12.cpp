@@ -171,15 +171,17 @@ struct App {
     D3D12_COMMAND_QUEUE_DESC q{};
     OK(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)));
     OK(device->CreateCommandQueue(&q, IID_PPV_ARGS(&side)));
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = Width; desc.Height = Height; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.BufferCount = Slots; desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.Scaling = DXGI_SCALING_STRETCH; desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    ComPtr<IDXGISwapChain1> chain;
-    OK(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &chain));
-    OK(chain.As(&swap));
+    if (window) {
+      DXGI_SWAP_CHAIN_DESC1 desc{};
+      desc.Width = Width; desc.Height = Height; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.BufferCount = Slots; desc.SampleDesc.Count = 1; desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+      desc.Scaling = DXGI_SCALING_STRETCH; desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+      desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+      ComPtr<IDXGISwapChain1> chain;
+      OK(factory->CreateSwapChainForHwnd(queue.Get(), window, &desc, nullptr, nullptr, &chain));
+      OK(chain.As(&swap));
+    }
     D3D12_DESCRIPTOR_HEAP_DESC heap{};
     heap.NumDescriptors = 32;
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -225,9 +227,11 @@ struct App {
     b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; b.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     OK(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&buffer)));
     for (UINT i = 0; i < Slots; ++i) {
-      OK(swap->GetBuffer(i, IID_PPV_ARGS(&back[i].resource)));
-      back[i].width = Width; back[i].height = Height; back[i].format = DXGI_FORMAT_R8G8B8A8_UNORM;
-      view(back[i]);
+      if (window) {
+        OK(swap->GetBuffer(i, IID_PPV_ARGS(&back[i].resource)));
+        back[i].width = Width; back[i].height = Height; back[i].format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        view(back[i]);
+      } else back[i] = make(DXGI_FORMAT_R8G8B8A8_UNORM, Width, Height); // fight12.cpp shows nothing.
       for (UINT k = 0; k < Lists; ++k) {
         OK(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&slot[i].alloc[k])));
         OK(device->CreateCommandList(0, q.Type, slot[i].alloc[k].Get(), nullptr, IID_PPV_ARGS(&slot[i].list[k])));

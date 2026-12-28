@@ -294,6 +294,23 @@ server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
 
+## Fight fixture
+
+What can the renderer do to a frame when a fight suddenly asks for more? [The fixture](tests/fight12.cpp) draws the 125 passes of the recorder's scene at 90 frames a second and adds one event at a time: a pipeline built on the drawing thread, on a worker that the frame waits for, or 50 on four workers that nobody waits for; bursts of buffers, textures, heaps, descriptors and lists, and their release; three times the draws; queries that the frame waits for. It opens no window.
+
+```sh
+python3 -IB labs/dxmt/tests/check_fight.py setup fight --engine grid-wine/engine --build grid-launch/driver
+python3 -IB labs/dxmt/tests/check_fight.py run fight --name calm --repeats 3 --launches 2
+python3 -IB labs/dxmt/tests/check_fight.py run fight --name busy --repeats 3 --launches 2 --busy 10
+python3 -IB labs/dxmt/tests/check_fight.py run fight --name full --repeats 3 --busy 10 --press 14
+```
+
+- `--busy` adds threads that compute most of the time.
+- `--press` holds memory until macOS compresses, and keeps using it. It gives some back when macOS reports pressure. Close anything that matters first.
+- `--arm off --arm NAME:VARIABLE=VALUE` compares settings, each in launches of its own. The events come in the same order.
+
+For each event the report gives the longest time between two submissions and between two ends of GPU work, and the DX12 calls that the drawing thread spent the worst frame in. **These are not display times.** Pipelines called cold have constants that Metal has not seen before, so do not reuse a `--seed`. The bursts are larger than most games need in one frame.
+
 ## Texture setup
 
 Add `--case textures` to a source-built grid run. This case needs no shader compiler. A first and final verification run compare every eligible hit with Metal. Sixteen interleaved runs in between time only 4,096 size requests per process. Each process also exercises the placement bounds and round-trips 3,044,704 bytes across 63 mip and array subresources on the GPU. Mip tracker counters cover host allocation capacity, not video memory. The fixture repeats a small set of shapes by design. Its timings do not measure a game frame.
@@ -406,7 +423,7 @@ Outside the launchers, set `DXMT_LAB_STALLS` to the absolute path of a new file 
 
 `DXMT_LAB_PAUSES=1` needs `DXMT_LAB_STALLS`. One thread of the renderer sleeps until a present is 8 ms later than usual. Until the next present it asks macOS once a millisecond for the run state, user time and kernel time of every thread that presents or records lists, and for the counters of the process. It looks at all other threads every 4 ms. After 3 seconds it looks eight times less often, and after 20 seconds it stops. At the begin and the end of the pause, a second thread asks for the list of memory regions.
 
-In the game, one walk takes long enough that a short pause is watched by a busy extra thread for most of its length.
+The walk over the regions runs on a thread of its own and takes longer the more regions a process has. In a large game that thread is busy for most of a short pause.
 
 It never suspends a thread, and never reads registers, stacks, code or memory of the game. Sampling where a thread is would need a short stop of that thread and a look at its registers. Debuggers and cheats do the same, so this recorder does not.
 
@@ -417,7 +434,7 @@ macOS measures some of it for each thread: user time, kernel time, and whether t
 - New memory raises the footprint of the process. The first write to memory that the renderer had already registered with Metal does not, so the two can be told apart.
 - Waiting for pages of a file goes to the sleeping threads that used the kernel in between, because each page wakes its thread.
 - Rosetta tags the regions that hold its translated code. For each KiB that its tables grew, 45 µs count as translation. This is shared by the threads that ran code.
-- The files are the mapped ones of which macOS holds more pages at the end than at the begin, or that got new views in between. Any program can have read the pages. **If macOS drops as many pages of a file as it reads, the gain is zero**, so look at the new views as well. For `Content.ggpk` the gain is wrong in any case: it stayed far below the size of the new views that were in memory. Views that the game removed before the end are missing, and so are macOS's own libraries.
+- The files are the mapped ones of which macOS holds more pages at the end than at the begin, or that got new views in between. Any program can have read the pages. **If macOS drops as many pages of a file as it reads, the gain is zero**, so look at the new views as well. For a very large game archive the gain can be wrong in any case, far below what its new views hold. Views that the game removed before the end are missing, and so are macOS's own libraries.
 - The time on each kind of core, its cycles and its instructions come from macOS, for each thread. XNU has no public name for that question, so a later macOS may stop answering. The lines are then missing.
 - What the fastest cores would have saved is the time on the other cores, less what the same instructions take at the thread's own speed on the fastest ones. That compares different parts of the program, so take it as a rough limit.
 - Game Mode is the state of the notification `com.apple.system.console_mode_changed`. Apple does not document it. It was 1 during launches of the game and 0 between them.
