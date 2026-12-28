@@ -765,6 +765,31 @@ class Record(Case):
         self.run_tool("record", "none")
         self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR"} & set(self.env))
 
+    def test_three_drawables_are_asked_for_and_then_read_from_the_layer(self):
+        """Wine takes two drawables only for exactly 1, so 0 leaves Metal's own three. The count comes from Wine's display reports."""
+        log = self.p.logs / "Game.log"
+        def record(slots, *options):
+            def game():
+                with log.open("a") as out:
+                    out.write("[POE2] display=2432x1368 layer=1 end=9.000 span=4.0010 slots=9\n")  # Not a report of Wine's.
+                    for n in slots:
+                        out.write(f"[POE2] display=2432x1368 layer=1 end=9.000 span=4.0010 intervals=380 zero=0 late=0 slots={n} sync=0 ageMs=9.000\n")
+            self.during = game
+            out = self.run_tool("record", "idle", *(x for o in options for x in ("--option", o)))
+            return self.env["POE_WINE_TWO"], self.env["POE_WINE_TRACE"], [x for x in out.splitlines() if x.startswith("Drawables: ")]
+        three, report = "three-drawables", "display-report"
+        self.assertEqual(record([]), ("1", "0", []))  # Off unless named, and nothing is claimed.
+        self.assertEqual(record([], three), ("0", "0", ["Drawables: not checked. Add --option display-report to see how many the game's layer really used."]))
+        self.assertIn(" POE_WINE_TWO=0 ", log.read_text().rpartition("LABRUN ")[2])
+        self.assertEqual(record([3, 3], three, report), ("0", "1", ["Drawables: 3, in all 2 display reports of the game's layer."]))
+        self.assertEqual(record([2], report), ("1", "1", ["Drawables: 2, in all 1 display reports of the game's layer."]))
+        self.assertEqual(record([], three, report)[2], ["Drawables: unknown, because Wine wrote no display report."])
+        for slots, options, says in (([2, 2], (three, report), "3 expected, but the display reports say 2 (2 times)"),
+                                     ([3, 2, 3], (three, report), "3 expected, but the display reports say 2 (1 times), 3 (2 times)"),
+                                     ([3], (report,), "2 expected, but the display reports say 3 (1 times)")):
+            self.assertEqual(record(slots, *options)[2], [f"Drawables: WARNING: {says}. Do not compare this launch."])
+        self.assertEqual(record([]), ("1", "0", []))  # The next launch is back to normal.
+
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
         def report():

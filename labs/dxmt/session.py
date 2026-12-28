@@ -5,6 +5,7 @@ The installed profile, engine and app are only read. Game files are APFS clones,
 so they use no extra space until the copy changes them. Sign-in data stays behind.
 """
 import argparse
+from collections import Counter
 import contextlib
 import ctypes
 import errno
@@ -91,6 +92,7 @@ OVERLAY = "overlay"
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
+THREE, REPORT = "three-drawables", "display-report"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -100,6 +102,9 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    # Wine asks for two drawables only if this is exactly 1. A 0 leaves Metal's own three and shows up in the log.
+    THREE: dict(POE_WINE_TWO="0"),
+    REPORT: dict(POE_WINE_TRACE="1"),  # Every four seconds Wine logs what the game's layer really uses.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR))
@@ -862,6 +867,16 @@ def remarks(log, name):
         out.append(f"Overlay: above the game in {above} of {game} seconds." + ("" if game and above >= CLOSE * game else
                    " WARNING: it did not cover the game all the time, so do not use this launch as the one with an overlay.")
                    + ("" if focus == b"0" else f" WARNING: it had the focus {int(focus)} times."))
+    settings = data.partition(b"\n")[0].split()
+    if b"POE_WINE_TRACE=1" in settings:
+        asked = 2 if b"POE_WINE_TWO=1" in settings else 3
+        slots = Counter(int(n) for n in re.findall(rb"^\[POE2\] display=\d+x\d+ .* late=\d+ slots=(\d+) ", data, re.M))
+        out.append(f"Drawables: {asked}, in all {slots[asked]} display reports of the game's layer." if set(slots) == {asked} else
+                   "Drawables: unknown, because Wine wrote no display report." if not slots else
+                   f"Drawables: WARNING: {asked} expected, but the display reports say "
+                   + ", ".join(f"{n} ({k} times)" for n, k in sorted(slots.items())) + ". Do not compare this launch.")
+    elif b"POE_WINE_TWO=0" in settings:
+        out.append(f"Drawables: not checked. Add --option {REPORT} to see how many the game's layer really used.")
     for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."

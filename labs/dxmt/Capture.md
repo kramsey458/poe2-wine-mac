@@ -134,6 +134,8 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |
+| `three-drawables` | Experiment, not recommended. Leaves the game's Metal layer at its normal three drawables, not the two that the launcher asks for. In our comparison frames reached the screen later with three, the frame rate stayed within the difference between identical launches, and macOS no longer showed frames directly. The game then runs one frame ahead, so the launcher's setting should stay. |
+| `display-report` | Lets Wine log its display report every four seconds. `record` and `report` then say how many drawables the game's layer really used. Use it in both launches of a comparison, because it adds a little work to each frame. |
 
 The patches of the three experiments are not part of this branch. Use a build that has them and the recorder.
 
