@@ -131,6 +131,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stage-store-reuse` | Uses the shaders that `stage-store-verify` kept and skips their conversion. Nothing is compared, so use it only after a verify launch ended with **Good.** The result shows how many were found. Missing ones are converted as usual and kept. After an update of macOS or the renderer, that is all of them. It cannot be combined with `stage-store-verify`. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
+| `residency-sets` | Experiment, patch 63. Threads that load no longer hold up a thread that draws while macOS prepares their memory. [How it works](README.md#loading-while-drawing) |
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |

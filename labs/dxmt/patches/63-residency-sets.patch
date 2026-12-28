@@ -1,0 +1,113 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -535,7 +535,7 @@ public:
+     queue_ = metal_device.newCommandQueue(kCommandQueueSize);
+     if (!queue_)
+       return E_FAIL;
+-    queue_.addResidencySet(device_->GetGlobalResidencySet());
++    device_->AttachResidency(queue_);
+ 
+     fence_ = metal_device.newFence();
+     const auto lead = env::getEnvVar("DXMT_LAB_LEAD");
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_device.hpp"
+ #include "d3d12_device_child.hpp"
++#include "residency_sets.hpp"
+ #include "Metal.hpp"
+ #include "com/com_pointer.hpp"
+ #include "com/com_object.hpp"
+@@ -155,6 +156,8 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   uint32_t residency_owner_ = 0;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
++  // With these residency_lock_ covers interval_map_ only.
++  std::unique_ptr<ResidencySets> residency_sets_;
+ 
+   InternalCommandLibrary command_library;
+   FormatCapabilityInspector format_inspector_;
+@@ -212,6 +215,12 @@ public:
+       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
+       return E_FAIL;
+     }
++    if (env::getEnvVar("DXMT_LAB_RESIDENCY") == "sets") {
++      residency_sets_ = std::make_unique<ResidencySets>();
++      if (!residency_sets_->initialize(GetMTLDevice(), residency_set_))
++        residency_sets_ = nullptr;
++      Logger::info(str::format("LABRESIDENCY sets=", residency_sets_ ? ResidencySets::count : 1));
++    }
+     format_inspector_.Inspect(GetMTLDevice());
+     
+     WMTDepthStencilInfo info{};
+@@ -1497,13 +1506,20 @@ public:
+     return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED;
+   }
+ 
+-  WMT::ResidencySet
+-  GetGlobalResidencySet() {
+-    return residency_set_;
++  void
++  AttachResidency(WMT::CommandQueue queue) {
++    if (residency_sets_)
++      residency_sets_->attach(queue);
++    else
++      queue.addResidencySet(residency_set_);
+   };
+ 
+   HRESULT
+   RegisterResidency(WMT::Allocation allocation) {
++    if (residency_sets_) {
++      residency_sets_->add(allocation);
++      return S_OK;
++    }
+     std::unique_lock<dxmt::mutex> lock(
+         StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     residency_set_.addAllocations(&allocation, 1);
+@@ -1513,6 +1529,10 @@ public:
+ 
+   HRESULT
+   UnregisterResidency(WMT::Allocation allocation) {
++    if (residency_sets_) {
++      residency_sets_->remove(allocation);
++      return S_OK;
++    }
+     std::unique_lock<dxmt::mutex> lock(
+         StallScope::lock(residency_lock_, residency_owner_, WMT_STALL_MEMORY_LOCK), std::adopt_lock);
+     residency_set_.removeAllocations(&allocation, 1);
+@@ -1528,6 +1548,11 @@ public:
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+     auto buffer = allocation->buffer();
++    if (residency_sets_) {
++      lock.unlock();
++      residency_sets_->add(buffer);
++      return S_OK;
++    }
+     residency_set_.addAllocations(&buffer, 1);
+     residency_set_.commit();
+     return S_OK;
+@@ -1541,6 +1566,11 @@ public:
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+     auto buffer = allocation->buffer();
++    if (residency_sets_) {
++      lock.unlock();
++      residency_sets_->remove(buffer);
++      return S_OK;
++    }
+     residency_set_.removeAllocations(&buffer, 1);
+     residency_set_.commit();
+     return S_OK;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -250,7 +250,7 @@ public:
+ 
+   virtual HRESULT GetAdapter(REFIID riid, void **ppAdapter) = 0;
+ 
+-  virtual WMT::ResidencySet GetGlobalResidencySet() = 0;
++  virtual void AttachResidency(WMT::CommandQueue queue) = 0;
+ 
+   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
+ 

@@ -67,6 +67,7 @@ class Iteration(unittest.TestCase):
         put(script.parent / "present_lead.hpp")
         put(script.parent / "shader_cache.hpp")
         put(script.parent / "stage_store.h")
+        put(script.parent / "residency_sets.hpp")
         self.applied = 0
         driver.copy_pinned = self.copy_pinned
         driver.apply_series = self.apply_series

@@ -285,7 +285,8 @@ class Recipe(unittest.TestCase):
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
                          "52-heap-payloads.patch", "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
-                         "61-stall-causes.patch"} <= names)
+                         "61-stall-causes.patch", "63-residency-sets.patch",
+                         "residency_sets.hpp"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

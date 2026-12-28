@@ -55,6 +55,24 @@ A key covers the shader bytes, every compile argument, the entry name, the macOS
 
 The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Metal functions for vertex and pixel stages within one run. Both can be on.
 
+## Loading while drawing
+
+DXMT keeps all memory of a DX12 device in one Metal residency set. When a resource is created, DXMT adds it to the set and commits the set. Metal then maps the new memory for the GPU before the call returns, which takes longer the larger the resource is and the more other threads are allocating. DXMT held one lock during that call. The same lock covered the table that turns a GPU address into a buffer, so a thread that only bound an index buffer waited for a resource that another thread was loading. So did a thread that created or released a small resource.
+
+[Patch 63](patches/63-residency-sets.patch) and the [set header](residency_sets.hpp) can use 16 residency sets instead. It's experimental and off by default. Set `DXMT_LAB_RESIDENCY=sets` on the DX12 process, or add `--option residency-sets` to a [recording session](Capture.md#extra-settings-for-one-launch). [Run the checks](RUN.md#residency-sets).
+
+A thread that adds or removes memory owns one set during its own Metal calls. If another thread owns the first set, it takes the next free one. Metal allows 32 sets for each command queue but only one thread at a time in a set.
+
+- **Residency.** Creating a resource still returns only after its memory was committed to a set, as before, and a game cannot use a resource earlier. Every queue gets all 16 sets before its first submission.
+- **Frees.** Memory leaves the set it was added to. If another thread owns that set, the releasing thread leaves a reference with the owner and goes on. The owner removes the memory from the set after its current call, and only then lets go of it. Memory is never freed earlier than before, and its address is not reused while a set still holds it.
+- **Locks.** Two short locks remain, one for the address table and one for the owners of the sets. No thread holds both, and neither is held during a Metal call on a set or while memory is freed. So neither can be part of a deadlock.
+- **One thread at a time.** Only the first set is used, with the same Metal calls as without the option.
+
+SPEED
+There are three limits. A thread still waits for Metal to map the memory of its own resources. If all 16 sets have owners, the next thread that creates a resource waits for the first one that is free. And a thread that owns a set can end up freeing another thread's buffer, which takes longer for a large one. A thread that creates small resources rarely gets one, because it owns a set only for microseconds.
+
+This does not shorten loading, and it does nothing for a thread that waits for a pipeline or for the GPU.
+
 ## Finding what slows a fight down
 
 [Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a session](Capture.md) from a throwaway copy of the installed DXMT Preview.

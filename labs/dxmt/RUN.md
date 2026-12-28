@@ -122,6 +122,25 @@ To exercise real shaders, run any offscreen case twice with `DXMT_LAB_STAGE_STOR
 
 Two grid cases count log lines that only a conversion prints. Give `groups` an empty store folder each time. Run `paired-pipelines` with the store off, because it repeats shaders within one run and those come from the store.
 
+## Residency sets
+
+The portable check needs a Mac and Xcode's command line tools. It has no GPU, Wine or game dependency. Pass the patched source directory from a [local build](Play.md#build-and-prove-the-local-combination) that includes [patch 63](patches/63-residency-sets.patch).
+
+```sh
+python3 -IB labs/dxmt/tests/check63.py grid-launch/driver/experiment/src
+```
+
+It compiles the residency functions of the device against a strict stand-in for Metal. The stand-in stops the test if two threads use one set, if memory is freed while a set still holds it, if a submission uses memory that is not resident through its queue, or if an allocation is removed from the wrong set. Fifteen threads are held inside Metal while another one creates, looks up and releases resources, so any wait shows up as a stuck test. Other cases cover all 16 sets in use, a removal left with an owner that is already removing, reused addresses, queues created during a load, a device that cannot create all sets, and the unchanged Metal calls of a single thread with and without the option. It runs plain, under AddressSanitizer with UndefinedBehaviorSanitizer, and under ThreadSanitizer.
+
+For the real driver, use a private Wine prefix and a build with this patch:
+
+```sh
+python3 -IB labs/dxmt/tests/check63_wine.py setup /new/folder --engine /path/to/grid/engine --build /path/to/build
+python3 -IB labs/dxmt/tests/check63_wine.py compare /new/folder
+```
+
+[The fixture](tests/residency12.cpp) is offscreen. Ten threads create, fill and release buffers of 4 to 64 MiB while one thread submits a frame every 4 ms. A shader writes and reads every new buffer through its bare GPU address, so memory that is not resident gives wrong values or a GPU error. New queues appear during the load. `compare` alternates whole processes without and with the option and prints the longest calls of the thread that draws. The load is far heavier than a game's, so the times show the mechanism and not a gain in a game.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

@@ -62,7 +62,7 @@ STEADY = {"more": ("GPU gpu:gpu_work", "GPU gpu_wait:fence_event", "GPU gpu_wait
 CROWD = {"crowd": None, "new": ("undecided undecided:game_waiting",)}
 
 
-def setup(work, engine, build):
+def setup(work, engine, build, fixtures=("stall12", "capture12")):
     probe.require(work.parent.is_dir() and not work.exists(), "Choose a new folder.")
     files = {name + ".dll": build / "obj/src" / name / (name + ".dll") for name in probe.DLLS}
     files["winemetal.so"] = build / "winemetal.so"
@@ -73,7 +73,7 @@ def setup(work, engine, build):
     drive, identity = work / "Prefix/drive_c", (work / "Prefix").stat()
     compiler = shutil.which("x86_64-w64-mingw32-clang++")
     probe.require(compiler, "Add llvm-mingw's bin directory to PATH.")
-    for name in ("stall12", "capture12"):
+    for name in fixtures:
         subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-static", HERE / (name + ".cpp"), "-ld3d12",
                         "-ldxgi", "-ld3dcompiler_47", "-ldxguid", "-luser32", "-o", drive / (name + ".exe")], check=True, timeout=120)
     env.pop("DXMT_LAB_TIMING", None)
