@@ -104,7 +104,7 @@ Use `desk.py restore`, `desk.py original` or `desk.py recover` for the correspon
 
 ## Record a slow fight
 
-`./DXMT.command capture` starts the selected profile once with a numeric GPU recorder. The next start has it off again. `./DXMT.command compare` shows the last two recordings side by side. Follow [Record what a fight costs](Capture.md).
+`./DXMT.command capture` starts the selected profile once with a numeric GPU recorder. The next start has it off again. `./DXMT.command compare` shows the last two recordings side by side. [Record freezes and what a fight costs](Capture.md) explains the result and shows how to record from a copy of the installed DXMT Preview.
 
 ## Terminal use
 

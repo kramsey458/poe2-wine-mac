@@ -1,144 +1,91 @@
-# Record what a fight costs
+# Record freezes and what a fight costs
 
-Use this when the game runs well while you stand still and slows down in combat. One launch records which GPU passes grow, and by how much. The recording holds numbers only: sizes, formats, counts, shader hashes and times. It contains no images, input, names or account data. Nothing is uploaded.
+Three minutes of play show when the game stopped, for how long, and which GPU passes grow in a fight. The recording holds numbers only: sizes, formats, counts, shader hashes and times. It contains no images, input, names or account data. Nothing is uploaded.
 
-[Patch 58](patches/58-pass-capture.patch) adds the recorder. It is off unless you use the commands below, and it applies to one launch at a time. It changes no resolution, effect, filter or frame limit.
+You play in a throwaway copy of your installed **DXMT Preview**. Your profile, game and app are only read.
 
 ## Before you start
 
-- Close the game and its patcher.
-- Follow the [Finder guide](Desk.md) once if you have never used this lab. You need its prepared `DXMTInputs` folder.
-- Keep at least 4 GiB free. A recording stops adding passes at 1 GiB.
-- Use your usual display settings, map and effects.
+- Close the game, its patcher and the Kestrel launcher. Quit anything else that uses Wine.
+- Use the built-in display alone, at its usual 1512 by 982 setting.
+- Keep at least 25 GiB free. The game files are APFS clones and take no extra space, but a game update inside the copy would.
 
-## Build and check
-
-Run these from the top of this checkout. `refresh` rebuilds the driver inside your existing lab profile. It leaves the game files, settings and sign-in alone. Use the `DXMTInputs` folder your profile was built with. If the Wine build in it has changed since, the refresh stops and your current driver stays in place.
-
-```sh
-./DXMT.command refresh --inputs "$HOME/DXMTInputs"
-./DXMT.command check
-```
-
-If you have no lab profile from version 0.17 or later, build a new one instead. It copies the game into a separate profile, and the game may ask you to sign in. Add `--grid-76` if you normally play on the 76/47 display option.
-
-```sh
-./DXMT.command bundle --inputs "$HOME/DXMTInputs" --game "/path/to/your/installed/client"
-./DXMT.command check
-```
+Run the commands from the top of this checkout. `prepare`, `record` and `remove` accept `--dry-run`, which checks everything and shows every path without changing anything.
 
 ## Record
 
-Play as you normally do.
+**1. Make the copy.** Use the folder of a finished driver build.
 
 ```sh
-./DXMT.command capture
+python3 -IB labs/dxmt/session.py prepare --build /path/to/driver-build
 ```
 
-Play for about three minutes. Fight as usual for most of it, and stand still in a cleared spot for at least 45 seconds. Close the game from its own menu. Keep the Terminal window open until it prints **Pass capture** with a path and **Recorded with** and the options.
+**2. Warm up.** Sign in once inside the copy, then play the route you are going to record. Close the game from its own menu.
 
-If the game crashes or you have to force it closed, the file still holds everything up to the last second or so.
+```sh
+python3 -IB labs/dxmt/session.py record warm-up
+```
+
+Do not judge this launch. macOS keeps finished shaders in a cache. Your normal install has filled one, and the copy starts with an empty one. **The first visit to each area and effect freezes in places where your normal game does not.**
+
+**3. Record.** Play the same areas again for about three minutes.
+
+```sh
+python3 -IB labs/dxmt/session.py record fight
+```
+
+1. Enter an area and stand still for 45 seconds.
+2. Start a fight and keep going for about 90 seconds.
+3. Change to one more area and stand still for a moment.
+4. Close the game from its own menu. Leave Terminal open until it prints **Recorded**.
+
+Note the clock time when you see a freeze.
+
+**4. Read it.**
+
+```sh
+python3 -IB labs/dxmt/session.py report
+```
+
+This reads the newest recording. Add a name such as `warm-up` to read another one. If you noted the time, add `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`.
+
+## Delete the copy
+
+```sh
+python3 -IB labs/dxmt/session.py remove
+```
+
+Recordings and `Game.log` move to `PoE2Recordings` in your home folder. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
+
+## What is made
+
+| Path | Contents | After `remove` |
+| --- | --- | --- |
+| `~/PoE2Session` | Cloned engine with the new driver, a new Wine prefix, the cloned game and its own shader caches, recordings | Deleted |
+| `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
+| `~/PoE2Recordings/<id>` | Recordings and `Game.log` | Made by `remove` and kept |
+
+The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes the display section only, so **key bindings, sound and interface settings start at the game's defaults**. Kestrel's HUD, the guide and other helpers do not run.
+
+`session.py` refuses to continue if the game or Wine is running, a file is linked or unknown, the Preview is not release 20.22.0, or a clone fails. It never falls back to a normal copy. While it runs, the normal launcher cannot start.
+
+## Extra settings for one launch
+
+Add `--option NAME` to `record`. A build that does not know a setting is refused, so a recording never claims something that was off.
+
+| Name | Effect |
+| --- | --- |
+| `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. [Test results](README.md#early-frame-handoff) |
+| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. Needs a build with patch 59. |
+| `stalls` | Logs the cause of each long gap in a file next to the recording. Needs a build with patch 61. |
 
 ## Read the result
 
-**See which passes make one fight expensive**
+- **All intervals** and **past 25 ms** show the time between displayed frames, then every long gap with its time and length, longest first. This file does not say why a gap happened.
+- **Losses** counts frames the recorder skipped. Treat a result with many losses as incomplete.
+- **GPU busy time** compares added GPU time with the clock. The reader warns when frames overlap, because their times then count twice.
+- **Growth** lists the passes that got more expensive in the fight, split into **passes**, **pixels**, **draws** and **per draw**. The split is arithmetic. It does not name a cause.
 
-```sh
-python3 -IB labs/dxmt/passes.py "/path/to/Logs/Passes-….bin"
-```
+Two fights are never the same, so a difference between two recordings is not the effect of an option.
 
-Use the path printed after the recording. If you noted the time on the clock, give the two parts yourself with `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`. Add `--json result.json` to save every number.
-
-**Compare the last two recordings**
-
-```sh
-./DXMT.command compare
-```
-
-This prints the options of each recording, then its quiet part and its fight side by side: GPU time, draws, passes, displayed intervals and long gaps. Below that it lists the passes whose cost changed most between the two fights. The reader picks the quietest and busiest 30% of the seconds it finds. Add `--last 3` for three recordings. The first one is always the reference.
-
-The sections of a single result:
-
-| Section | What it tells you |
-| --- | --- |
-| **Options** | The driver and every switch that was on, from the launch that made this file. |
-| **Presents** and **Losses** | How much was recorded. Treat a result with many losses as incomplete. |
-| **Intervals** | The time between displayed frames: median, p95, p99, gaps past 25, 50 and 100 ms, and time past 20 ms per minute. **Observed** is the share of the period those numbers cover. |
-| **GPU end to display** | How long a finished frame waited before it appeared, for the quiet part and the fight. |
-| **Copy**, **targets** and **fence waits** | Copies that involve a render target, which targets live in a heap, and waits for a value that nobody had promised yet. |
-| **Growth** | The passes that got more expensive, largest first. |
-| **Shaders** | Which shaders are drawn more often. These are counts, not costs. |
-| **Heaviest frames** | The 60 frames with the most GPU time, and which passes were above the quiet average. |
-
-Each growth row splits its change into four parts that add up exactly.
-
-- **passes**: the game ran this kind of pass more often.
-- **pixels**: each pass covered a larger image.
-- **draws**: each pass contained more draws.
-- **per draw**: the same number of draws and pixels took longer. Expensive shaders, overlapping effects or a lower GPU clock can all cause this. If passes that should not change rise by the same proportion, suspect the clock.
-
-Passes are matched by format, size, load and store actions and shaders, never by their position in the frame. A new effect at the start of a frame does not shift everything after it.
-
-Two fights are never the same, so a difference in total GPU time between recordings is not the effect of an option.
-
-## Go back
-
-`capture` never becomes your default. The next normal start has the recorder and every option on this page off.
-
-```sh
-./DXMT.command start
-```
-
-To return to the driver you had before `refresh`, run `./DXMT.command restore`, then start the game from the checkout that matches that driver. Recordings stay in the profile's `Logs` folder until you delete them.
-
-## Optional: early frame handoff
-
-`./DXMT.command capture --early-handoff` changes when macOS receives each finished frame. When another window sits on top of the game under Rosetta, macOS can hold finished frames first, and this avoids the wait. Compare **GPU end to display** with a recording made without it. A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. Waiting for the display's next refresh and **Smooth** timing raise these numbers too, so a high value in one recording proves nothing alone.
-
-## What it records
-
-Every displayed frame gets a short record with its ticket, GPU time, encode time, display time and totals. Encode time is the time command buffers were open on the CPU, including any wait for a free drawable. Pass details are kept for one frame in seven and for every frame that takes 20 ms or more of GPU time, or that follows the previous one by 20 ms or more. The choice happens after the frame is finished, so it never holds one back. Averages use only the one-in-seven sample. Slow frames would bias them.
-
-Each pass stores its size, every color and depth format, sample count, load and store actions, whether each target is placed in a heap, draws, instances, vertices, blended and depth-writing draws, pipelines, and the start and end of its vertex, fragment or compute stage.
-
-Storage is fixed and allocated at launch. A background worker writes finished frames. If it falls behind, frames are skipped and counted, and the game keeps running.
-
-Set `DXMT_LAB_PASSES` to the absolute path of a new file and `DXMT_LAB_HITCHES=all` to use the recorder outside the launcher. `DXMT_LAB_PASSES_RULE="7,20000,1024,0"` sets the sample rate, the slow frame limit in microseconds, the size limit in MiB, and an optional block length. A block length pauses the recorder in alternating groups of frames so that the reader can compare it against itself in the same scene.
-
-## Cost and limits
-
-Measured on an M5 Pro with an invented scene of 125 passes and 1,744 draws, through the real Metal bridge. The recorder alternated between off and on inside one process. The table shows the median change across cycles, then the lowest and highest cycle.
-
-| Per frame | Off | Change, unpaced (6 cycles, 996 frames each) | Change, paced to the display (5 cycles, 830 frames each) |
-| --- | --- | --- | --- |
-| GPU time | 7.9 ms | −0.03 ms (−0.15 to +0.03) | +0.04 ms (−0.05 to +0.12) |
-| Encoding | 1.2 to 1.3 ms | +0.08 ms (+0.06 to +0.10) | +0.07 ms (+0.05 to +0.12) |
-| CPU time of the whole process | 4.3 ms | +0.27 ms (+0.19 to +0.38) | +0.15 ms (+0.10 to +0.50) |
-| Display interval, median, p95 and p99 | equal | equal | 8.33 ms in both |
-
-The GPU change is smaller than the scatter between cycles. Encoding costs about 5% more in this scene.
-
-A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limited by the GPU at about 16.9 ms a frame. Four launches with recording took 0.02 ms longer per frame than four launches without. Submission took 0.10 to 0.16 ms longer.
-
-These are fixture results. The cost inside the game has not been measured, and the block option above can check it in place.
-
-A frame with details takes about 21 KB. Ten minutes at 60 FPS fits in the limit even if every frame is slow.
-
-- Metal reports times only at the edges of a stage on this GPU. A single draw cannot be timed, so **per draw** is an average over a pass.
-- When two stages run at the same moment, the reader gives each half of that moment. Row totals therefore match the GPU time. How a shared moment is divided is an assumption.
-- Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
-- The numbers describe the presenting queue. Work on other queues has its own total.
-- Discards and aliasing barriers never reach Metal. The Windows side counts them, and the reader takes them from `Game.log`.
-
-## Check the recorder
-
-These checks use invented scenes and need no game. The first is CPU only. The others use the GPU, and the last two need a new folder for a private Wine prefix.
-
-```sh
-python3 -IB labs/dxmt/PassCheck.py
-python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src
-python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src --measure 6
-python3 -IB labs/dxmt/tests/check58_wine.py setup /path/to/new-folder \
-  --engine grid-wine/engine --build /path/to/driver-build
-python3 -IB labs/dxmt/tests/check58_wine.py check /path/to/new-folder
-```
+[The recorder's rules, measured cost and limits](RUN.md#pass-recorder) are in the lab notes. With a lab profile from the [Finder menu](Desk.md), `./DXMT.command capture` records one launch of that profile instead.

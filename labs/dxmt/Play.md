@@ -117,7 +117,7 @@ With `--lag-change`, a positive change means the picture waited longer after GPU
 
 ## Which passes grow in combat
 
-Add `--passes` to one `play` command to record every frame interval and a sample of GPU pass costs in the profile's `Logs` folder. It lasts for that launch only. [Record what a fight costs](Capture.md) has the full steps and explains the report.
+Add `--passes` to one `play` command to record every frame interval and a sample of GPU pass costs in the profile's `Logs` folder. It lasts for that launch only. [Record freezes and what a fight costs](Capture.md) explains the report.
 
 ## Offline checks
 

@@ -316,4 +316,32 @@ Each timing measures descriptor creation, population and release. It excludes co
 
 With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src` on an Apple silicon Mac. It calls the patched Metal bridge directly with an invented scene of 125 passes and compares every recorded number with what the scene asked for. It also covers lost display callbacks, full storage, a stopped writer, a command buffer that never runs, a pass that is still open when its frame's storage is reused, four threads that encode at once and a killed process. Add `--arch arm64` for the native control, `--sanitize address` or `--sanitize thread` to run the same checks under a sanitizer, `--measure 6` for the cost of recording, or `--calls` for the cost of single recorder calls. `--measure` opens a small window that takes no input.
 
-`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. See [Record what a fight costs](Capture.md).
+`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. [Record freezes and what a fight costs](Capture.md) explains how to use it.
+
+`session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, failed clones and links that lead elsewhere. It starts no Wine and opens no window.
+
+### What the recorder keeps
+
+Every displayed frame gets a short record with its GPU time, encode time, display time and totals. Pass details are kept for one frame in seven and for every frame that takes 20 ms or more of GPU time, or that follows the previous one by 20 ms or more. The choice happens after the frame is finished, so it never holds one back. Averages use only the one-in-seven sample. Slow frames would bias them.
+
+Storage is fixed and allocated at launch. A background worker writes finished frames. If it falls behind, frames are skipped and counted, and the game keeps running. A frame with details takes about 21 KB, and a recording stops adding them at 1 GiB. After a crash, the file still holds everything up to the last second or so.
+
+Set `DXMT_LAB_PASSES` to the absolute path of a new file and `DXMT_LAB_HITCHES=all` to use the recorder outside the launchers. `DXMT_LAB_PASSES_RULE="7,20000,1024,0"` sets the sample rate, the slow frame limit in microseconds, the size limit in MiB, and an optional block length. A block length pauses the recorder in alternating groups of frames so that the reader can compare it against itself in the same scene.
+
+### Cost and limits
+
+Measured on an M5 Pro with an invented scene of 125 passes and 1,744 draws, through the real Metal bridge. The recorder alternated between off and on inside one process. The table shows the median change across cycles, then the lowest and highest cycle.
+
+| Per frame | Off | Change, unpaced (6 cycles, 996 frames each) | Change, paced to the display (5 cycles, 830 frames each) |
+| --- | --- | --- | --- |
+| GPU time | 7.9 ms | −0.03 ms (−0.15 to +0.03) | +0.04 ms (−0.05 to +0.12) |
+| Encoding | 1.2 to 1.3 ms | +0.08 ms (+0.06 to +0.10) | +0.07 ms (+0.05 to +0.12) |
+| CPU time of the whole process | 4.3 ms | +0.27 ms (+0.19 to +0.38) | +0.15 ms (+0.10 to +0.50) |
+| Display interval, median, p95 and p99 | equal | equal | 8.33 ms in both |
+
+A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limited by the GPU at about 16.9 ms a frame. Four launches with recording took 0.02 ms longer per frame than four launches without. **These are fixture results. The cost inside the game has not been measured.**
+
+- Metal reports times only at the edges of a stage on this GPU. A single draw cannot be timed, so **per draw** is an average over a pass.
+- When two stages run at the same moment, the reader gives each half of that moment. Row totals therefore match the GPU time. How a shared moment is divided is an assumption.
+- Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
+- The numbers describe the presenting queue. Work on other queues has its own total.

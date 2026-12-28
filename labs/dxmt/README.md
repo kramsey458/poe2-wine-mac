@@ -45,7 +45,7 @@ A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-p
 
 ## Finding what slows a fight down
 
-[Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a fight](Capture.md).
+[Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a session](Capture.md) from a throwaway copy of the installed DXMT Preview.
 
 ## Long frames and render setup in 0.23.0
 
