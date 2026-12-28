@@ -27,13 +27,13 @@ FIELDS = "kind width height samples colors format0 format1 depth load store draw
 SANITIZERS = {"address": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"], "thread": ["-fsanitize=thread", "-g"]}
 
 
-def build(source, folder, arch, sanitize=None):
+def build(source, folder, arch, sanitize=None, name="check58.m"):
     metal = source.resolve(strict=True) / "winemetal"
     flags = ["/usr/bin/clang", "-arch", arch, *SANITIZERS.get(sanitize, ())]
     code, exe, stubs = folder / "check.o", folder / "check", folder / "stubs.c"
     subprocess.run([*flags, "-ObjC", "-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Werror", "-Wno-deprecated-declarations",
                     "-Wno-unused-function", "-Wno-nullability-completeness", "-I", metal, "-I", metal / "unix",
-                    "-I", metal.parent.parent / "include", "-I", metal.parent / "airconv", "-c", HERE / "check58.m",
+                    "-I", metal.parent.parent / "include", "-I", metal.parent / "airconv", "-c", HERE / name,
                     "-o", code], check=True, timeout=120)
     # The shader converter, Wine events and the shader cache are never reached.
     probe = subprocess.run([*flags, code, *FRAMEWORKS, "-o", exe], capture_output=True, text=True, timeout=120)

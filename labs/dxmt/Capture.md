@@ -170,6 +170,7 @@ python3 -IB labs/dxmt/tests/check58_wine.py setup /path/to/new-folder \
   --engine grid-wine/engine --build /path/to/driver-build
 python3 -IB labs/dxmt/tests/check58_wine.py check /path/to/new-folder
 python3 -IB labs/dxmt/StallCheck.py
+python3 -IB labs/dxmt/tests/check61.py /path/to/patched/src
 python3 -IB labs/dxmt/tests/check61_wine.py setup /path/to/another-new-folder \
   --engine grid-wine/engine --build /path/to/driver-build
 python3 -IB labs/dxmt/tests/check61_wine.py check /path/to/another-new-folder
