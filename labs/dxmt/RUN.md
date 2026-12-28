@@ -526,6 +526,17 @@ python3 -IB labs/dxmt/tests/check68_wine.py bench /path/to/new-folder --name tim
 
 **These are fixture results, one pass at a time.** In a game other passes can fill idle GPU cores meanwhile, so less may remain.
 
+## Early discard
+
+`python3 -IB labs/dxmt/tests/check77_wine.py` tests [the early discard](README.md#discard-faded-pixels-early) through DX12 and Wine in a new private prefix, without a window. It needs the same things as the check above.
+
+```sh
+python3 -IB labs/dxmt/tests/check77_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/dxc
+python3 -IB labs/dxmt/tests/check77_wine.py check /path/to/new-folder --name first
+```
+
+`check` draws an effect with values around its limit into a packed and a plain float target. The colors must be the same without the option, with an unknown value and with `1`, and only `1` may change a shader. Then it gives both settings one folder of converted shaders. Neither may find a shader of the other. The translator itself is tested by `native.py --fixture factor` and its variants.
+
 ## Freeze causes
 
 `python3 -IB labs/dxmt/tests/check61_wine.py` causes 29 known situations in a DX12 window, such as a pipeline on the presenting thread, a pipeline another thread needs first, a burst nobody waits for, a wait for a busy worker through the game's own event, a sleep, a full submission queue and a slow GPU frame. `check` compares each with the side and cause that `freezes.py` names. Two of them have a launch of their own: steady game work with some extra GPU work, and more threads than the recorder has room for. `bench` measures the cost against no recording and against frame intervals alone. `python3 -IB labs/dxmt/tests/check61.py /path/to/patched/src` runs the scenes of the pass recorder's test with both recorders on. Seven more threads make nested calls, and one of them stays in a single call from the first frame to the last. It also covers a stopped writer, the size limit, a killed process and the default path, and takes the same `--arch` and `--sanitize` options. The reader has its own CPU-only tests in `python3 -IB labs/dxmt/StallCheck.py`. See [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).

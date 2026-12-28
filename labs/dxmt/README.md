@@ -331,6 +331,25 @@ On one M5 Pro with grouped reads in both variants, `quad-records` saved a median
 
 Leave the exit off for a game until its own shaders have been measured. On the lit effect in `overlap` it cost 2–4% when most pixels survived and saved nothing measurable when few did. Under normal math it also changed 1–36 of 6.65 million color words there, by one or two steps of the packed format. The new branch lets Metal combine the final color arithmetic differently. Marking only that arithmetic `precise` in the fixture removed every difference, and strict math showed none. The translator cannot promise identical pixels while a shader allows fast math. `DXMT_LAB_PIXEL_LOOPS` changed no word in any fixture.
 
+## Discard faded pixels early
+
+Set `DXMT_LAB_EARLY_DISCARD=1` in a lab process with a build that includes [patch 77](patches/77-early-discard.patch), or use `--option early-discard` for [one launch](Capture.md#extra-settings-for-one-launch). It defaults to off.
+
+An effect shader often discards a pixel when its alpha is below a limit, and alpha is a product. One factor, for example a fade at the edge of an area, can be known after a small part of the code. The rest of alpha takes most of the shader. If no other factor can exceed 1, the pixel is lost as soon as that one factor is below the limit. The translator then moves the code of the factor to the start and adds a discard there. Metal stops shading a group of four pixels when all of them are discarded, so no vote is needed. The shader's own discard stays and decides all other pixels.
+
+The new test uses the factor times 1.001 plus a small margin, with strict arithmetic, so rounding cannot discard a pixel that the shader would keep. If the factor is NaN or infinite, the original discard decides, because infinity times a factor of 0 is a NaN, and the shader keeps such a pixel. If the shader also discards for `alpha == 0`, a factor of exactly 0 ends the pixel too. The translator changes a shader only if all of this holds:
+
+- It is a DXIL shader (shader model 6). Its only outputs are colors and depth, it writes no memory, does not ask for early depth tests and does not look at neighboring pixels. Gradients are allowed.
+- The other factors are certain to lie between 0 and 1, because they are saturated or built from such values.
+- Every pixel runs the code of the factor exactly once. It is not part of a branch or a loop.
+- The factor reads a texture, costs at most a third of what runs before the discard, and saves at least 256 instructions. A texture read counts as 32.
+
+Each discard uses one factor, the cheapest. In one real shader, a second and more expensive factor cost 6% when no pixel was lost and changed some color values by one step.
+
+The native `factor` fixtures compare 7.3 million pixels each, with factors just below, at and above the limit, zero, negative, infinite and NaN, also where another factor is exactly 0. Small triangles add groups that are only partly covered, and the gradients of every surviving pixel must match. Seven variants that break one of the rules above must keep their compiled bytes. As with [the group exit](#stop-shading-discarded-pixel-groups-in-0100), nobody can promise identical pixels for every shader that allows fast math, because Metal may combine its arithmetic differently after any change.
+
+The gain depends on how many pixels the early factor discards. With none, a shader can become up to 3% slower. Measure a scene before you leave it on.
+
 ## Check a long record once
 
 Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_RECORDS=1` in a lab process with a matching source-built bridge. The switch defaults to off, and the Finder launcher does not set it. Grouped reads check a structured record once per 32 bytes, because an invalid index has to land inside a 32-byte zero row. With this switch each shader-visible resource heap ends in 2,048 zero bytes, the longest stride D3D12 allows. Every field of a record longer than 32 bytes can then share one check and one base address. Shorter records keep the same compiled bytes. The flag is part of the shader cache key.

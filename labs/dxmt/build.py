@@ -54,6 +54,7 @@ SOURCE_PATCHES = (
     "72-tile-layouts",
     "73-effect-depth",
     "75-zero-alpha",
+    "77-early-discard",
     "76-vertex-waits",
 )
 

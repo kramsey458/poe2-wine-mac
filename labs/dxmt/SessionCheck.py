@@ -730,6 +730,7 @@ class Record(Case):
     # One setting each: option, setting, value.
     PLAIN = (
         ("pixels", "PASSES_PIXELS", "1"),
+        ("early-discard", "EARLY_DISCARD", "1"),
         ("wait-log", "LEAD_LOG", "1"),
         ("zero-alpha", "ZERO_ALPHA", "1"),
     )
