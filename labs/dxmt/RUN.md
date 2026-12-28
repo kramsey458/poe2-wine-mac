@@ -463,6 +463,30 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 - The numbers describe the presenting queue. Work on other queues has its own total.
 - `DXMT_LAB_PASSES_PIXELS=1` adds one number per pipeline and pass: the samples that passed the depth test and were not discarded. Pixels that were shaded and then rejected are missing, so they make the others look dearer. A pass in which the game runs its own occlusion query keeps the game's counters and reports zero. A frame with more than 8,192 pipeline changes has no counts. In an invented scene of blended sprites the counts cost less than the measurement could resolve, about 2 %. Inside the game this has not been measured.
 
+## Effects that have faded out
+
+Three checks cover [zero alpha](README.md#effects-that-have-faded-out). None needs the game.
+
+```sh
+python3 -IB labs/dxmt/tests/check75.py /path/to/patched/src
+python3 -IB labs/dxmt/tests/check75_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/dxc
+python3 -IB labs/dxmt/tests/check75_wine.py check /path/to/new-folder --name first
+```
+
+`check75.py` runs the renderer's rule on 86,700 blend states and compares each accepted one with the arithmetic of DX12. `check75_wine.py` draws eleven kinds of pipeline through DX12 and Wine in a private prefix. Color, depth and stencil must stay the same, and an occlusion query must lose samples for exactly the four kinds that qualify.
+
+The native `faded`, `faded-strict` and `faded-depth` fixtures compare 532,316,160 color words each, from full-screen layers down to specks of one to three pixels, and require the exact number of discarded samples. They also fill the targets with every pattern of the packed format and blend completely faded layers over them, as the GPU does without the option. Everything but the payload of a NaN must survive. Seven more fixtures (`faded-solid`, `-late`, `-moves`, `-skips`, `-early`, `-wave`, `-write`) require identical compiled bytes for shaders that the option must leave alone.
+
+On one M5 Pro, 20 paired blocks per line gave these median savings for three blended layers into two packed targets:
+
+| Shape | None faded | About a quarter | About two thirds | Nearly all |
+| --- | ---: | ---: | ---: | ---: |
+| Sprites | 0.004 of 2.06 ms | 0.27 ms, 13 % | 0.86 ms, 42 % | 1.24 ms, 60 % |
+| Small quads | 0.001 of 0.65 ms | 0.03 ms, 5 % | 0.19 ms, 28 % | 0.37 ms, 56 % |
+| Specks | 0.001 of 0.49 ms | 0.03 ms, 6 % | | 0.14 ms, 28 % |
+
+A vote of each 2 × 2 group, as the quad exit uses it, saved less in every case and cost 2 to 4 % if nothing had faded.
+
 ## Small tiles for effects
 
 `python3 -IB labs/dxmt/tests/check68_wine.py` tests [effect tiles](README.md#effects-in-many-layers) through DX12 and Wine in a new private prefix, without a visible window. It needs llvm-mingw in `PATH`, a clean Wine engine and a driver build.
