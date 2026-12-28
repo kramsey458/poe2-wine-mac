@@ -50,6 +50,7 @@ SOURCE_PATCHES = (
     "56-packed-color",
     "68-effect-tiles",
     "68-pass-pixels",
+    "71-copy-blocks",
 )
 
 

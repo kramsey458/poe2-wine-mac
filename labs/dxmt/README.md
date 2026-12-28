@@ -89,6 +89,13 @@ The driver compiles the one shader this needs while it creates the device, so no
 
 Compression reduces memory traffic, not memory use. On the M5 Pro, Metal allocates about 2 % more for a compressible target of 2432 × 1368 pixels, and relatively more for small ones.
 
+## Wrong blocks in compressed targets
+
+*Pending review. Not in a released build.*
+
+Metal compresses a target in blocks of 16 × 16 pixels. On an M5 Pro with macOS 27, some copies leave a block unready. The next pass then reads NaN or magenta from it, although the same block is correct a moment later. A Metal program without DXMT shows the same fault with fences, with events and with Metal's own hazard tracking. It affects every format that `DXMT_LAB_COLOR=1` or `DXMT_LAB_PACKED_COLOR=1` makes compressible, and copies into depth targets with any setting. [Patch 71](patches/71-copy-blocks.patch) cuts a copy that fills some blocks and covers others only in part, so that each part treats all of its blocks alike. Copies of a whole mip level, copies at multiples of 16 pixels and targets that Metal does not compress keep their single copy. `DXMT_LAB_COPY_BLOCKS=off` turns it off.
+[Run the tests](RUN.md#wrong-blocks-in-compressed-targets).
+
 A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
 
 `DXMT_LAB_COLOR_LOG=1` reports once per 60 presents how often render passes attached each kind of target. A `LABCOLOR` line starts with the number of presents, then gives a count and an area in pixels for `native` (compressible), `placed`, `typeless`, `castable` (may legally be viewed as integers) and `other`. The remaining values are running totals: raw copies of packed targets (`copies`), those that needed the raw words (`exact`), integer views of castable targets (`casts`), discarded resources (`discards`) and whether a queue ever waited ahead (`ahead`). Use this to check what a game allocates before choosing a layout. See the [offline checks](RUN.md#compressed-hdr-targets).

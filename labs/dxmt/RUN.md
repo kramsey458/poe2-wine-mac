@@ -360,6 +360,16 @@ server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
 
+## Wrong blocks in compressed targets
+
+This check runs offscreen on a Mac, without Wine or a game.
+
+```sh
+python3 -IB labs/dxmt/tests/check71.py /path/to/patched/src
+```
+
+`check71.py` takes the function that [patch 71](README.md#wrong-blocks-in-compressed-targets) adds from the patched source. It cuts 78,000 random copies and requires every pixel exactly once, and parts that cover all of their blocks alike. Then it copies into real Metal textures of six formats, from textures and from buffers, half of the time up to an edge that cuts a block. The next pass has to read what the copy wrote. The same copies in one piece show the fault.
+
 ## Texture setup
 
 Add `--case textures` to a source-built grid run. This case needs no shader compiler. A first and final verification run compare every eligible hit with Metal. Sixteen interleaved runs in between time only 4,096 size requests per process. Each process also exercises the placement bounds and round-trips 3,044,704 bytes across 63 mip and array subresources on the GPU. Mip tracker counters cover host allocation capacity, not video memory. The fixture repeats a small set of shapes by design. Its timings do not measure a game frame.
