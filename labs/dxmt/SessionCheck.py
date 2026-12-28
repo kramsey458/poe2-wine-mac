@@ -752,7 +752,7 @@ class Record(Case):
                                                  ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS")):
             left_out = {"stage-store-" + other, reads}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS")], ["1", None, "1", "1"])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD")], ["1", None, "1", "1", "abba"])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -764,6 +764,15 @@ class Record(Case):
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
         self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR"} & set(self.env))
+
+    def test_lead_abba_replaces_one_launcher_setting(self):
+        lead = lambda: [self.env.get("DXMT_LAB_" + x) for x in ("LEAD", "HEAP_LEAD", "TEXTURE_LEAD")]
+        logged = lambda: re.findall(r" (DXMT_LAB_LEAD=\S+)", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
+        self.assertIn("Option lead-abba: DXMT_LAB_LEAD=abba", self.run_tool("record", "blocks", "--option", "lead-abba"))
+        self.assertEqual((lead(), logged()), (["abba", "1", "1"], ["DXMT_LAB_LEAD=abba"]))
+        self.run_tool("record", "none")
+        self.assertEqual((lead(), logged()), (["1", "1", "1"], ["DXMT_LAB_LEAD=1"]))
+        self.assertFalse([p for p in session.APART if "lead-abba" in p])
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
