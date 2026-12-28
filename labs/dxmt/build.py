@@ -41,6 +41,7 @@ SOURCE_PATCHES = (
     "50-buffer-views",
     "51-draw-offsets",
     "52-heap-payloads",
+    "55-frame-overlap",
 )
 
 
@@ -136,7 +137,7 @@ def apply_series(source, *, from_source):
     if from_source:
         # Only these local headers are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
-        for name in ("present_lead.hpp", "shader_cache.hpp"):
+        for name in ("present_lead.hpp", "shader_cache.hpp", "frame_overlap.hpp"):
             header = PATCH_DIR.parent / name
             regular(header)
             with (source / "src/d3d12" / name).open("xb") as dst:

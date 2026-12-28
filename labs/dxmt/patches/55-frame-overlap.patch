@@ -1,0 +1,1242 @@
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index a8dbf9a..1dccbbf 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -218,6 +218,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
+   SM50_SHADER_VERTEX_READS = 13,
++  SM50_SHADER_ACCESSES = 14,
+   SM50_SHADER_TRANSLATE_PAIR_V1 = 0x44585031,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+@@ -360,6 +361,23 @@ struct SM50_SHADER_VERTEX_READS_DATA {
+   } slots[16];
+ };
+ 
++// Optional compile result. Every root argument and descriptor range one shader
++// can reach through its root signature. Kind is dxmt::AccessKind. The caller
++// clears complete, so an older bridge or an unsupported shader proves nothing.
++struct SM50_SHADER_ACCESSES_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t complete;
++  uint32_t count;
++  struct {
++    uint32_t parameter;
++    uint32_t qword;
++    uint32_t offset;
++    uint32_t count;
++    uint32_t kind;
++  } ranges[32];
++};
++
+ AIRCONV_API int SM50Initialize(
+   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+   struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 102cd94..ed1daa4 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -350,7 +350,7 @@ std::unique_ptr<BindingMap>
+ setup_binding_rootsig(
+     const ShaderInfo *shader_info, air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+-    uint32_t root_sig_slot, uint32_t static_sampler_slot, SM50_SHADER_VERTEX_READS_DATA *reads
++    uint32_t root_sig_slot, uint32_t static_sampler_slot, SM50_SHADER_VERTEX_READS_DATA *reads, SM50_SHADER_ACCESSES_DATA *accesses
+ ) {
+   using namespace microsoft;
+   using namespace dxmt::dxbc;
+@@ -423,8 +423,10 @@ setup_binding_rootsig(
+   };
+ 
+   std::map<uint32_t, uint32_t> texture_parameters;
++  std::map<uint64_t, uint32_t> argument_parameters;
+   for (unsigned i = 0; i < root_sig.NumParameters; i++) {
+     auto &Parameter = root_sig.pParameters[i];
++    argument_parameters[inc_attribute_index] = i;
+ 
+     switch (Parameter.ParameterType) {
+     case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+@@ -600,6 +602,40 @@ setup_binding_rootsig(
+     }
+     reads->count = count;
+   }
++  // The same final offsets, for every resource. A binding which is missing,
++  // unbounded or too large leaves the whole answer incomplete.
++  if (accesses) {
++    constexpr uint64_t root_view = ~0u, root_words = ~0u - 1;
++    bool complete = true;
++    auto add = [&](const auto &resources, const auto &bindings, uint32_t table_kind, uint32_t root_kind) {
++      for (const auto &[id, resource] : resources) {
++        auto binding = bindings.find(id);
++        if (binding == bindings.end()) {
++          complete = false;
++          return;
++        }
++        const auto &[bound, offset] = binding->second;
++        auto parameter = argument_parameters.find(bound.arg_index);
++        const uint32_t size = resource.range.size;
++        // Root constants are part of the command stream. They name no memory.
++        if (offset == root_words) continue;
++        const bool table = offset != root_view;
++        if (parameter == argument_parameters.end() || accesses->count == std::size(accesses->ranges) ||
++            (table && (!size || size == ~0u || offset > UINT32_MAX - 2 - size))) {
++          complete = false;
++          return;
++        }
++        accesses->ranges[accesses->count++] = {parameter->second, uint32_t(bound.arg_index),
++                                               table ? uint32_t(offset) : 0, table ? size : 1,
++                                               table ? table_kind : root_kind};
++      }
++    };
++    // Match dxmt::AccessKind: table, written table, root CBV, SRV and UAV.
++    add(shader_info->cbufferMap, binding_map->ConstantBuffers, 0, 2);
++    add(shader_info->srvMap, binding_map->SRVs, 0, 3);
++    add(shader_info->uavMap, binding_map->UAVs, 1, 4);
++    accesses->complete = complete;
++  }
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+ 
+   binding_map->RootSignatureArgumentIndex = func_signature.DefineInput(air::ArgumentBindingIndirectBuffer{
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 1fbcbba..03ff9d7 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -373,7 +373,9 @@ llvm::Error convert_dxbc_pixel_shader(
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_PIXEL_SHADER, rootsig->bytecode,
+-                                   rootsig->bytecode_length
++                                   rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, nullptr,
++                                   requested_accesses(pShaderInternal, pArgs)
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+ 
+@@ -496,7 +498,9 @@ llvm::Error convert_dxbc_compute_shader(
+ 
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D11_SB_COMPUTE_SHADER, rootsig->bytecode,
+-                                   rootsig->bytecode_length
++                                   rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
++                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, nullptr,
++                                   requested_accesses(pShaderInternal, pArgs)
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+   setup_tgsm(shader_info, resource_map, types, module);
+@@ -653,7 +657,8 @@ llvm::Error convert_dxbc_vertex_shader(
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER, rootsig->bytecode,
+                                    rootsig->bytecode_length, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
+-                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, reads
++                                   SM50_BINDING_INDEX_STATIC_SAMPLERS, reads,
++                                   requested_accesses(pShaderInternal, pArgs)
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
+ 
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 9eeeabf..0a38e75 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -425,7 +425,7 @@ std::unique_ptr<BindingMap> setup_binding_rootsig(
+     microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type, const void *bytecode, size_t bytecode_length,
+     uint32_t root_sig_slot = SM50_BINDING_INDEX_ROOT_ARGUMENTS,
+     uint32_t static_sampler_slot = SM50_BINDING_INDEX_STATIC_SAMPLERS,
+-    SM50_SHADER_VERTEX_READS_DATA *reads = nullptr
++    SM50_SHADER_VERTEX_READS_DATA *reads = nullptr, SM50_SHADER_ACCESSES_DATA *accesses = nullptr
+ );
+ 
+ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_version);
+@@ -481,4 +481,16 @@ args_get_data(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data, data_t *
+   return false;
+ }
+ 
++// A view taken straight from the descriptor heap has no declared range.
++inline SM50_SHADER_ACCESSES_DATA *
++requested_accesses(const SM50ShaderInternal *shader, const SM50_SHADER_COMPILATION_ARGUMENT_DATA *args) {
++  SM50_SHADER_ACCESSES_DATA *accesses = nullptr;
++  if (!args_get_data<SM50_SHADER_ACCESSES, SM50_SHADER_ACCESSES_DATA>(args, &accesses)) return nullptr;
++  accesses->complete = accesses->count = 0;
++  if (shader->dxil)
++    for (const auto &f : *shader->dxil)
++      if (f.getName().startswith("dx.op.createHandleFromHeap") && !f.use_empty()) return nullptr;
++  return accesses;
++}
++
+ } // namespace dxmt::dxbc
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index fd340ab..42d60c5 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -27,6 +27,7 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
+   D3D12_RESOURCE_DESC desc_;
+   D3D12_HEAP_PROPERTIES heap_props_;
+   D3D12_HEAP_FLAGS heap_flags_;
++  uint64_t backing_ = 0;
+ 
+ public:
+   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+@@ -80,11 +81,17 @@ public:
+       buffer->rename(buffer->allocate(flags));
+     }
+     device_->RegisterResidencyAndVA(buffer->current());
++    if (TrackFrameOverlap() && !pHeap) {
++      backing_ = buffer->current()->gpuAddress();
++      device_->RegisterBacking(backing_, desc_.Width);
++    }
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12Buffer() {
++    if (backing_)
++      device_->UnregisterBacking(backing_);
+     if (buffer)
+       device_->UnregisterResidencyAndVA(buffer->current());
+   }
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index f103e9a..ce98297 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -239,6 +239,8 @@ MTLD3D12CommandAllocatorImpl::ReleaseRecordings() {
+     }
+   }
+   encoder_lists_.clear();
++  while (accesses_used_)
++    accesses_[--accesses_used_]->clear();
+ 
+   for (auto ptr : spilled_cpu_heap_)
+     free(ptr);
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 36fd477..223acb0 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -102,6 +102,16 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+ 
+   small_vector<EncoderData, 64> encoder_lists_;
+ 
++  // Keep the storage across resets. A list of the next frame needs as much.
++  std::vector<std::unique_ptr<PassAccesses>> accesses_;
++  size_t accesses_used_ = 0;
++
++  PassAccesses *NewAccesses() {
++    if (accesses_used_ == accesses_.size())
++      accesses_.push_back(std::make_unique<PassAccesses>());
++    return accesses_[accesses_used_++].get();
++  }
++
+   small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
+ 
+   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 991c9c7..e9e7b5a 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -119,6 +119,7 @@ struct ClearEncoderData : EncoderData {
+     std::pair<float, uint8_t> depth_stencil;
+   };
+   TextureViewRef attachment;
++  MemoryRange memory;
+   unsigned clear_dsv = 0;
+   unsigned array_length = 0;
+   unsigned width = 0;
+@@ -194,6 +195,8 @@ struct TileEdges {
+ };
+ 
+ struct RenderEncoderData : EncoderData {
++  // Present only for a pass which can end a frame. Owned by the allocator.
++  PassAccesses *accesses = nullptr;
+   VertexAccesses vertex_access;
+   // Record each target once, including packed depth/stencil. The view
+   // does not retain its allocation. Consult only owned tokens at replay.
+@@ -224,6 +227,13 @@ struct RenderEncoderData : EncoderData {
+     for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i]);
+   }
+   TileEdges leading, trailing;
++  bool endsFrame() const {
++    if (!accesses || !accesses->complete || !has_draws || !outputs_only || use_visibility_result || placed ||
++        default_raster_sample_count || cmd_prepass_tail->type != WMTComputeCommandNop) return false;
++    for (const auto &color : colors)
++      if (color.resolve_attachment) return false;
++    return true;
++  }
+   bool has_draws = false, outputs_only = true, placed = false;
+   bool textureOnly(bool check_heaps, bool check_pages = false) const {
+     // A resolve needs its own placement record before it can participate.
+@@ -285,6 +295,7 @@ struct ComputeEncoderData : EncoderData {
+   // Command lists may be submitted repeatedly. The recorder describes
+   // dependencies once. Only the queue selects the encoder at submission.
+   bool dispatched = false, pending_edge = false, independent = false, generated = false;
++  PassAccesses *accesses = nullptr;
+   static bool group_dispatches() {
+     static const bool enabled = [] {
+       const auto policy = env::getEnvVar("DXMT_LAB_COMPUTE");
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 3b814e9..397dd3c 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -291,6 +291,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   WMT::Buffer index_buffer;
+   WMTIndexType index_type;
+   uint64_t index_offset;
++  uint64_t index_bytes;
+ 
+   // RTV and DSV descriptors are consumed on the CPU. Their slots can be
+   // overwritten (or the entire heap freed) before the first draw.
+@@ -350,6 +351,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
+   uint64_t rootarg_graphics_staging_[64];
+   std::shared_ptr<VertexMirror> vertex_mirror_;
++  std::shared_ptr<DescriptorMemory> descriptor_memory_;
+ 
+   Com<MTLD3D12ComputePipelineState, false> pso_compute_;
+   Com<MTLD3D12RootSignature, false> rootsig_compute_;
+@@ -500,6 +502,7 @@ public:
+     rootsig_graphics_ = nullptr;
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+     vertex_mirror_.reset();
++    descriptor_memory_.reset();
+ 
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+@@ -510,6 +513,7 @@ public:
+     index_buffer = {};
+     index_type = {};
+     index_offset = 0;
++    index_bytes = 0;
+ 
+     dirty_state_.clrAll();
+   }
+@@ -664,6 +668,14 @@ public:
+     return {offset, stride};
+   }
+ 
++  void
++  RecordShader(PassAccesses &pass, const std::unique_ptr<SM50_SHADER_ACCESSES_DATA> &used,
++               MTLD3D12RootSignature *sig, const uint64_t *arguments) {
++    pass.shader(used.get(), descriptor_memory_, arguments, sig ? sig->SlotQwordOffsets : nullptr,
++                sig ? sig->ParameterSlots : 0, sig ? sig->UploadQwords : 0,
++                [&](uint64_t VA) { return device_->BackingMemory(VA); });
++  }
++
+   enum class DrawSource { Direct, Indirect };
+ 
+   DrawCallStatus
+@@ -680,9 +692,15 @@ public:
+ 
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+ 
++      if (TrackFrameOverlap() && type_ == D3D12_COMMAND_LIST_TYPE_DIRECT && targets_.count && targets_.colors[0].view) {
++        if (EndsOnTarget(targets_.colors[0].view->allocation))
++          render->accesses = allocator_->NewAccesses();
++      }
++
+       unsigned effective_rtvs = 0;
+       auto include = [&](const Target &t) {
+         if (TileEdges::track()) render->rememberTarget(t.view->allocation);
++        if (render->accesses) render->accesses->target(TextureMemory(t.view->allocation));
+         ++effective_rtvs;
+         render_target_width = std::min(render_target_width, t.width);
+         render_target_height = std::min(render_target_height, t.height);
+@@ -1052,7 +1070,9 @@ public:
+   bool
+   PreDispatch(bool SkipResourceBinding = false) {
+     if (list_current_encoder_type_ != EncoderType::Compute) {
+-      StartCommandListPass<ComputeEncoderData>();
++      auto *compute = StartCommandListPass<ComputeEncoderData>();
++      if (TrackFrameOverlap() && type_ == D3D12_COMMAND_LIST_TYPE_DIRECT)
++        compute->accesses = allocator_->NewAccesses();
+       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
+       dirty_state_.set(DirtyState::ComputePipelineState);
+     }
+@@ -1118,6 +1138,9 @@ public:
+       pass->dispatched = true;
+     }
+ 
++    if (auto *used = static_cast<ComputeEncoderData *>(allocator_->encoder_current)->accesses)
++      RecordShader(*used, pso_compute_->accesses, rootsig_compute_.ptr(), rootarg_compute_staging_);
++
+     auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+     cmd_dispatch.type = WMTComputeCommandDispatch;
+     cmd_dispatch.size = {X, Y, Z};
+@@ -1590,11 +1613,14 @@ public:
+   void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *CommandList) { IMPLEMENT_ME };
+ 
+   void STDMETHODCALLTYPE SetDescriptorHeaps(UINT HeapCount, ID3D12DescriptorHeap *const *Heaps) {
+-    if (!TrackVertexTextures()) return;
++    if (!TrackVertexTextures() && !TrackFrameOverlap()) return;
+     vertex_mirror_.reset();
++    descriptor_memory_.reset();
+     for (UINT i = 0; i < HeapCount; ++i)
+-      if (Heaps[i] && Heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++      if (Heaps[i] && Heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+         vertex_mirror_ = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i])->vertex_mirror;
++        descriptor_memory_ = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i])->memory;
++      }
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -1756,12 +1782,14 @@ public:
+     if (index_buffer_allocation) {
+       index_buffer_address = pView->BufferLocation;
+       index_buffer = index_buffer_allocation->buffer();
++      index_bytes = pView->SizeInBytes;
+       index_type = pView->Format == DXGI_FORMAT_R32_UINT ? WMTIndexTypeUInt32 : WMTIndexTypeUInt16;
+     } else {
+       index_buffer_address = 0;
+       index_buffer = {};
+       index_type = {};
+       index_offset = {};
++      index_bytes = 0;
+     }
+   };
+ 
+@@ -1850,6 +1878,7 @@ public:
+     encoder_info->clear_dsv = CheckedFlags;
+     encoder_info->depth_stencil = {Depth, Stencil};
+     encoder_info->attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++    if (TrackFrameOverlap()) encoder_info->memory = TextureMemory(AttachmentDesc.Texture->current());
+     encoder_info->array_length = AttachmentDesc.RenderTargetArrayLength;
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+@@ -1890,6 +1919,7 @@ public:
+     encoder_info->color = {Color[0], Color[1], Color[2], Color[3]};
+     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), encoder_info->color);
+     encoder_info->attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++    if (TrackFrameOverlap()) encoder_info->memory = TextureMemory(AttachmentDesc.Texture->current());
+     encoder_info->array_length = AttachmentDesc.RenderTargetArrayLength;
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+@@ -2097,6 +2127,16 @@ public:
+           sig && encoder->vertex_access.record(vertex_mirror_, pso_graphics_->vertex_reads, rootarg_graphics_staging_,
+                                                sig->SlotQwordOffsets, sig->ParameterSlots, sig->UploadQwords);
+     }
++    if (auto *used = encoder->accesses) {
++      auto *sig = rootsig_graphics_.ptr();
++      RecordShader(*used, pso_graphics_->vertex_accesses, sig, rootarg_graphics_staging_);
++      RecordShader(*used, pso_graphics_->pixel_accesses, sig, rootarg_graphics_staging_);
++      for (uint32_t mask = pso_graphics_->slot_mask; mask; mask &= mask - 1) {
++        const auto &view = vertex_buffers_[__builtin_ctz(mask)];
++        if (view.BufferLocation) used->read(MemoryRange::bytes(view.BufferLocation, view.SizeInBytes));
++      }
++      if (indexed) used->read(MemoryRange::bytes(index_buffer_address, index_bytes));
++    }
+     encoder->vertex_buffers &= pso_graphics_->vertex_buffers;
+     encoder->vertex_empty &= !indexed && pso_graphics_->vertex_empty;
+     encoder->outputs_only &= pso_graphics_->outputs_only;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index ba9d679..4ea8491 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -143,6 +143,27 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return lead_vertices() && (option == "1" || (option == "abba" && ((presents_ / 240 + 1) & 2)));
+   }
+ 
++  // The last render passes to a back buffer, up to the first encoder which
++  // depends on them. early_fence_ keeps the order of everything else: all
++  // work before the tail, then each encoder proven independent of it. Only
++  // mutex_commit_ guards this. It persists between submissions and frames.
++  WMT::Reference<WMT::Fence> early_fence_;
++  bool overlap_abba_ = false;
++  bool tail_open_ = false;
++  unsigned overtaken_ = 0;
++  FrameTail tail_;
++  TextureWrites tail_outputs_;
++
++  bool overlap_frames() const {
++    return early_fence_ && lead_vertices() && (!overlap_abba_ || ((presents_ / 240 + 1) & 2));
++  }
++
++  // The next encoder depends on the tail, or cannot prove otherwise. Return
++  // whether it must also wait for work that has already overtaken the tail.
++  bool closeTail() {
++    return std::exchange(tail_open_, false) && overtaken_;
++  }
++
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+@@ -151,6 +172,27 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   // Diagnostics for the offscreen lab. The completion worker already waits
+   // for each buffer. Don't serialize encoding or log in the measured loop.
++  struct Overlap {
++    // Opened and extended tails, passes to a back buffer which could not be
++    // one, then encoders and vertex stages which ran ahead of a tail.
++    unsigned opened = 0, extended = 0, refused = 0, encoders = 0, vertices = 0;
++    // Why each tail closed: unknown memory, a real conflict, or the next pass.
++    unsigned unknown = 0, conflict = 0, ordered = 0;
++    void add(const Overlap &o) {
++      opened += o.opened;
++      extended += o.extended;
++      refused += o.refused;
++      encoders += o.encoders;
++      vertices += o.vertices;
++      unknown += o.unknown;
++      conflict += o.conflict;
++      ordered += o.ordered;
++    }
++    std::string text() const {
++      return str::format(opened, " ", extended, " ", refused, " ", encoders, " ", vertices, " ", unknown, " ",
++                         conflict, " ", ordered);
++    }
++  };
+   struct Timing {
+     unsigned joined = 0;
+     uint64_t joined_pixels = 0;
+@@ -165,7 +207,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     unsigned distributed = 0;
+     bool lead = false;
+     bool texture_lead = false;
++    bool overlap_policy = false;
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++    Overlap overlap;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -183,6 +227,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     uint64_t clear_pixels = 0, folded_pixels = 0;
+     unsigned folded = 0, repeated = 0, parallel = 0, distributed = 0;
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++    Overlap overlap;
+ 
+     unsigned count = 0;
+     void add(const Timing &s, WMTTimeRange *ranges) {
+@@ -201,6 +246,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       empty_inputs += s.empty_inputs;
+       buffer_inputs += s.buffer_inputs;
+       texture_inputs += s.texture_inputs;
++      overlap.add(s.overlap);
+       clear_pixels += s.clear_pixels;
+       folded_pixels += s.folded_pixels;
+       if (s.failed || !ranges || !wmt_add_time(ranges, &count, sample_limit, s.start, s.end, &busy)) {
+@@ -221,6 +267,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         Logger::info(str::format("LABTEXTUREWINDOW ", s.ticket + 1, " ", unsigned(s.texture_lead), " ", texture_inputs));
+       if (TileEdges::enabled())
+         Logger::info(str::format("LABTILES ", joined, " ", joined_pixels));
++      if (TrackFrameOverlap())
++        Logger::info(str::format("LABOVERLAP ", s.ticket + 1, " ", unsigned(s.overlap_policy), " ", overlap.text()));
+       *this = {};
+     }
+   };
+@@ -488,7 +536,9 @@ public:
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+       unsigned parallel = 0, joined = 0, distributed = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++      Overlap overlap;
+       for (const auto &s : samples_) {
++        overlap.add(s.overlap);
+         texture_inputs += s.texture_inputs;
+         empty_inputs += s.empty_inputs;
+         buffer_inputs += s.buffer_inputs;
+@@ -506,6 +556,8 @@ public:
+         Logger::info(str::format("LABGRID ", distributed));
+       if (TrackVertexTextures())
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
++      if (early_fence_)
++        Logger::info(str::format("LABOVERLAP ", overlap.text()));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+@@ -535,6 +587,10 @@ public:
+     if ((lead_abba_ || lead == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+         metal_device.supportsFamily(WMTGPUFamilyApple9))
+       buffer_fence_ = metal_device.newFence();
++    if (buffer_fence_ && TrackFrameOverlap()) {
++      overlap_abba_ = env::getEnvVar("DXMT_LAB_OVERLAP") == "abba";
++      early_fence_ = metal_device.newFence();
++    }
+ 
+     WMT::Reference<WMT::Error> err;
+     auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
+@@ -609,6 +665,23 @@ public:
+     static const bool heap_abba = env::getEnvVar("DXMT_LAB_HEAP_LEAD") == "abba";
+     const bool heap_lead = lead && TileEdges::trackHeapBuffers() && (!heap_abba || ((presents_ / 240 + 1) & 2));
+     const bool track = lead_textures();
++    const bool overlap = overlap_frames();
++    // Skip this submission's tail for a single encoder, or close it.
++    auto overtake = [&](FrameTail::Verdict verdict) {
++      auto &stats = scope.inflight.stats.overlap;
++      if (verdict == FrameTail::Free) {
++        ++overtaken_;
++        ++stats.encoders;
++        return true;
++      }
++      ++(verdict == FrameTail::Unknown ? stats.unknown : stats.conflict);
++      return false;
++    };
++    // An encoder that cannot overtake follows both orders from here on.
++    auto join = [&] {
++      if (tail_open_) ++scope.inflight.stats.overlap.unknown;
++      return closeTail();
++    };
+     TextureWrites written;
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+@@ -677,8 +750,11 @@ public:
+             if (timing_) ++scope.inflight.stats.render;
+             auto encoder = cmdbuf.renderCommandEncoder(info);
+             encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+-            encoder.waitForFence(fence_, WMTRenderStageFragment);
+-            encoder.updateFence(fence_, WMTRenderStageFragment);
++            const bool early = overlap && tail_open_ && !visibility_buffer && overtake(tail_.write(data->memory));
++            const auto &order = early ? early_fence_ : fence_;
++            if (!early && closeTail()) encoder.waitForFence(early_fence_, WMTRenderStageFragment);
++            encoder.waitForFence(order, WMTRenderStageFragment);
++            encoder.updateFence(order, WMTRenderStageFragment);
+             encoder.endEncoding();
+           }
+           break;
+@@ -742,6 +818,7 @@ public:
+           if (data->cmd_prepass_tail->type != WMTComputeCommandNop) {
+             if (timing_) ++scope.inflight.stats.compute;
+             auto encoder = cmdbuf.computeCommandEncoder(false);
++            if (join()) encoder.waitForFence(early_fence_);
+             encoder.waitForFence(fence_);
+             encoder.encodeCommands(&data->cmd_prepass_head);
+             encoder.updateFence(fence_);
+@@ -772,6 +849,18 @@ public:
+           bool keep = seeded && producer(data) && (simple ||
+               (track && !frozen && !visibility_buffer && data->has_draws && data->outputs_only &&
+                !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop));
++          // Every shared stream must be able to end the frame.
++          const bool to_screen = overlap && data->accesses;
++          bool ends = to_screen && !visibility_buffer && data->endsFrame();
++          // This vertex stage follows everything but the tail, which writes
++          // nothing except dedicated color. No edge can name anything else.
++          auto apart = [&](const RenderEncoderData *stream) {
++            return stream->has_draws && stream->outputs_only && !stream->use_visibility_result &&
++                   stream->cmd_prepass_tail->type == WMTComputeCommandNop &&
++                   (stream->vertex_buffers || (track && stream->vertex_access.independent(tail_outputs_)));
++          };
++          const bool overtaken = tail_open_ && overtaken_;
++          bool ahead = overlap && overtaken && !visibility_buffer && apart(data);
+           while (TileEdges::enabled() && !visibility_buffer) {
+             auto *neighbor = current->next;
+             const bool across = !neighbor;
+@@ -786,6 +875,8 @@ public:
+             empty &= candidate->vertex_empty;
+             early = early && check(candidate);
+             keep = keep && producer(candidate);
++            ends = ends && candidate->endsFrame();
++            ahead = ahead && apart(candidate);
+             if (across) ++i;
+             current = data = candidate;
+             if (timing_) {
+@@ -795,7 +886,53 @@ public:
+               s.repeated += data->repeated_bindings;
+             }
+           }
+-          if (empty || early) {
++          // Two references to the same list can have identical stream pointers.
++          auto streams = [&](auto &&visit) {
++            unsigned at = list_index;
++            for (const auto *stream = first;;) {
++              visit(stream);
++              if (at == i && stream == data) break;
++              auto *following = stream->next;
++              if (!following)
++                following = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[++at])->entry;
++              stream = static_cast<RenderEncoderData *>(following);
++            }
++          };
++          bool opens = false;
++          if (ends && !overtaken) {
++            opens = !tail_open_;
++            if (opens) {
++              tail_.clear();
++              tail_outputs_ = {};
++            }
++            streams([&](const RenderEncoderData *stream) {
++              ends = ends && tail_.add(*stream->accesses);
++              if (track) stream->recordOutputs(tail_outputs_);
++            });
++          } else {
++            ends = false;
++          }
++          if (!ends) opens = false;
++          if (timing_ && to_screen) {
++            auto &stats = scope.inflight.stats.overlap;
++            ++(!ends ? stats.refused : opens ? stats.opened : stats.extended);
++          }
++          const bool merged = overtaken;
++          if (!ends && tail_open_) {
++            closeTail();
++            if (timing_) ++scope.inflight.stats.overlap.ordered;
++          }
++          if (merged) {
++            if (!ahead) {
++              for (const auto &order : {early_fence_, fence_})
++                encoder.waitForFence(order, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
++            } else {
++              const bool none = first->vertex_empty && empty;
++              encoder.waitForFence(early_fence_, none ? WMTRenderStageFragment : WMTRenderStageVertex);
++              encoder.waitForFence(fence_, WMTRenderStageFragment);
++              if (timing_) ++scope.inflight.stats.overlap.vertices;
++            }
++          } else if (empty || early) {
+             if (!empty) encoder.waitForFence(buffer_fence_, WMTRenderStageVertex);
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
+             if (timing_) {
+@@ -807,8 +944,15 @@ public:
+             encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           }
+           keep &= !data->trailing.blocked;
+-          if (track && keep && !frozen) written = {};
+-          // Two references to the same list can have identical stream pointers.
++          // This pass writes the fence from here. The other one now has the
++          // order without the tail, so it cannot also become the vertex fence.
++          if (opens) {
++            std::swap(fence_, early_fence_);
++            tail_open_ = true;
++            overtaken_ = 0;
++            keep &= frozen;
++          }
++          if (track && keep && !frozen) written = merged ? tail_outputs_ : TextureWrites{};
+           for (auto *stream = first;;) {
+             if (track && keep) stream->recordOutputs(written);
+             encoder.encodeCommands(&stream->cmd_head);
+@@ -821,7 +965,7 @@ public:
+           // Check all heaps on every submission, even on replay of a closed
+           // list. A possible buffer alias advances both paths. The fragment
+           // wait still orders every texture access against prior outputs.
+-          if (keep && !frozen) std::swap(fence_, buffer_fence_);
++          if (keep && !frozen) std::swap(merged ? early_fence_ : fence_, buffer_fence_);
+           frozen = keep;
+           seeded = true;
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+@@ -832,6 +976,7 @@ public:
+           auto data = static_cast<BlitEncoderData *>(current);
+           if (timing_) ++scope.inflight.stats.blit;
+           auto encoder = cmdbuf.blitCommandEncoder();
++          if (join()) encoder.waitForFence(early_fence_);
+           encoder.waitForFence(fence_);
+           encoder.encodeCommands(&data->cmd_head);
+           encoder.updateFence(fence_);
+@@ -844,9 +989,13 @@ public:
+           const bool concurrent = data->independent && !data->generated && parallel_compute();
+           if (timing_ && concurrent) ++scope.inflight.stats.parallel;
+           auto encoder = cmdbuf.computeCommandEncoder(concurrent);
+-          encoder.waitForFence(fence_);
++          const bool early = overlap && tail_open_ && !visibility_buffer &&
++                             overtake(data->generated ? FrameTail::Unknown : tail_.check(data->accesses));
++          const auto &order = early ? early_fence_ : fence_;
++          if (!early && closeTail()) encoder.waitForFence(early_fence_);
++          encoder.waitForFence(order);
+           encoder.encodeCommands(&data->cmd_head);
+-          encoder.updateFence(fence_);
++          encoder.updateFence(order);
+           encoder.endEncoding();
+           if (track) seeded = true;
+           break;
+@@ -863,6 +1012,7 @@ public:
+ 
+           if (timing_) ++scope.inflight.stats.render;
+           auto encoder = cmdbuf.renderCommandEncoder(info);
++          if (join()) encoder.waitForFence(early_fence_, WMTRenderStageFragment);
+           encoder.waitForFence(fence_, WMTRenderStageFragment);
+           encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+@@ -874,6 +1024,7 @@ public:
+           auto data = static_cast<OcclusionQueryResolveEncoderData *>(current);
+           if (timing_) ++scope.inflight.stats.compute;
+           auto encoder = cmdbuf.computeCommandEncoder(false);
++          if (join()) encoder.waitForFence(early_fence_);
+           encoder.waitForFence(fence_);
+ 
+           {
+@@ -990,6 +1141,7 @@ public:
+       scope.inflight.stats.small_tiles = gridLimit() != 0;
+       scope.inflight.stats.lead = lead_vertices();
+       scope.inflight.stats.texture_lead = lead_textures();
++      scope.inflight.stats.overlap_policy = overlap_frames();
+     }
+     ++presents_;
+     auto &cmdbuf = scope.inflight.cmdbuf;
+@@ -997,10 +1149,18 @@ public:
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
+     auto &view = g->texture->view(g->texture->fullView);
+ 
++    // Presentation reads one back buffer. It joins an unbroken tail. If work
++    // has already overtaken, or this image is unknown, restore the full order.
++    bool merged = false;
++    if (tail_open_ && (overtaken_ || !tail_.read(TextureMemory(g->texture->current())))) merged = closeTail();
++
+     auto state = presenter->synchronizeLayerProperties();
+     auto drawable = presenter->encodeCommands(
+         cmdbuf, view.texture, state.metadata,
+-        [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
++        [&](auto encoder) {
++          if (merged) encoder.waitForFence(early_fence_, WMTRenderStageFragment);
++          encoder.waitForFence(fence_, WMTRenderStageFragment);
++        },
+         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+     );
+ 
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 8dbc777..4b2fc3c 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -92,6 +92,11 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+       staging_ids_[index] = identity;
+   }
+ 
++  // Every path which writes a row must describe it. Unknown is always safe.
++  void describe(UINT index, MemoryRange range, uint64_t counter = 0) {
++    if (memory) memory->set(index, range, counter);
++  }
++
+   uintptr_t textureIdentity(UINT index) const {
+     if (vertex_mirror)
+       return vertex_mirror->entries[index].load(std::memory_order_acquire);
+@@ -131,6 +136,12 @@ public:
+       if (!staging_ids_)
+         return E_OUTOFMEMORY;
+     }
++    if (TrackFrameOverlap()) {
++      // Without this table the queue keeps its ordinary order.
++      memory = std::shared_ptr<DescriptorMemory>(
++          new (std::nothrow) DescriptorMemory(pDesc->NumDescriptors, sizeof(ShaderVisibleDescriptorGPUStorage)));
++      if (memory && !*memory) memory.reset();
++    }
+ 
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+       const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
+@@ -152,6 +163,7 @@ public:
+         buffer_ = nullptr;
+         return E_OUTOFMEMORY;
+       }
++      if (memory) memory->base = argument_buffer_gpu_address_;
+       if (TrackVertexTextures()) {
+         try {
+           vertex_mirror = std::make_shared<VertexMirror>(argument_buffer_gpu_address_, pDesc->NumDescriptors,
+@@ -240,6 +252,7 @@ public:
+       gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
+     }
+     publish(Index, Type::SRVTexture, identity);
++    if (memory) describe(Index, TextureMemory(Texture->current()));
+     return S_OK;
+   }
+     virtual HRESULT
+@@ -252,6 +265,7 @@ public:
+       gpu_storage.ConstantBuffer.size = SizeInBytes;
+     }
+     publish(Index, Type::ConstantBuffer);
++    describe(Index, VA ? MemoryRange::bytes(VA, SizeInBytes) : MemoryRange::none());
+     return S_OK;
+   }
+ 
+@@ -267,6 +281,7 @@ public:
+     }
+     std::construct_at(&uavs_[Index].UAVTexture, UAVTextureCPUStorage{Texture, View});
+     publish(Index, Type::UAVTexture);
++    if (memory) describe(Index, TextureMemory(Texture->current()));
+     return S_OK;
+   }
+ 
+@@ -287,6 +302,7 @@ public:
+     }
+     std::construct_at(&uavs_[Index].UAVTexelBuffer, UAVTexelBufferCPUStorage{UAVBuffer, View, Slice});
+     publish(Index, Type::UAVTexelBuffer);
++    if (memory) describe(Index, BufferMemory(UAVBuffer, Slice));
+     return S_OK;
+   }
+ 
+@@ -308,6 +324,9 @@ public:
+     }
+     std::construct_at(&uavs_[Index].UAVBuffer, UAVBufferCPUStorage{UAVBuffer, Slice});
+     publish(Index, Type::UAVBuffer);
++    if (memory)
++      describe(Index, BufferMemory(UAVBuffer, Slice),
++               UAVBuffer && Counter ? Counter->current()->gpuAddress() + CounterOffsetInBytes : 0);
+     return S_OK;
+   }
+ 
+@@ -326,6 +345,7 @@ public:
+       }
+     }
+     publish(Index, Type::SRVTexelBuffer);
++    if (memory) describe(Index, BufferMemory(Buffer, Slice));
+     return S_OK;
+   }
+ 
+@@ -344,6 +364,7 @@ public:
+       gpu_storage.SRVBuffer.padding = zero_address_;
+     }
+     publish(Index, Type::SRVBuffer);
++    if (memory) describe(Index, BufferMemory(Buffer, Slice));
+     return S_OK;
+   }
+ 
+@@ -361,6 +382,7 @@ public:
+       gpu_storage.ZeroFilled = {0, 0, 0, zero_address_};
+     }
+     publish(Index, Type::Null);
++    describe(Index, MemoryRange::none());
+     return S_OK;
+   }
+ 
+@@ -378,6 +400,7 @@ public:
+       gpu_storage.ZeroFilled = {{}};
+     }
+     publish(Index, Type::Null);
++    describe(Index, MemoryRange::none());
+     return S_OK;
+   }
+ 
+@@ -405,6 +428,12 @@ public:
+       }
+       dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
+       dst->publish(DescriptorTo + i, kind, identity);
++      if (dst->memory) {
++        if (memory)
++          dst->memory->copy(DescriptorTo + i, *memory, From + i);
++        else
++          dst->describe(DescriptorTo + i, MemoryRange::unknown());
++      }
+     }
+   }
+ };
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index b9d9799..8500986 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -20,6 +20,7 @@
+ #include "d3d12.h"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_texture.hpp"
++#include "frame_overlap.hpp"
+ #include <atomic>
+ #include <memory>
+ #include "util_env.hpp"
+@@ -38,6 +39,42 @@ TrackVertexTextures() {
+   return option == "1" || option == "abba";
+ }
+ 
++// Let the start of a frame overtake the last passes of the previous one.
++// "offscreen" treats any committed BGRA8 target as a back buffer, for tests.
++inline bool
++TrackFrameOverlap() {
++  static const auto option = env::getEnvVar("DXMT_LAB_OVERLAP");
++  return option == "1" || option == "abba" || option == "offscreen";
++}
++
++inline bool
++EndsOnTarget(const TextureAllocation *allocation) {
++  static const bool offscreen = env::getEnvVar("DXMT_LAB_OVERLAP") == "offscreen";
++  if (!allocation) return false;
++  return allocation->presentable || (offscreen && !allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap) &&
++                                     allocation->descriptor->pixelFormat() == WMTPixelFormatBGRA8Unorm);
++}
++
++// The memory a whole texture can use. Different views, mips and slices of one
++// texture count as the same memory. A placed one is comparable to a buffer.
++inline MemoryRange
++TextureMemory(const TextureAllocation *allocation) {
++  if (!allocation || allocation->flags().test(TextureAllocationFlag::Shared)) return MemoryRange::unknown();
++  if (!allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap)) return MemoryRange::object(allocation);
++  if (!allocation->heap_address || !allocation->placement_bytes) return MemoryRange::unknown();
++  return MemoryRange::bytes(allocation->heap_address + allocation->placement_begin, allocation->placement_bytes);
++}
++
++inline MemoryRange
++BufferMemory(Buffer *buffer, BufferSlice slice) {
++  if (!buffer) return MemoryRange::none();
++  // Slices hold 32-bit offsets. Do not guess about anything larger.
++  const uint64_t length = buffer->length();
++  if (length > UINT32_MAX || slice.byteOffset > length || slice.byteLength > length - slice.byteOffset)
++    return MemoryRange::unknown();
++  return MemoryRange::bytes(buffer->current()->gpuAddress() + slice.byteOffset, slice.byteLength);
++}
++
+ // Key by allocation, never by view, mip or slice. Placed textures on a
+ // heap all use the same lifetime token, including different aliases.
+ inline uintptr_t
+@@ -163,6 +200,7 @@ struct UAVLookup {
+ class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+ public:
+   std::shared_ptr<VertexMirror> vertex_mirror;
++  std::shared_ptr<DescriptorMemory> memory;
+   virtual HRESULT
+   AddShaderResourceView(UINT Index, Texture *Texture, TextureViewKey View, FLOAT ResourceMinLODClamp) = 0;
+ 
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 9adf3f4..927f801 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -142,6 +142,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   dxmt::mutex residency_lock_;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
++  std::map<uint64_t, uint64_t> backing_;
+ 
+   InternalCommandLibrary command_library;
+   FormatCapabilityInspector format_inspector_;
+@@ -1516,6 +1517,28 @@ public:
+     return iter->second;
+   }
+ 
++  MemoryRange
++  BackingMemory(uint64_t VA) final {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    auto next = backing_.upper_bound(VA);
++    if (next == backing_.begin()) return MemoryRange::unknown();
++    --next;
++    const uint64_t offset = VA - next->first;
++    return offset < next->second ? MemoryRange::bytes(VA, next->second - offset) : MemoryRange::unknown();
++  }
++
++  void
++  RegisterBacking(uint64_t VA, uint64_t Size) final {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    backing_[VA] = Size;
++  }
++
++  void
++  UnregisterBacking(uint64_t VA) final {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    backing_.erase(VA);
++  }
++
+   InternalCommandLibrary &
+   GetLib() {
+     return command_library;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b0f795e..85bfe72 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -135,6 +135,7 @@ public:
+   WMT::Reference<WMT::Heap> heap;
+   std::shared_ptr<std::atomic_bool> has_buffers;
+   std::shared_ptr<HeapBufferPages> buffer_pages;
++  uint64_t gpu_address = 0;
+ };
+ 
+ class MTLD3D12Fence : public ID3D12Fence1 {
+@@ -178,6 +179,15 @@ public:
+   size_t query_count;
+ };
+ 
++// A compile fills this in. Until then it names nothing.
++inline std::unique_ptr<SM50_SHADER_ACCESSES_DATA>
++RequestAccesses(void *next) {
++  auto out = std::make_unique<SM50_SHADER_ACCESSES_DATA>();
++  out->next = next;
++  out->type = SM50_SHADER_ACCESSES;
++  return out;
++}
++
+ class MTLD3D12PipelineState : public ID3D12PipelineState {
+ public:
+   UINT IsComputePipelineState;
+@@ -190,6 +200,7 @@ public:
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+ public:
+   SM50_SHADER_VERTEX_READS_DATA vertex_reads{};
++  std::unique_ptr<SM50_SHADER_ACCESSES_DATA> vertex_accesses, pixel_accesses;
+   bool outputs_only = false;
+   bool vertex_buffers = false, vertex_empty = false;
+   uint32_t slot_mask = 0;
+@@ -218,6 +229,7 @@ class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
+ public:
+   WMT::Reference<WMT::ComputePipelineState> pso;
+   WMTSize threadgroup_size;
++  std::unique_ptr<SM50_SHADER_ACCESSES_DATA> accesses;
+ 
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+@@ -254,6 +266,13 @@ public:
+ 
+   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+ 
++  // From an address to the end of the heap or committed buffer around it.
++  virtual MemoryRange BackingMemory(uint64_t VA) = 0;
++
++  virtual void RegisterBacking(uint64_t VA, uint64_t Size) = 0;
++
++  virtual void UnregisterBacking(uint64_t VA) = 0;
++
+   virtual InternalCommandLibrary& GetLib() = 0;
+ 
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+diff --git a/src/d3d12/d3d12_heap.cpp b/src/d3d12/d3d12_heap.cpp
+index 2bb087d..956ac39 100644
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -30,6 +30,8 @@ public:
+   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
+ 
+   ~MTLD3D12HeapImpl() {
++    if (gpu_address)
++      device_->UnregisterBacking(gpu_address);
+     if (heap)
+       device_->UnregisterResidency(heap);
+     heap = {};
+@@ -103,6 +105,17 @@ public:
+     if (has_buffers && TrackVertexTextures() && pDesc->SizeInBytes && size_aligned <= UINT32_MAX)
+       buffer_pages = std::make_shared<HeapBufferPages>(pDesc->SizeInBytes);
+ 
++    // A heap has no address of its own. Ask a small buffer at its start. The
++    // same 32-bit limit applies to the size of anything placed inside it.
++    if (TrackFrameOverlap() && size_aligned <= UINT32_MAX &&
++        !(pDesc->Flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER))) {
++      Rc<Buffer> start = new Buffer(16, device_->GetMTLDevice());
++      start->rename(start->allocate({}, heap, 0));
++      gpu_address = start->current()->gpuAddress();
++      if (gpu_address)
++        device_->RegisterBacking(gpu_address, size_aligned);
++    }
++
+     device_->RegisterResidency(heap);
+ 
+     return S_OK;
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index a2a4f46..59bb6f0 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -49,6 +49,10 @@ public:
+       rootsig.bytecode_length = pDesc->CS.BytecodeLength;
+     }
+     rootsig.next = nullptr;
++    if (TrackFrameOverlap()) {
++      accesses = RequestAccesses(nullptr);
++      rootsig.next = accesses.get();
++    }
+ 
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 324ef69..18fca09 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -612,9 +612,14 @@ public:
+         inputs.next = vs_root.next;
+         vs_root.next = &inputs;
+       }
++      void *vertex_outputs = vs_root.next;
++      if (TrackFrameOverlap()) {
++        vertex_accesses = RequestAccesses(vs_root.next);
++        vs_root.next = vertex_accesses.get();
++      }
+ #if UINTPTR_MAX == UINT64_MAX
+       vs_hit = vs_cache.find(vs_root, common, &data_ia_layout,
+-                             vs_root.next == &inputs ? &inputs : nullptr, nullptr, ref_vs);
++                             vertex_outputs == &inputs ? &inputs : nullptr, nullptr, ref_vs, vertex_accesses.get());
+       if (!vs_hit)
+ #endif
+       {
+@@ -655,7 +660,10 @@ public:
+       auto lib = metal.newLibrary(data, err);
+       vs_func = lib.newFunction("vs_main");
+ #if UINTPTR_MAX == UINT64_MAX
+-      vs_cache.compiled(out, inputs, vs_func, ref_vs);
++      if (vertex_accesses)
++        vs_cache.compiled(out, inputs, vs_func, ref_vs, *vertex_accesses);
++      else
++        vs_cache.compiled(out, inputs, vs_func, ref_vs);
+ #endif
+       return S_OK;
+     };
+@@ -730,9 +738,13 @@ public:
+         rootsig.bytecode_length = pDesc->PS.BytecodeLength;
+       }
+       rootsig.next = &data_ps;
++      if (TrackFrameOverlap()) {
++        pixel_accesses = RequestAccesses(rootsig.next);
++        rootsig.next = pixel_accesses.get();
++      }
+ 
+ #if UINTPTR_MAX == UINT64_MAX
+-      ps_hit = ps_cache.find(rootsig, pixel_common, nullptr, nullptr, &data_ps, ref_ps);
++      ps_hit = ps_cache.find(rootsig, pixel_common, nullptr, nullptr, &data_ps, ref_ps, pixel_accesses.get());
+       if (!ps_hit)
+ #endif
+       {
+@@ -791,16 +803,29 @@ public:
+         auto lib = metal.newLibrary(data, err);
+         ps_func = lib.newFunction(ps_name.c_str());
+ #if UINTPTR_MAX == UINT64_MAX
+-        ps_cache.compiled(out, {}, ps_func, ref_ps);
++        if (pixel_accesses)
++          ps_cache.compiled(out, {}, ps_func, ref_ps, *pixel_accesses);
++        else
++          ps_cache.compiled(out, {}, ps_func, ref_ps);
+ #endif
+       }
+     }
+ 
++    // The chains end here. Without a pixel shader there is nothing to add.
++    if (TrackFrameOverlap()) {
++      if (!pDesc->PS.pShaderBytecode) {
++        pixel_accesses = RequestAccesses(nullptr);
++        pixel_accesses->complete = 1;
++      }
++      pixel_accesses->next = nullptr;
++    }
++
+     // A pixel cache hit can leave a cold vertex stage to finish.
+     if (need_vertex && FAILED(hr = vertex(vertex_args)))
+       return hr;
+     vertex_reads = inputs;
+     vertex_reads.next = nullptr;
++    if (vertex_accesses) vertex_accesses->next = nullptr;
+ 
+     // PSO
+     {
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index a208f17..4e50a06 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -546,7 +546,10 @@ public:
+         backbuffers_.clear();
+         return E_FAIL;
+       }
+-      backbuffers_.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
++      auto *resource = reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr());
++      if (resource->texture && resource->texture->current())
++        resource->texture->current()->presentable = true;
++      backbuffers_.push_back(resource);
+     }
+ 
+     return S_OK;
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 577dcbf..f16ad33 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -272,6 +272,7 @@ public:
+         allocation->heap_buffer_pages = pHeap->buffer_pages;
+         allocation->placement_begin = HeapOffset;
+         allocation->placement_bytes = allocation_bytes;
++        allocation->heap_address = pHeap->gpu_address;
+       }
+     } else {
+       texture->rename(texture->allocate(flags));
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 5c0d867..0c6cce3 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -260,6 +260,9 @@ public:
+   std::shared_ptr<const std::atomic_bool> heap_has_buffers;
+   std::shared_ptr<const HeapBufferPages> heap_buffer_pages;
+   uint64_t placement_begin = 0, placement_bytes = 0;
++  // GPU address of the heap, or zero when it cannot be trusted.
++  uint64_t heap_address = 0;
++  bool presentable = false;
+   void *mappedMemory;
+   uint64_t gpuResourceID;
+   mach_port_t machPort;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 7defa2f..441e4cc 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2678,7 +2678,8 @@ sm50_compilation_argument32_convert(
+       // The paired request contains 64-bit pointers and has no WoW64 variant.
+       break;
+     case SM50_SHADER_VERTEX_READS:
+-      // This optional output is available only to the 64-bit client.
++    case SM50_SHADER_ACCESSES:
++      // These optional outputs are available only to the 64-bit client.
+       break;
+     case SM50_SHADER_COMMON: {
+       struct SM50_SHADER_COMMON_DATA32 *src = (void *)args32;

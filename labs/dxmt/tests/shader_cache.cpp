@@ -81,9 +81,10 @@ using Store=dxmt::GraphicsShaderCache;
 using Lookup=Store::Lookup;
 using Reflection=MTL_SHADER_REFLECTION;
 using Reads=SM50_SHADER_VERTEX_READS_DATA;
+using Accesses=SM50_SHADER_ACCESSES_DATA;
 using dxmt::Logger;
 struct Args {
-  bool vs,tracked;
+  bool vs,tracked,accessed;
   std::vector<unsigned char> code;
   unsigned label,root=3,air=31337;
   SM50_SHADER_COMMON_DATA common{nullptr,SM50_SHADER_COMMON,SM50_SHADER_METAL_310,SM50_SHADER_FLAG_PIXEL_LOOPS};
@@ -91,30 +92,38 @@ struct Args {
   SM50_SHADER_IA_INPUT_LAYOUT_DATA ia{&common,SM50_SHADER_IA_INPUT_LAYOUT,SM50_INDEX_BUFFER_FORMAT_NONE,2,1,elements};
   SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common,SM50_SHADER_PSO_PIXEL_SHADER,~0u,false,false,0,{7}};
   Reads reads{};
+  Accesses accesses{};
   SM50_SHADER_ROOT_SIGNATURE_DATA sig{};
   Reflection actual{};
-  Args(unsigned id,bool vertex=false,size_t len=16,bool embed=false,bool track=true)
-    : vs(vertex),tracked(vs&&track),code(len,0x51),label(id) {
+  Args(unsigned id,bool vertex=false,size_t len=16,bool embed=false,bool track=true,bool access=false)
+    : vs(vertex),tracked(vs&&track),accessed(access),code(len,0x51),label(id) {
     CHECK(len>=sizeof(id)); std::memcpy(code.data(),&id,sizeof(id));
     if (vs) actual.VertexInputs={SM50_OUTPUTS_ONLY,SM50_VERTEX_BUFFERS,id&1?SM50_VERTEX_EMPTY:0u};
     else actual.PixelShader={1,id&1,SM50_OUTPUTS_ONLY};
     if (tracked) { reads.next=&ia; reads.type=SM50_SHADER_VERTEX_READS; }
     void *next=vs?(tracked?static_cast<void*>(&reads):&ia):static_cast<void*>(&ps);
+    if (accessed) { accesses.next=next; accesses.type=SM50_SHADER_ACCESSES; next=&accesses; }
     sig={next,SM50_SHADER_ROOT_SIGNATURE,embed?static_cast<const void*>(code.data()):&root,embed?len:sizeof(root)};
   }
   Args(const Args&)=delete;
   bool reflect(Lookup &l,Reflection &r) { return l.reflect({code.data(),code.size()},vs,r); }
   bool find(Lookup &l,const Reflection &r) {
-    return l.find(sig,common,vs?&ia:nullptr,tracked?&reads:nullptr,vs?nullptr:&ps,r);
+    return l.find(sig,common,vs?&ia:nullptr,tracked?&reads:nullptr,vs?nullptr:&ps,r,accessed?&accesses:nullptr);
   }
   Reads compiledReads() {
     Reads r=reads;
     if(tracked) { r.count=2; r.slots[0]={1,3,5}; r.slots[1]={label,4,7}; }
     return r;
   }
+  Accesses compiledAccesses() {
+    Accesses r=accesses;
+    if(accessed) { r.complete=1; r.count=2; r.ranges[0]={1,2,3,4,0}; r.ranges[1]={label,5,6,7,1}; }
+    return r;
+  }
   void compile(Lookup &l) {
     auto fn=WMT::make(label);
-    l.compiled({&air,sizeof(air)},compiledReads(),fn,actual);
+    if(accessed) l.compiled({&air,sizeof(air)},compiledReads(),fn,actual,compiledAccesses());
+    else l.compiled({&air,sizeof(air)},compiledReads(),fn,actual);
     WMT::check(fn.handle,label);
   }
   void exercise(Store &s,bool verify,int expect=-1) {
@@ -132,6 +141,11 @@ struct Args {
       CHECK(reads.next==&ia && reads.type==SM50_SHADER_VERTEX_READS && reads.count==2);
       CHECK(reads.slots[0].parameter==1 && reads.slots[0].qword==3 && reads.slots[0].offset==5);
       CHECK(reads.slots[1].parameter==label && reads.slots[1].qword==4 && reads.slots[1].offset==7);
+    }
+    if(accessed) {
+      auto same=compiledAccesses(); void *next=vs?(tracked?static_cast<void*>(&reads):&ia):static_cast<void*>(&ps);
+      CHECK(accesses.next==next && accesses.type==SM50_SHADER_ACCESSES && accesses.complete==1 && accesses.count==2);
+      CHECK(!std::memcmp(accesses.ranges,same.ranges,2*sizeof(same.ranges[0])));
     }
     if(!(label%7)) std::this_thread::yield();
     WMT::check(l.handle(),label);
@@ -339,9 +353,46 @@ static void race(unsigned workers,bool verify) {
   CHECK(c.reused+c.verified+c.stored+c.bypass==c.attempts);
   CHECK(verify ? (!c.reused && c.verified>0) : (!c.verified && c.reused>0));
 }
+// The list of memory accesses is one more output. Functions compiled with and
+// without it never replace each other, and a changed list is a mismatch.
+static void accesses(bool verify,bool vs) {
+  {
+    Store s(verify);
+    Args(61,vs).exercise(s,verify,0);
+    Args(61,vs,16,false,true,true).exercise(s,verify,0);
+    Args(61,vs,16,false,true,true).exercise(s,verify,!verify);
+    Args(61,vs).exercise(s,verify,!verify);
+    for(unsigned bad=0;bad<4;++bad) {
+      Args a(61,vs,16,false,true,true); Lookup l(&s); Reflection ref{};
+      if(bad==0) a.accesses.count=1;
+      if(bad==1) a.accesses.complete=1;
+      if(bad==2) a.accesses.type=SM50_SHADER_COMMON;
+      if(bad==3) a.accesses.next=&a.common;
+      if(!a.reflect(l,ref)) ref=a.actual;
+      CHECK(!a.find(l,ref));
+    }
+  }
+  CHECK(Logger::last.stored==2 && !Logger::last.mismatch && !WMT::live);
+  if(!verify) return;
+  for(unsigned bad=0;bad<3;++bad) {
+    {
+      Store s(true);
+      Args(61,vs,16,false,true,true).exercise(s,true,0);
+      Args a(61,vs,16,false,true,true); Lookup l(&s); Reflection ref{};
+      CHECK(!a.reflect(l,ref) && !a.find(l,a.actual));
+      auto other=a.compiledAccesses();
+      if(bad==0) other.complete=0;
+      if(bad==1) --other.count;
+      if(bad==2) ++other.ranges[1].offset;
+      l.compiled({&a.air,sizeof(a.air)},a.compiledReads(),WMT::make(61),a.actual,other);
+    }
+    CHECK(Logger::last.mismatch==1 && !WMT::live);
+  }
+}
 int main() {
   for(bool vs : {false,true}) {
     basic(false,vs); basic(true,vs); live_reader(vs); changes(vs); conflict(vs);
+    accesses(false,vs); accesses(true,vs);
   }
   for(unsigned test=0;test<4;++test) corrupt(test);
   for(bool verify:{false,true})

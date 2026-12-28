@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -22,6 +23,7 @@ class GraphicsShaderCache {
   using Function = WMT::Reference<WMT::Function>;
   using Reflection = MTL_SHADER_REFLECTION;
   using Reads = SM50_SHADER_VERTEX_READS_DATA;
+  using Accesses = SM50_SHADER_ACCESSES_DATA;
   using Bitcode = SM50_COMPILED_BITCODE;
   using IA = SM50_SHADER_IA_INPUT_LAYOUT_DATA;
   using PS = SM50_SHADER_PSO_PIXEL_SHADER_DATA;
@@ -58,23 +60,30 @@ class GraphicsShaderCache {
       return true;
     }
 
-    bool complete(const Signature &sig, const Common &common, const IA *ia, const Reads *reads, const PS *ps) {
+    bool complete(const Signature &sig, const Common &common, const IA *ia, const Reads *reads, const PS *ps,
+                  const Accesses *accesses) {
       if (code.empty() || sig.type != SM50_SHADER_ROOT_SIGNATURE || common.type != SM50_SHADER_COMMON ||
           common.next || !sig.bytecode || !sig.bytecode_length || sig.bytecode_length > max_entry ||
           vertex != bool(ia) || vertex == bool(ps))
         return false;
       // Reject any new compile arguments until the key also covers them.
+      const void *first = sig.next;
+      if (accesses) {
+        if (first != accesses || accesses->type != SM50_SHADER_ACCESSES || accesses->complete || accesses->count)
+          return false;
+        first = accesses->next;
+      }
       if (ia) {
         if (ia->type != SM50_SHADER_IA_INPUT_LAYOUT || ia->next != &common || ia->num_elements > 32 ||
             (ia->num_elements && !ia->elements))
           return false;
         if (reads) {
-          if (sig.next != reads || reads->type != SM50_SHADER_VERTEX_READS || reads->next != ia || reads->count)
+          if (first != reads || reads->type != SM50_SHADER_VERTEX_READS || reads->next != ia || reads->count)
             return false;
-        } else if (sig.next != ia) {
+        } else if (first != ia) {
           return false;
         }
-      } else if (reads || sig.next != ps || ps->type != SM50_SHADER_PSO_PIXEL_SHADER || ps->next != &common) {
+      } else if (reads || first != ps || ps->type != SM50_SHADER_PSO_PIXEL_SHADER || ps->next != &common) {
         return false;
       }
       // An embedded signature is already part of the shader key.
@@ -84,7 +93,8 @@ class GraphicsShaderCache {
       put(AIRCONV_VERSION);
       put(common.metal_version);
       put(common.flags);
-      put(uint32_t(root.size()));
+      // max_entry leaves the top bit free. Keys without accesses are unchanged.
+      put(uint32_t(root.size()) | uint32_t(accesses != nullptr) << 31);
       if (ia) {
         put(reads != nullptr);
         put(ia->index_buffer_format);
@@ -123,6 +133,7 @@ class GraphicsShaderCache {
     std::unique_ptr<unsigned char[]> bytes;
     Reflection reflection{};
     Reads reads{};
+    Accesses accesses{};
     Function function;
 
     bool matchesShader(const Key &key) const {
@@ -136,9 +147,11 @@ class GraphicsShaderCache {
              (key.root.empty() || !std::memcmp(bytes.get() + key_size - key.root.size(), key.root.data(), key.root.size()));
     }
 
-    bool verify(const Bitcode &out, const Reads &actual) const {
+    bool verify(const Bitcode &out, const Reads &actual, const Accesses &used) const {
       if (!out.Data || out.Size != size - key_size || std::memcmp(bytes.get() + key_size, out.Data, out.Size) ||
-          reads.type != actual.type || reads.count != actual.count)
+          reads.type != actual.type || reads.count != actual.count || accesses.complete != used.complete ||
+          accesses.count != used.count || used.count > std::size(used.ranges) ||
+          std::memcmp(accesses.ranges, used.ranges, used.count * sizeof(used.ranges[0])))
         return false;
       for (unsigned i = 0; i < 16; ++i) {
         const auto &a = reads.slots[i], &b = actual.slots[i];
@@ -172,8 +185,9 @@ class GraphicsShaderCache {
     return nullptr;
   }
 
-  bool publish(const Key &key, const Reflection &refl, const Reads &reads, const Bitcode &out, Function fn) {
-    if (!out.Data || !out.Size || reads.count > 16 || (!verify_only && !fn) ||
+  bool publish(const Key &key, const Reflection &refl, const Reads &reads, const Accesses &used, const Bitcode &out,
+               Function fn) {
+    if (!out.Data || !out.Size || reads.count > 16 || used.count > std::size(used.ranges) || (!verify_only && !fn) ||
         (verify_only && out.Size > max_entry - key.size()))
       return false;
     size_t need = key.size() + (verify_only ? out.Size : 0);
@@ -195,7 +209,7 @@ class GraphicsShaderCache {
       if (!s.matchesShader(key))
         continue;
       const bool duplicate = s.matches(key);
-      if (!sameReflection(key.vertex, s.reflection, refl) || (duplicate && verify_only && !s.verify(out, reads))) {
+      if (!sameReflection(key.vertex, s.reflection, refl) || (duplicate && verify_only && !s.verify(out, reads, used))) {
         lock.unlock();
         disable();
         return false;
@@ -219,6 +233,8 @@ class GraphicsShaderCache {
     slot->reflection = refl;
     slot->reads = reads;
     slot->reads.next = nullptr;
+    slot->accesses = used;
+    slot->accesses.next = nullptr;
     stored.fetch_add(1, relaxed);
     return true;
   }
@@ -284,10 +300,10 @@ public:
     // A metadata hit alone never authorizes function reuse. A different root,
     // layout, sample mask or any other compile argument requires a fresh compile.
     bool find(const Signature &sig, const Common &common, const IA *ia, Reads *reads, const PS *ps,
-              const Reflection &refl) {
+              const Reflection &refl, Accesses *accesses = nullptr) {
       if (!cache || key.code.empty() || std::exchange(searched, true))
         return false;
-      eligible = key.complete(sig, common, ia, reads, ps);
+      eligible = key.complete(sig, common, ia, reads, ps, accesses);
       if (!eligible || cache->mismatches.load(relaxed))
         return false;
       {
@@ -323,6 +339,11 @@ public:
         *reads = hit->reads;
         reads->next = next;
       }
+      if (accesses) {
+        auto next = accesses->next;
+        *accesses = hit->accesses;
+        accesses->next = next;
+      }
       cache->reused.fetch_add(1, relaxed);
       return true;
     }
@@ -338,17 +359,18 @@ public:
 
     auto handle() const { return hit->function.handle; }
 
-    void compiled(const Bitcode &out, const Reads &reads, const Function &fn, const Reflection &refl) {
+    void compiled(const Bitcode &out, const Reads &reads, const Function &fn, const Reflection &refl,
+                  const Accesses &used = {}) {
       if (!cache || key.code.empty() || cache->mismatches.load(relaxed))
         return;
       if (hit) {
-        if (hit->verify(out, reads))
+        if (hit->verify(out, reads, used))
           cache->verified.fetch_add(1, relaxed);
         else
           disable();
         return;
       }
-      if (!eligible || !fn || !cache->publish(key, refl, reads, out, cache->verify_only ? Function{} : fn))
+      if (!eligible || !fn || !cache->publish(key, refl, reads, used, out, cache->verify_only ? Function{} : fn))
         cache->bypass.fetch_add(1, relaxed);
     }
   };

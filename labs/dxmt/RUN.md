@@ -108,6 +108,23 @@ After timing, each size gets two GPU checks with the last slot of the large heap
 
 For CPU checks under AddressSanitizer and UndefinedBehaviorSanitizer, run `python3 -IB labs/dxmt/tests/check52.py /path/to/patched/src` from the repository root. It extracts the heap and clear methods and supplies synthetic Metal resources. It checks adjacent writes, copied descriptors, grouped reads, both clear methods and failures during allocation or view lookup.
 
+## Overlap between frames
+
+Add `--case overlap` to the grid command, with a build that includes [patch 55](patches/55-frame-overlap.patch). [The probe](tests/overlap.cpp) runs the same program with the option off and on. Its 21 modes move one input at a time, so that the early work of a frame uses or just misses memory which the previous frame still needs. They cover root and table buffers, images in two formats, placed aliases, attachments, clears, copies, resolves, indirect dispatches, unwritten descriptors, a second queue, readback, vertex reads, split and replayed lists, and presentation. The two presentation modes use a window which is never shown.
+
+Every color, depth and stencil value must match a CPU model. The `LABOVERLAP` row must also match exactly. It counts passes that opened, extended or could not join the end of a frame, encoders and vertex stages that went ahead, then ends closed by unknown memory, by a conflict or by the next pass. Some wrong overlaps happen to leave the image intact, so check both.
+
+`overlap.exe cost <frames> <main loops> <ui loops> <last loops>` runs a larger frame that begins with a clear. Compare the `LABGPU` rows with the option off and on.
+
+For the CPU tests:
+
+```sh
+out="$(mktemp -d)" &&
+  xcrun clang++ -std=c++20 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+  labs/dxmt/tests/frame_overlap.cpp -o "$out/frame-overlap" &&
+  "$out/frame-overlap"
+```
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

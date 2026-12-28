@@ -31,6 +31,9 @@ struct ID3D12DescriptorHeap { virtual ~ID3D12DescriptorHeap() = default; };
 struct ID3D12Resource {};
 struct D3D12_GPU_DESCRIPTOR_HANDLE {};
 #include "keys.inc"
+#include "../frame_overlap.hpp"
+using dxmt::DescriptorMemory;
+using dxmt::MemoryRange;
 
 // Within this standalone executable only, reject exactly one column allocation.
 // No other thread runs while an allocation failure is armed.
@@ -41,7 +44,8 @@ void *operator new[](size_t bytes, const std::nothrow_t &) noexcept {
     catch (const std::bad_alloc &) { return nullptr; }
 }
 
-static bool track, group, failMap;
+static bool track, group, overlap, failMap;
+[[maybe_unused]] static bool TrackFrameOverlap() { return overlap; }
 static bool TrackVertexTextures() { return track; }
 static bool UseGroupedBufferReads() { return group; }
 enum class TextureAllocationFlag { AllocatedOnHeap };
@@ -90,6 +94,12 @@ template<class Base> struct MTLD3D12Pageable : Base {
     MTLD3D12Device *device_;
     explicit MTLD3D12Pageable(MTLD3D12Device *d) : device_(d) {}
 };
+// The real pair also handles placed, shared and oversized resources. Here
+// only the choice of row and range is under test.
+[[maybe_unused]] static MemoryRange TextureMemory(const TextureAllocation *t) { return MemoryRange::object(t); }
+[[maybe_unused]] static MemoryRange BufferMemory(Buffer *b, BufferSlice s) {
+    return MemoryRange::bytes(b->address + s.byteOffset, s.byteLength);
+}
 #include "types.inc"
 // Force a late allocation failure after a valid Metal mapping, before registration.
 static bool failMirror;
@@ -155,11 +165,18 @@ struct Expected {
     void *resource = nullptr;
     uint64_t key = 0;
     LONG x = 0, width = 0, height = 1;
+    MemoryRange memory = MemoryRange::none(), counter = MemoryRange::none();
 
     void verify(Heap &h, UINT i) const {
         auto [tag, payload] = h.GetUAV(i);
         assert(tag == kind && bytes(h, i) == gpu);
         if (h.vertex_mirror) assert(h.vertex_mirror->entries[i].load() == identity);
+        assert(bool(h.memory) == overlap);
+        if (overlap) {
+            const auto now = h.memory->memory(i), append = h.memory->counter(i);
+            assert(now.begin == memory.begin && now.end == memory.end);
+            assert(append.begin == counter.begin && append.end == counter.end);
+        }
         if (kind == Kind::SRVTexture && track) assert(h.textureIdentity(i) == identity);
         if (!resource) return;
         for (int pass = 0; pass < 2; ++pass) {
@@ -207,6 +224,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         assert(h.AddConstantBufferView(i, 256 * n, 512) == S_OK);
         e.kind = Kind::ConstantBuffer;
         v[0] = 256 * n; v[1] = 512;
+        e.memory = {256 * n, 256 * n + 512};
         break;
     case 3: case 4: case 5: {
         auto &t = o.tex[op - 3];
@@ -214,6 +232,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         e.kind = Kind::SRVTexture;
         e.identity = op == 3 ? reinterpret_cast<uintptr_t>(&t.allocation) : reinterpret_cast<uintptr_t>(o.alias.get());
         v[0] = (op - 2) * 100;
+        e.memory = MemoryRange::object(&t.allocation);
         v[1] = (uint64_t(n + 2) << 32) | 0x40980000u;
         break;
     }
@@ -223,6 +242,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         e.resource = &o.tex[1]; e.key = n;
         e.width = n + 31; e.height = n + 19;
         v[0] = 200; v[1] = uint64_t(n + 2) << 32;
+        e.memory = MemoryRange::object(&o.tex[1].allocation);
         break;
     case 7: case 8:
         if (op == 7) {
@@ -235,6 +255,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             e.kind = Kind::SRVTexelBuffer;
         }
         v[0] = o.typed.address + 71;
+        e.memory = {o.typed.address + 4 * n, o.typed.address + 4 * n + 4 * (n + 5)};
         v[1] = (uint64_t(n + 5) << 32) | n;
         break;
     case 9: case 10: case 11:
@@ -247,8 +268,10 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             e.kind = Kind::UAVBuffer;
             e.resource = &o.raw; e.x = n; e.width = n + 5;
             v[2] = op == 10 ? o.counter.address + 16 : 0;
+            if (op == 10) e.counter = {o.counter.address + 16, o.counter.address + 20};
         }
         v[0] = o.raw.address + 4 * n;
+        e.memory = {o.raw.address + 4 * n, o.raw.address + 4 * n + 4 * (n + 5)};
         v[1] = (n + 5) * 4;
         break;
     default: std::abort();
@@ -340,8 +363,8 @@ static bool unwinds(MTLD3D12Device &dev, bool typed) {
 }
 int main() {
     MTLD3D12Device dev;
-    for (bool identity : {false, true}) for (bool guards : {false, true}) {
-        track = identity; group = guards;
+    for (bool identity : {false, true}) for (bool guards : {false, true}) for (bool ranges : {false, true}) {
+        track = identity; group = guards; overlap = ranges;
         for (UINT visible = 0; visible <= 1; ++visible) {
             for (unsigned column = 1; column <= 2u + unsigned(track && !visible); ++column) {
                 Heap h(&dev);
@@ -353,6 +376,7 @@ int main() {
         exercise(dev);
         assert(!dev.live);
     }
+    overlap = false;
     std::weak_ptr<int> weak;
     std::shared_ptr<VertexMirror> retained;
     uintptr_t identity = 0;
@@ -383,7 +407,7 @@ int main() {
     }
     assert(!dev.live);
     const bool tex = unwinds(dev, false), typed = unwinds(dev, true);
-    std::printf("576 overwrite pairs, 24672 adjacent copy chains, mirrors, lifetime and mapping passed. "
+    std::printf("1152 overwrite pairs, 49344 adjacent copy chains, mirrors, memory ranges, lifetime and mapping passed. "
                 "Cold failure preserved slot texture=%u texel=%u\n", unsigned(tex), unsigned(typed));
     return !tex || !typed;
 }

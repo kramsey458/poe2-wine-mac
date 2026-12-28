@@ -45,9 +45,10 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "overlap", "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
+    "overlap": "overlap.cpp",
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
     "views": "views.cpp",
     "viewthreads": "viewthreads.cpp",
@@ -179,7 +180,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES, "overlap") else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -883,6 +884,61 @@ def evaluate_heaps(text, size):
     return dict(size=n, hz=hz, checkedWords=256, measuredRounds=5, groups=result)
 
 
+def evaluate_overlap(text, enabled):
+    """Check every image, then exactly which work passed the end of the previous frame."""
+    # Opened, extended, refused, encoders, vertices, unknown, conflict, ordered.
+    apart, shared = "6 6 0 10 5 1 0 5", "6 6 0 0 0 1 5 0"
+    unknown = "6 6 0 0 0 6 0 0"
+    expected = {
+        "root-apart": apart, "root-shared": shared, "table-apart": apart, "table-shared": shared,
+        "image-apart": apart, "image-shared": shared, "heap-apart": apart, "heap-alias": shared,
+        "target-read": shared, "image-clear": shared, "copy": unknown, "resolve": unknown,
+        "indirect": unknown, "unknown": unknown, "queue": apart, "readback": apart,
+        "vertex": "6 6 0 6 0 1 0 5", "split": apart, "replay": "12 12 0 6 3 3 6 3",
+        "present": "6 0 0 10 5 1 0 5", "present-shared": "6 0 0 0 0 1 5 0",
+    }
+    lines = text.splitlines()
+    require(lines.count("PASS overlap modes=21 checked=97768192 failed=0") == text.count("PASS ") == 1 and
+            not re.search(r"\b(FAIL|INCONCLUSIVE)\b|^pixel ", text, re.M), "Missing or conflicting overlap result")
+    # Each mode has its own queue. The driver reports it when that is released.
+    parts = re.split(r"^begin mode=([a-z-]+)$", text, flags=re.M)
+    require(parts[1::2] == list(expected), "Incomplete overlap modes")
+    digests = []
+    for mode, part in zip(parts[1::2], parts[2::2]):
+        clean = re.findall(rf"^mode={mode} round=(\d) values=\d+ digest=(\w{{16}}) "
+                           r"screen=0 last=0 depth=0 stencil=0 other=0$", part, re.M)
+        rounds = ["1", "2", "3"] if mode == "replay" else ["1"]
+        require([row[0] for row in clean] == rounds, f"Missing {mode} readback")
+        digests.extend(row[1] for row in clean)
+        counts = re.findall(r"LABOVERLAP (.*)$", part, re.M)
+        require(counts == ([expected[mode]] if enabled else []), f"Unexpected {mode} overlap: {counts}")
+        rows = [line.split("LABGPU ", 1)[1].split() for line in part.splitlines() if "LABGPU " in line]
+        require(rows and all(row[-1] == "0" for row in rows), f"Missing or failed {mode} submission")
+        if mode.startswith("present"):
+            # An image is ready after its own frame, and never before an older one.
+            require([row[1] for row in rows] == ["execute", "present"] * 6 + ["execute", "signal"],
+                    f"Unexpected {mode} submissions")
+            ends = [int(row[7]) for row in rows[:12]]
+            require(ends == sorted(ends), f"Out of order {mode} completion")
+    return digests
+
+
+def run_overlap(work, identity, env, exe):
+    results = []
+    for enabled in (False, True):
+        check_prefix(work, identity, env)
+        opts = dict(env, DXMT_LAB_DISTRIBUTE="wide")
+        for name in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD", "BUFFER_GROUPS"):
+            opts["DXMT_LAB_" + name] = "1"
+        if enabled:
+            opts["DXMT_LAB_OVERLAP"] = "offscreen"
+        log = work / f"overlap-{'on' if enabled else 'off'}.out"
+        command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+        results.append(evaluate_overlap(log.read_text(errors="replace"), enabled))
+    require(results[0] == results[1], "The option changed an image")
+    return "PASS overlap 21 modes, 97768192 values per run, identical with the option off and on"
+
+
 def run_heaps(case, work, identity, env, exe):
     results = []
     opts = dict(env)
@@ -1170,6 +1226,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 continue
             if case in BIND_CASES:
                 results[case] = run_bindings(case, work, identity, env, programs[case], report)
+                print(results[case], flush=True)
+                continue
+            if case == "overlap":
+                results[case] = run_overlap(work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
             if case in ("typed", "typed-sm5"):

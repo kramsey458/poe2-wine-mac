@@ -246,6 +246,14 @@ Each eligible heap has a lifetime flag. Placing a buffer anywhere in the heap se
 
 The `lead-heaps` probe places three targets together, records a batch and runs it twice. Between runs it creates and releases a buffer in unused space on the same heap. Only the first batch may start its 15 buffer-dependent draws early. The probe checks that total alongside 48 independent starts, 24 clears and 8,810,064 output pixels.
 
+## Overlap between frames, an experiment
+
+[Patch 55](patches/55-frame-overlap.patch) lets the first clears, compute and vertex work of a frame start while the previous frame draws its last pass to a back buffer. Set `DXMT_LAB_OVERLAP=1` with `DXMT_LAB_LEAD=1` to try it, or `abba` to alternate in 240-present blocks. It is off by default. We suggest leaving it off.
+
+The queue compares memory instead of trusting barriers. Work passes the last pass only if every shader resource is known at submission and none of it conflicts. A shader reports the descriptors it can reach, and tables are read when the list is submitted. Heap addresses make placed aliases comparable. Unknown memory, copies, resolves, indirect dispatches and queries restore the ordinary order. An image is still presented only after its own frame's rendering, and frames finish in order.
+
+In an offscreen frame that begins with compute this shortened each frame. In one that begins with a clear, like the frame we traced, there was no gain. The clear waits for the rasterizer and everything after it waits for the clear. [Run the check](RUN.md#overlap-between-frames).
+
 ## Overlap vertex and fragment work in 0.6.0
 
 With the source-built bridge, set `DXMT_LAB_LEAD=1` in a lab process on Apple GPU family 9 or newer. The direct queue can start geometry while an earlier pass finishes shading. It still waits for the previous fragment signal before shading the new pixels. The option defaults to off. The value `abba` alternates it in 240-present blocks.
