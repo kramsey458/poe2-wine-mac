@@ -781,15 +781,22 @@ class Record(Case):
             self.assertIn("Full screen: yes.", self.run_tool("report"))
 
     def test_a_store_needs_hits_and_not_only_checks(self):
-        def verdict(lookups, hits, checked, mismatches, bad=0, mode="verify"):
-            return session.store(f"LABSTORE {mode} lookups={lookups} hits={hits} stored=0 checked={checked} bad={bad} "
-                                 f"mismatches={mismatches} unwritten=0")
+        log = self.p.logs / "Game.log"
+        def line(lookups, hits, checked, mismatches, bad=0, mode="verify"):
+            return f"LABSTORE {mode} lookups={lookups} hits={hits} stored=0 checked={checked} bad={bad} mismatches={mismatches} unwritten=0\n"
+        def said(*lines):
+            log.write_text("\nLABRUN Passes-d-1.bin x=1\n" + "".join(lines) + "\nLABRUN Passes-d-2.bin x=1\n" + line(1, 1, 1, 9))
+            return session.remarks(log, "Passes-d-1.bin")[1:]
         for row, want in (((70, 70, 70, 0), "Good."), ((1000, 960, 930, 0), "Good."), ((70, 41, 41, 0), "Not proven"),  # a first launch
                           ((70, 70, 41, 0), "Not proven"), ((0, 0, 0, 0), "Not proven"), ((70, 70, 70, 1), "Do NOT reuse"),
                           ((70, 41, 41, 2), "Do NOT reuse"), ((70, 69, 69, 0, 1), "Good.")):
-            self.assertIn(want, verdict(*row)[0], row)
-        self.assertIn("41 of 70 (59%) lookups found, 41 of 41 (100%) of those compared, 0 mismatches", verdict(70, 41, 41, 0)[0])
-        self.assertEqual(verdict(1, 1, 1, 0, mode="reuse") + session.store("LABSTORE verify lookups=1"), [])
+            self.assertIn(want, said(line(*row))[0], row)
+        self.assertEqual(said(line(70, 41, 41, 0))[0], "Shader store: lookups=70 hits=41 (59%) checked=41 (100%) mismatches=0 bad=0. Not proven yet.")
+        # A program repeats its growing counts. A patcher and the game each count for themselves.
+        out = said(line(16, 16, 15, 0), line(70, 70, 70, 0), line(10, 1, 1, 0), line(12, 1, 1, 1))
+        self.assertEqual([x.split("bad=0. ")[-1] for x in out], ["Good.", "Do NOT reuse it, because kept shaders were wrong."])
+        self.assertTrue(out[0].startswith("Shader store, program 1 of 2: lookups=70 ") and " 2 of 2: lookups=12 " in out[1])
+        self.assertEqual(said(line(1, 1, 1, 0, mode="reuse")), ["Renderer: " + line(1, 1, 1, 0, mode="reuse").strip()])
 
     def test_folders_in_the_log_are_not_shown(self):
         log = self.p.logs / "Game.log"

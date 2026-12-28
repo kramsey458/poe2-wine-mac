@@ -715,32 +715,36 @@ def remarks(log, name):
     """What the log says about one launch: full screen, the shader store and the gap log. No path is shown."""
     data = log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
     states = [s for s in re.findall(rb"^\[POE2\] space=([a-z]+)", data, re.M) if s in SPACE]
-    out, last = [SPACE[states[-1]] if states else "Full screen: unknown. The log does not say whether the game entered it."], {}
+    out, last, counts = [SPACE[states[-1]] if states else "Full screen: unknown. The log does not say whether the game entered it."], {}, []
     for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
-        if re.fullmatch("[ -~]{9,400}", line):
+        n = {k: int(v) for k, v in re.findall(r" (\w+)=(\d+)", line)}
+        if line.startswith("LABSTORE verify ") and {"lookups", "hits", "checked", "mismatches", "bad"} <= set(n):
+            # Each program counts for itself, such as a patcher and then the game. A smaller count is a new one.
+            if counts and n["lookups"] >= counts[-1]["lookups"]:
+                counts.pop()
+            counts.append(n)
+        elif re.fullmatch("[ -~]{9,400}", line):
             last[tuple(line.split()[:2])] = line
-    for line in last.values():
-        out += ["Renderer: " + line, *store(line)]
+    out += ["Renderer: " + line for line in last.values()]
+    told = [verdict(n) for n in counts]
+    out += [f"Shader store{f', program {i} of {len(told)}' if len(told) > 1 else ''}: {x}" for i, x in enumerate(told, 1)]
+    if any("Not proven" in x for x in told):
+        out.append(f"After the second launch, at least {CLOSE:.0%} should be found and compared. Checks alone prove little, "
+                   "because shaders repeat within one launch.")
     return out
 
 
 CLOSE = .95
 
 
-def store(line):
-    """How much one launch proved about the kept shaders."""
-    n = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
-    if not line.startswith("LABSTORE verify ") or not {"lookups", "hits", "checked", "mismatches", "bad"} <= set(n):
-        return []
-    part = lambda a, b: f"{n[a]} of {n[b]}" + (f" ({n[a] / n[b]:.0%})" if n[b] else "")
+def verdict(n):
+    """What one program proved about the kept shaders."""
+    share = lambda a, b: f"{a}={n[a]}" + (f" ({n[a] / n[b]:.0%})" if n[b] else "")
     good = n["lookups"] and n["hits"] >= CLOSE * n["lookups"] and n["checked"] >= CLOSE * n["hits"]
-    verdict = ("Do NOT reuse it, because kept shaders were wrong." if n["mismatches"] else "Good." if good else
-               f"Not proven yet. After the second launch both shares should be at least {CLOSE:.0%}. "
-               "Shaders repeat within one launch, so compared entries alone prove little.")
-    return [f"Shader store: {part('hits', 'lookups')} lookups found, {part('checked', 'hits')} of those compared, "
-            f"{n['mismatches']} mismatches, {n['bad']} damaged. {verdict}"]
+    return (f"lookups={n['lookups']} {share('hits', 'lookups')} {share('checked', 'hits')} mismatches={n['mismatches']} bad={n['bad']}. "
+            + ("Do NOT reuse it, because kept shaders were wrong." if n["mismatches"] else "Good." if good else "Not proven yet."))
 
 
 # ---- report ----

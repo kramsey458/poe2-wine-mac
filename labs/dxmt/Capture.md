@@ -89,7 +89,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | Name | Effect |
 | --- | --- |
 | `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. Nothing covers the game in the copy, so it may change nothing there. [Test results](README.md#early-frame-handoff) |
-| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
+| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
 
 ## Read the result
