@@ -10,7 +10,7 @@ You play in a throwaway copy of your installed **DXMT Preview**. Your profile, g
 - Use the built-in display alone, at its usual 1512 by 982 setting.
 - Keep at least 25 GiB free. The game files are APFS clones and take no extra space, but a game update inside the copy would.
 
-Run the commands from the top of this checkout. `prepare`, `record` and `remove` accept `--dry-run`, which checks everything and shows every path without changing anything.
+Run the commands from the top of this checkout. `prepare`, `switch`, `record` and `remove` accept `--dry-run`, which checks everything and shows every path without changing anything.
 
 ## Record
 
@@ -69,6 +69,20 @@ A gap is compared with the usual frames around it, and only what **grew** counts
 
 The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. Undecided time can still be the renderer's fault, because the game's own locks and events are not recorded. Read lines that start with **NOT RECORDED** before the table. [What each word means](RUN.md#how-a-cause-is-named).
 
+## Try another driver build
+
+```sh
+python3 -IB labs/dxmt/session.py switch --build /path/to/other-build
+```
+
+This replaces the five renderer modules in the copy's own Wine and nothing else. Your sign-in, settings, game files and recordings stay, and `switch` does not look at them. The build must pass the same checks as for `prepare`, and no Wine program may be running.
+
+If `switch` is interrupted, the copy either still has the old build or `record` refuses it. Run `switch` again, with either build. `remove` also works.
+
+The next launch may convert and compile many shaders again, so record a warm-up first. Each launch notes its build in `Game.log`. `report` prints it as **Renderer build**, and says if the copy has another one now. `switch` prints the same number for the old and the new build.
+
+The copy's `system32` folder keeps the first build's DLLs. Wine loads the ones from its own folder instead. We read that in Wine's source and did not check it with a running game.
+
 ## Delete the copy
 
 ```sh
@@ -101,6 +115,11 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stage-store-reuse` | Uses the shaders that `stage-store-verify` kept and skips their conversion. Nothing is compared, so use it only after a verify launch ended with **Good.** The result shows how many were found. Missing ones are converted as usual and kept. After an update of macOS or the renderer, that is all of them. It cannot be combined with `stage-store-verify`. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
+| `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
+| `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
+| `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |
+
+The patches of the three experiments are not part of this branch. Use a build that has them and the recorder.
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 

@@ -83,8 +83,8 @@ use_bound_skill1=99
 """
 
 
-def pe(text):
-    return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + b"\x64\x86" + bytes(20) + text
+def pe(text, mark=b"", machine=b"\x64\x86"):
+    return b"MZ" + bytes(58) + (128).to_bytes(4, "little") + mark.ljust(64, b"\0") + b"PE\0\0" + machine + bytes(20) + text
 
 
 def moved(info, field=2):
@@ -140,7 +140,7 @@ class Case(unittest.TestCase):
         self.clock += 1
         return f"-20270101-{self.clock:06d}"
 
-    def make_build(self, names=None):
+    def make_build(self, names=None, text="", mark=b"Wine builtin DLL"):
         shutil.rmtree(self.build, ignore_errors=True)
         known = names if names is not None else [k for k in {**session.LAUNCHER, **session.RECORDER} if k.startswith("DXMT_")]
         half = len(known) // 2
@@ -149,8 +149,8 @@ class Case(unittest.TestCase):
             path = self.build / name
             path.parent.mkdir(parents=True, exist_ok=True)
             code, words = ("utf-16-le", known[:half]) if i == 1 else ("ascii", known[half:]) if i == 4 else ("ascii", [])
-            data = name.encode() + b"\0\0" + b"".join((w + "\0").encode(code) for w in words)
-            path.write_bytes(data if name.endswith(".so") else pe(data))
+            data = (name + text).encode() + b"\0\0" + b"".join((w + "\0").encode(code) for w in words)
+            path.write_bytes(data if name.endswith(".so") else pe(data, mark))
             files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
         (self.build / "trial.json").write_text(json.dumps(dict(files=files)))
 
@@ -309,6 +309,7 @@ class Prepare(Case):
             "missing receipt": lambda: os.unlink(self.build / "trial.json"),
             "short receipt": lambda: text(self.build / "trial.json", '{"files": {}}'),
             "linked build": lambda: moved(self.build), "no recorder": lambda: self.make_build(["DXMT_LAB_TILES"]),
+            "not Wine's": lambda: self.make_build(mark=b"Wine placeholder DLL"),
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -732,7 +733,8 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        self.refused("does not know DXMT_LAB_STALLS", "record", "idle", "--option", "stalls")
+        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+            self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
         self.assertEqual(len(self.tools), 1)
@@ -745,8 +747,13 @@ class Record(Case):
         before = snapshot(self.top)
         self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
         self.assertEqual(snapshot(self.top), before)
-        for mode, other in (("verify", "reuse"), ("reuse", "verify")):
-            out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - {"stage-store-" + other}) for x in ("--option", n)))
+        self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
+        for mode, other, reads, setting, off in (("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO"),
+                                                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS")):
+            left_out = {"stage-store-" + other, reads}
+            out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS")], ["1", None, "1", "1"])
+            self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
             self.assertIn(f" DXMT_LAB_STAGE_STORE={mode} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
@@ -756,7 +763,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertNotIn("DXMT_LAB_STAGE_STORE", self.env)
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR"} & set(self.env))
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
@@ -920,6 +927,249 @@ class Record(Case):
                        f"Delete /Users/é {SECRET}/Stages to start again\nLABSTORE /{SECRET}\n")
         self.assertEqual(session.remarks(log, "Passes-c-1.bin")[1:],
                          ["Renderer: LABSTORE distrusted, converting normally. A check of this build found a wrong entry."])
+
+
+class Switch(Case):
+    """Two invented builds, first and second. The copy starts with the first."""
+    def setUp(self):
+        super().setUp()
+        self.first, self.second = self.build, self.top / "build2"
+        self.prepare()
+        self.marker = self.p.marker.read_bytes()
+        self.build = self.second
+        self.make_build(text=" second")
+        self.id = {b: session.driver_id({session.MODULES[n]: h for n, h in json.loads((b / "trial.json").read_bytes())["files"].items()})
+                   for b in (self.first, self.second)}
+
+    def switch(self, build, *extra):
+        return self.run_tool("switch", "--build", build, *extra)
+
+    def switch_refused(self, message, build=None):
+        before = snapshot(self.top)
+        self.refused(message, "switch", "--build", build or self.second)
+        self.assertEqual(snapshot(self.top), before)
+
+    def held_build(self):
+        """The one build whose five modules are all in the copy, or None for a mix."""
+        for build in (self.first, self.second):
+            if all((self.p.wine / new).read_bytes() == (build / name).read_bytes() for name, new in session.MODULES.items()):
+                return build
+
+    def works_with(self, build):
+        out = self.run_tool("record", "idle")
+        self.assertIs(self.held_build(), build)
+        self.assertIn(f"Renderer build {self.id[build]}\n", out)
+        self.assertIn(f" driver={self.id[build]} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
+
+    def test_only_the_five_modules_and_the_marker_change(self):
+        p, private = self.p, [self.p.root / "Prefix", self.p.root / "Home", self.p.logs]
+        with (p.root / "Home/sign-in").open("w") as f:
+            f.write(SECRET)
+        changed = {str(p.wine / x) for x in session.MODULES.values()} | {str(p.marker)}
+        def rest():  # Replacing a file changes the time of its folder in Wine, and the renames below that of the home folder.
+            return {k: v for k, v in snapshot(self.top).items() if k not in changed
+                    and (not stat.S_ISDIR(v[0]) or not (k in (str(p.root), str(self.home)) or k.startswith(str(p.wine))))}
+        before, listed = rest(), {str(x) for x, _ in session.listing(p.wine, links=True)}
+        aside = self.home / "Elsewhere"
+        numbers = lambda: {os.lstat(p.wine / x).st_ino for x in session.MODULES.values()}
+        for back, build in ((False, self.second), (True, self.first)):
+            files = numbers()
+            # Nobody can look into these folders now, and the installed profile and app are not even there.
+            for path in private:
+                path.chmod(0)
+            os.rename(self.source, aside)
+            os.rename(self.home / "Applications", self.home / "Apps")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    session.main(["switch", "--build", str(build)], self.home)
+            finally:
+                os.rename(aside, self.source)
+                os.rename(self.home / "Apps", self.home / "Applications")
+                for path in private:
+                    path.chmod(0o700)
+            self.assertIn("Renderer build now " + self.id[self.second if back else self.first], out.getvalue())
+            self.assertIn("Renderer build next " + self.id[build], out.getvalue())
+            self.assertIs(self.held_build(), build)
+            self.assertFalse(files & numbers())
+            self.assertEqual({k: v[:5] + v[6:] for k, v in rest().items()}, {k: v[:5] + v[6:] for k, v in before.items()})  # chmod changes ctime
+            self.assertEqual({str(x) for x, _ in session.listing(p.wine, links=True)}, listed)
+            self.assertEqual({stat.S_IMODE(os.lstat(p.wine / x).st_mode) for x in session.MODULES.values()}, {0o700})
+            self.assertEqual(set(json.loads(p.marker.read_bytes())), {"format", "id", "ino", "state", "modules"})
+        self.assertEqual(p.marker.read_bytes(), self.marker)
+        self.assertEqual(self.tools, [["/usr/bin/tmutil", "addexclusion", str(p.root)]])
+
+    def test_a_launch_uses_and_names_the_new_build(self):
+        self.works_with(self.first)
+        self.assertIn("Nothing was changed", self.switch(self.second, "--dry-run"))
+        self.works_with(self.first)
+        self.switch(self.second)
+        # The prefix keeps the first build's DLLs, as a real one does.
+        self.assertEqual((self.p.drive / "windows/system32/d3d12.dll").read_bytes(), (self.first / "obj/src/d3d12/d3d12.dll").read_bytes())
+        self.works_with(self.second)
+        def report(name):
+            with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))):
+                return self.run_tool("report", *name).splitlines()[1]
+        self.assertEqual(report([]), "Renderer build " + self.id[self.second])
+        self.switch(self.first)
+        self.assertEqual(report([]), f"Renderer build {self.id[self.second]}. The copy now has {self.id[self.first]}.")
+        self.works_with(self.first)
+        self.assertEqual(report([]), "Renderer build " + self.id[self.first])
+        log = self.p.logs / "Game.log"
+        log.write_text(log.read_text().replace("driver=", "drive="))
+        self.assertIn("Renderer build unknown", report([]))
+
+    def test_wine_must_load_the_engines_file(self):
+        self.switch(self.second)
+        installed, engine = self.p.drive / "windows/system32/d3d12.dll", self.p.wine / "lib/wine/x86_64-windows/d3d12.dll"
+        for path, data in ((installed, pe(b"native")), (installed, b"other"), (installed, pe(b"", b"Wine placeholder DLL")), (engine, pe(b"", b"Wine builtin DLL"))):
+            real = path.read_bytes()
+            path.write_bytes(data)
+            self.refused("Wine would not load|Changed module", "record", "idle")
+            path.write_bytes(real)
+        self.works_with(self.second)
+
+    def test_dry_run_changes_nothing(self):
+        before = snapshot(self.top)
+        out = self.switch(self.second, "--dry-run")
+        self.assertEqual(snapshot(self.top), before)
+        for build in self.id.values():
+            self.assertIn(build, out)
+
+    def test_refusals(self):
+        p = self.p
+        self.running = ["/x/wineserver"]
+        self.switch_refused("Still running")
+        self.running = []
+        for name, path in (("lsass.exe", f"{p.wine}/lib/wine/x86_64-unix/wine"), ("overlay", f"{p.wine}/x"), ("steam.exe", "/Applications/Other"),
+                           ("wine", "/Applications/Other/bin/wine"), ("wine64-preloader", "/opt/wine/bin/wine64-preloader")):
+            self.programs = lambda: [("finder", "/System/Finder"), (name, path)]
+            self.switch_refused("Close every Wine program first. Still running: " + name)
+        self.programs = lambda: [("winery", "/Applications/Winery")]
+        with session.held(p.root, session.fcntl.LOCK_EX):
+            self.switch_refused("In use")
+        inside = p.root / "Home/build"
+        shutil.copytree(self.second, inside)
+        self.switch_refused("outside the copy", inside)
+        shutil.rmtree(inside)
+        (self.top / "linked").symlink_to(self.second)
+        self.switch_refused("Linked", self.top / "linked")
+        self.switch_refused("Missing", self.top / "nothing")
+        for args, message in ((dict(names=["DXMT_LAB_TILES"]), "does not know"), (dict(mark=b""), "Not marked as a Wine module")):
+            self.make_build(**args)
+            self.switch_refused(message)
+        self.make_build(text=" second")
+        (self.second / "winemetal.so").write_bytes(b"rebuilt")
+        self.switch_refused("Changed since it was built")
+        self.make_build(text=" second")
+        module = p.wine / "lib/wine/x86_64-unix/winemetal.so"
+        for path, make in ((module, lambda x: x.symlink_to(self.top / "saved")), (module, lambda x: os.link(self.top / "saved", x)), (module, None),
+                           (module.parent, lambda x: x.symlink_to(self.top / "saved")), (p.wine, lambda x: x.symlink_to(self.top / "saved")),
+                           (p.wine / session.STAGE, lambda x: x.symlink_to(self.source))):
+            there = os.path.lexists(path)
+            if there:
+                os.rename(path, self.top / "saved")
+            if make:
+                make(path)
+            self.switch_refused("Linked|Hard-linked|Missing")
+            if make:
+                path.unlink()
+            if there:
+                os.rename(self.top / "saved", path)
+        (p.wine / session.STAGE).mkdir()
+        (p.wine / session.STAGE / "mine").write_text("mine")
+        self.switch_refused("Not made by this tool")
+        shutil.rmtree(p.wine / session.STAGE)
+        for state in ("incomplete", "removing", "other"):
+            p.marker.write_text(json.dumps(dict(json.loads(self.marker), state=state)))
+            self.switch_refused("incomplete|not made by this tool")
+        p.marker.write_bytes(self.marker)
+        self.switch(self.second)
+        self.run_tool("remove")
+        self.switch_refused("Nothing is prepared")
+
+    def killed(self, step, build):
+        """Run switch in a child process that dies before file operation number step, without any cleanup. True if it got that far."""
+        left, real = [step], {}
+        calls = [(os, n) for n in ("mkdir", "unlink", "rmdir", "replace", "open", "chmod", "fsync")] + [(shutil, "copyfile")]
+        real = {n: getattr(m, n) for m, n in calls}
+        def dies(name):
+            def call(*a, **k):
+                left[0] -= 1
+                if left[0] < 0:
+                    if name == "copyfile":  # Half a file is there.
+                        Path(a[1]).write_bytes(Path(a[0]).read_bytes()[:50])
+                    os._exit(9)
+                return real[name](*a, **k)
+            return call
+        child = os.fork()
+        if not child:
+            try:
+                for module, name in calls:
+                    setattr(module, name, dies(name))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    session.main(["switch", "--build", str(build)], self.home)
+                os._exit(0)
+            finally:
+                os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        self.assertIn(code, (0, 9))
+        return code == 9
+
+    def test_death_at_any_point_leaves_one_build_or_a_copy_that_record_refuses(self):
+        seen, step = {"old": 0, "refused": 0, "new": 0}, 0
+        kept = {str(k): v for k, v in snapshot(self.p.root / "Prefix").items()}
+        while self.killed(step, self.second):
+            with self.subTest(step=step):
+                state = session.read_marker(self.p)["state"]
+                if state == "switching":
+                    seen["refused"] += 1
+                    for args in (["record", "idle"], ["record", "idle", "--dry-run"], ["report"]):
+                        self.refused("interrupted. Run switch again", *args)
+                    self.assertIn("mixed", self.switch(self.second, "--dry-run"))
+                    # Either build finishes it, also after dying once more on the way.
+                    build = self.second if step % 2 else self.first
+                    self.killed(step % 11, build)
+                    self.switch(build)
+                    self.works_with(build)
+                else:
+                    self.assertEqual(state, "ready")
+                    seen["new" if self.held_build() is self.second else "old"] += 1
+                    self.assertIsNotNone(self.held_build())
+                    self.works_with(self.held_build())
+                self.switch(self.first)
+                self.works_with(self.first)
+                self.assertEqual(self.p.marker.read_bytes(), self.marker)
+                self.assertFalse((self.p.wine / session.STAGE).exists())
+            step += 1
+        self.works_with(self.second)
+        self.assertGreaterEqual(step, 25)
+        self.assertGreaterEqual(min(seen["old"], seen["refused"]), 6, seen)
+        self.assertEqual({str(k): v for k, v in snapshot(self.p.root / "Prefix").items()}, kept)
+
+    def test_a_full_disk_and_a_changing_build_keep_the_old_one(self):
+        real = shutil.copyfile
+        def full(a, b):
+            Path(b).write_bytes(b"half")
+            raise OSError(session.errno.ENOSPC, "No space left on device")
+        def other(a, b):
+            real(a, b)
+            Path(b).write_bytes(b"another build finished meanwhile")
+        for bad, message in ((full, "No space"), (other, "Changed while it was copied")):
+            with mock.patch.object(session.shutil, "copyfile", bad):
+                self.refused(message, "switch", "--build", self.second)
+            self.works_with(self.first)
+        self.switch(self.second)
+        self.works_with(self.second)
+
+    def test_an_interrupted_copy_can_be_removed(self):
+        self.run_tool("record", "idle")
+        for step in range(100):
+            self.killed(step, self.second)
+            if session.read_marker(self.p)["state"] == "switching":
+                break
+        self.run_tool("remove")
+        self.assertFalse(self.p.root.exists())
+        self.assertEqual(len(list(self.p.kept.rglob("Passes-*"))), 1)
 
 
 class Remove(Case):

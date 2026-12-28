@@ -44,7 +44,8 @@ CACHE_VERSION = "engine.version"
 
 FORMAT, MARKER = "poe2-session-1", ".poe2-session"
 PARTS = ("Wine", "Prefix", "Home", "Logs")
-STATES = ("incomplete", "ready", "removing")
+STATES = ("incomplete", "ready", "switching", "removing")
+STAGE = ".switch"  # In the copy's Wine folder: the modules of the next build, until switch moves them into place.
 WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
@@ -85,15 +86,22 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, and stalls needs patch 61.
+# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56.
+# The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
+RECORDS, NEAR = "record-reads", "near-zero-reads"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
     VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
+    RECORDS: dict(DXMT_LAB_RECORDS="1"),
+    NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
+    "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
 }
+# With both reads on, patch 57 replaces patch 53, and the recording would claim both.
+APART = ((VERIFY, REUSE), (RECORDS, NEAR))
 
 
 def require(ok, message):
@@ -197,6 +205,14 @@ def alive(p):
     return sorted({name for name, path in programs() if Path(path).is_relative_to(p.wine)})
 
 
+def nothing_runs(p):
+    """No program of the copy, not even a service, and no other Wine."""
+    idle()
+    found = {name for name, path in programs() if Path(path).is_relative_to(p.wine) or name.endswith(".exe")
+             or re.fullmatch("wine(64)?(server|-preloader)?", Path(path).name)}
+    require(not found, "Close every Wine program first. Still running: " + ", ".join(sorted(found)))
+
+
 def settle(p, env):
     """Wait for the copy's Wine to end. A game killed during startup leaves its services running forever."""
     quiet_output = dict(env=env, cwd=p.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -298,6 +314,19 @@ def held(path, how):
         os.close(fd)
 
 
+def outside(p, build):
+    build = Path(os.path.abspath(build))
+    folder(build)
+    require(build != p.root and p.root not in build.parents, "Keep the build outside the copy.")
+    return build
+
+
+def builtin(path):
+    """Whether Wine takes this DLL for one of its own. See check_modules."""
+    with path.open("rb") as f:
+        return f.read(81)[64:] == b"Wine builtin DLL\0"
+
+
 def modules(build):
     """{path in the engine: (built file, digest)} of one iterate.py output, checked against its receipt."""
     receipt = plain(build / "trial.json")
@@ -312,8 +341,11 @@ def modules(build):
         require(play.probe.digest(build / name) == digest, f"Changed since it was built: {build / name}")
         if name.endswith(".dll"):
             require(play.client.machine(build / name) == 0x8664, f"Expected an x64 module: {name}")
+            require(builtin(build / name), f"Not marked as a Wine module, so Wine could load another file: {name}")
     require(files["winemetal.so"] != play.probe.BRIDGE, "Reference bridges are ineligible.")
-    return {MODULES[n]: (build / n, h) for n, h in files.items()}
+    found = {MODULES[n]: (build / n, h) for n, h in files.items()}
+    supported([f for f, _ in found.values()], {**LAUNCHER, **RECORDER})
+    return found
 
 
 def supported(files, settings):
@@ -480,9 +512,7 @@ def survey(p, build):
             "The Preview profile has an unfinished update. Start it once the normal way and close it.")
     receipt = play.receipt.verify_build(p.engine, lab_grid=True)
     require(receipt["wow64"] is False and receipt["tree"] in play.receipt.LAB_GRID_TREES, "Unexpected Wine engine.")
-    files = modules(build)
-    supported([f for f, _ in files.values()], {**LAUNCHER, **RECORDER})
-    s = SimpleNamespace(receipt=receipt, modules=files, engine=listing(p.engine, links=True), game=game_files(p.game),
+    s = SimpleNamespace(receipt=receipt, modules=modules(build), engine=listing(p.engine, links=True), game=game_files(p.game),
                         caches=[(Path(c), folder(p.local / c)) for c in CACHES if os.path.lexists(p.local / c)])
     for path in MODULES.values():
         plain(p.engine / path)
@@ -526,14 +556,27 @@ def copy_tree(items, source, target):
             f"Files changed while they were cloned: {source}")
 
 
-def check_modules(p, mark):
-    for path, digest in mark["modules"].items():
+def check_engine(p, hashes):
+    for path, digest in hashes.items():
         plain(p.wine / path)
         require(play.probe.digest(p.wine / path) == digest, f"Changed module: {p.wine / path}")
+
+
+def check_modules(p, mark, new=False):
+    """The engine has the modules of the marker, and Wine will load them.
+
+    A new prefix holds the same DLLs. After switch it still holds those of the first build. Wine 12 only looks
+    whether such a file is marked as its own and then loads the engine's file of that name. It falls back to the
+    one in the prefix if the engine's is missing, unmarked or for another processor, see load_builtin in Wine's
+    dlls/ntdll/unix/loader.c. modules() and check_engine rule that out.
+    """
+    check_engine(p, mark["modules"])
+    for path, digest in mark["modules"].items():
         if path.endswith(".dll"):
             installed = p.drive / "windows/system32" / Path(path).name
             plain(installed)
-            require(play.probe.digest(installed) == digest, f"Wine did not install the new module: {installed}")
+            require(play.probe.digest(installed) == digest or not new and builtin(installed) and builtin(p.wine / path),
+                    f"Wine did not install the new module: {installed}" if new else f"Wine would not load the engine's module: {installed}")
 
 
 def check_links(p):
@@ -569,9 +612,7 @@ def boot(p, mark):
 
 
 def prepare(p, build, dry):
-    build = Path(os.path.abspath(build))
-    folder(build)
-    require(build != p.root and p.root not in build.parents, "Keep the build outside the copy.")
+    build = outside(p, build)
     idle()
     if os.path.lexists(p.root):
         raise ValueError(f"{p.root} already exists. Use record, or remove it first.")
@@ -626,7 +667,7 @@ def prepare(p, build, dry):
                 shutil.copyfile(built, p.wine / path)
                 os.chmod(p.wine / path, 0o700)
             boot(p, mark)
-            check_modules(p, mark)
+            check_modules(p, mark, new=True)
             check_links(p)
             p.client.mkdir(parents=True)
             copy_tree(s.game, p.game, p.client)
@@ -657,11 +698,60 @@ COLD = ("Metal's shader cache is empty in the copy, while your normal install ha
         "only the later ones.")
 
 
+# ---- switch ----
+
+def switch(p, build, dry):
+    """Put another build into the copy's Wine. It looks at nothing in Prefix, Home or the installed profile.
+
+    Until the marker says "switching", the old build is complete and in use. From then on record refuses the copy,
+    until all five modules are in place. Another switch, to any build, finishes the job.
+    """
+    build = outside(p, build)
+    require(os.path.lexists(p.root), "Nothing is prepared. Run prepare first.")
+    folder(p.root)
+    with held(p.root, fcntl.LOCK_EX):
+        mark = read_marker(p)
+        require(mark["state"] in ("ready", "switching"), "The copy is incomplete. Run remove, then prepare.")
+        nothing_runs(p)
+        files = modules(build)
+        hashes, stage = {k: h for k, (_, h) in files.items()}, p.wine / STAGE
+        for path in files:
+            plain(p.wine / path)
+        for name in sorted(os.listdir(stage)) if os.path.lexists(stage) and folder(stage) else ():
+            # An interrupted switch left it. It is written again below.
+            plain(stage / name)
+            require(name in {Path(x).name for x in files}, f"Not made by this tool: {stage / name}")
+        print("Renderer build now", driver_id(mark["modules"]) if mark["state"] == "ready" else "mixed, because a switch was interrupted")
+        print("Renderer build next", driver_id(hashes))
+        for path, (built, digest) in files.items():
+            print(f"  {built}  ({digest[:12]})\n    replaces {p.wine / path}")
+        if dry:
+            print("Dry run. Nothing was changed.")
+            return
+        if not os.path.lexists(stage):
+            stage.mkdir(mode=0o700)
+        for path, (built, digest) in files.items():
+            made = stage / Path(path).name
+            shutil.copyfile(built, made)
+            os.chmod(made, 0o700)
+            with made.open("rb") as f:
+                os.fsync(f.fileno())
+            require(play.probe.digest(made) == digest, f"Changed while it was copied: {built}")
+        write_marker(p, dict(mark, state="switching", modules=hashes))
+        for path in files:  # A new file each time. macOS can kill a program whose signed module changed in place.
+            os.replace(stage / Path(path).name, p.wine / path)
+        check_engine(p, hashes)
+        stage.rmdir()
+        write_marker(p, dict(mark, state="ready", modules=hashes))
+    print("Switched. The next launch may convert and compile many shaders again, so do not judge it.")
+
+
 # ---- record ----
 
 def ready(p):
     require(os.path.lexists(p.root), "Nothing is prepared. Run prepare first.")
     mark = read_marker(p)
+    require(mark["state"] != "switching", "A switch to another build was interrupted. Run switch again.")
     require(mark["state"] == "ready", "The copy is incomplete. Run remove, then prepare.")
     for name in PARTS:
         folder(p.root / name)
@@ -676,7 +766,8 @@ def written(p, run):
 def record(p, name, chosen, dry):
     require(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?", name), "Use a short name such as warm-up, idle or fight.")
     require(len(set(chosen)) == len(chosen), "Give each option once.")
-    require(not {VERIFY, REUSE} <= set(chosen), f"Choose {VERIFY} or {REUSE}, not both.")
+    for pair in APART:
+        require(not set(pair) <= set(chosen), "Choose {} or {}, not both.".format(*pair))
     mark = ready(p)
     folder(p.source)
     plain(p.lock)
@@ -695,9 +786,11 @@ def record(p, name, chosen, dry):
         app = p.wine / play.receipt.GAME_APP
         folder(app)
         program = "C:\\" + GAME.replace("/", "\\") + "\\PathOfExile.exe"
-        line = f"LABRUN Passes-{run}.bin driver={driver_id(mark['modules'])} " + " ".join(f"{k}={logged[k]}" for k in sorted(logged))
+        driver = driver_id(mark["modules"])
+        line = f"LABRUN Passes-{run}.bin driver={driver} " + " ".join(f"{k}={logged[k]}" for k in sorted(logged))
         print("Starts", p.client / "PathOfExile.exe")
         print("With", app)
+        print("Renderer build", driver)
         print("Writes", p.logs / f"Passes-{run}.bin")
         for option in chosen:
             print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
@@ -746,9 +839,14 @@ SPACE = {
 }
 
 
+def launch(log, name):
+    """The part of the log that belongs to one recording. Its first line names the renderer build and the settings."""
+    return log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
+
+
 def remarks(log, name):
     """What the log says about one launch: full screen, the shader store and the gap log. No path is shown."""
-    data = log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
+    data = launch(log, name)
     states = [s for s in re.findall(rb"^\[POE2\] space=([a-z]+)", data, re.M) if s in SPACE]
     out, last, counts = [SPACE[states[-1]] if states else "Full screen: unknown. The log does not say whether the game entered it."], {}, []
     covers = re.findall(rb"^LABOVERLAY seconds=\d+ game=(\d+) above=(\d+) focus=(\d+)$", data, re.M)
@@ -809,7 +907,7 @@ def verdict(n):
 # ---- report ----
 
 def report(p, name, extra):
-    ready(p)
+    now = driver_id(ready(p)["modules"])
     found = [x for x in p.logs.iterdir() if re.fullmatch(r"Passes-[a-z0-9-]+-\d{8}-\d{6}\.bin", x.name)
              and (name is None or re.sub(r"-\d{8}-\d{6}\.bin$", "", x.name) == "Passes-" + name)]
     require(found, "No recording" + (f" named {name}." if name else " yet."))
@@ -818,6 +916,10 @@ def report(p, name, extra):
     log = p.logs / "Game.log"
     plain(log)
     print("Reading", path)
+    built = re.match(rb"driver=([0-9a-f]{12}) ", launch(log, path.name))
+    built = built and built[1].decode()
+    print("Renderer build", (built if built == now else f"{built}. The copy now has {now}.") if built else
+          "unknown, because Game.log does not name it for this recording.")
     for line in remarks(log, path.name):
         print(line)
     if distrust(p):
@@ -928,19 +1030,23 @@ def main(argv=None, home=None):
     add = lambda name, text: steps.add_parser(name, help=text, allow_abbrev=False)
     first, rec, rep, last = (add("prepare", "make the copy"), add("record", "start the game from the copy and record it"),
                              add("report", "explain the newest recording"), add("remove", "keep the recordings, delete the copy"))
-    first.add_argument("--build", type=Path, required=True, help="output folder of iterate.py build")
+    other = add("switch", "put another driver build into the copy and keep everything else")
+    for p in (first, other):
+        p.add_argument("--build", type=Path, required=True, help="output folder of iterate.py build")
     rec.add_argument("name", help="short name for this recording, such as warm-up, idle or fight")
     rec.add_argument("--option", action="append", default=[], choices=sorted(OPTIONS), help="one extra setting, repeatable")
     rep.add_argument("name", nargs="?", help="newest recording with this name")
     for flag in ("--quiet", "--combat"):
         rep.add_argument(flag, help="passed to passes.py")
-    for p in (first, rec, last):
+    for p in (first, other, rec, last):
         p.add_argument("--dry-run", action="store_true", help="check and show everything, change nothing")
     a = parser.parse_args(argv)
     play.bind(HERE.parents[1])
     p = places(Path(home or pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True))
     if a.action == "prepare":
         prepare(p, a.build, a.dry_run)
+    elif a.action == "switch":
+        switch(p, a.build, a.dry_run)
     elif a.action == "record":
         record(p, a.name, a.option, a.dry_run)
     elif a.action == "report":
@@ -955,6 +1061,7 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         raise SystemExit("\nStopped. A game that was already started keeps running and recording. "
-                         "An unfinished prepare or remove needs: session.py remove") from None
+                         "An unfinished prepare or remove needs: session.py remove. "
+                         "An unfinished switch needs the same switch again.") from None
     except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
         raise SystemExit(f"Session stopped. {exc}") from None
