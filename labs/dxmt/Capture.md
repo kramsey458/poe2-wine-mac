@@ -20,10 +20,10 @@ Run the commands from the top of this checkout. `prepare`, `record` and `remove`
 python3 -IB labs/dxmt/session.py prepare --build /path/to/driver-build
 ```
 
-**2. Warm up.** Sign in once inside the copy, then play the route you are going to record. Close the game from its own menu.
+**2. Warm up.** Sign in once inside the copy. If `prepare` said that `use_wasd_to_move` was not carried over, choose your movement keys in **Options**. Then play the route you are going to record. Close the game from its own menu.
 
 ```sh
-python3 -IB labs/dxmt/session.py record warm-up
+python3 -IB labs/dxmt/session.py record warm-up --option stalls
 ```
 
 Do not judge this launch. macOS keeps finished shaders in a cache. Your normal install has filled one, and the copy starts with an empty one. **The first visit to each area and effect freezes in places where your normal game does not.**
@@ -31,7 +31,7 @@ Do not judge this launch. macOS keeps finished shaders in a cache. Your normal i
 **3. Record.** Play the same areas again for about three minutes.
 
 ```sh
-python3 -IB labs/dxmt/session.py record fight
+python3 -IB labs/dxmt/session.py record fight --option stalls
 ```
 
 1. Enter an area and stand still for 45 seconds.
@@ -51,7 +51,7 @@ This reads the newest recording. Add a name such as `warm-up` to read another on
 
 ## Name the cause of a freeze
 
-A recording made with `--option stalls` has a second file. `report` reads both and lists the longest gaps with what each one waited for, using [patch 61](patches/61-stall-causes.patch).
+With `--option stalls`, `report` also lists the longest gaps and what each one waited for. [Patch 61](patches/61-stall-causes.patch) records this in a second file.
 
 A cause is named only if it covers at least half of the extra time. Everything else stays **unexplained**. **outside DXMT** means that the game itself computed, waited or loaded, so a renderer patch cannot shorten that gap. Work on another thread that the frame did not need is listed as **overlap only**. [What each word means](RUN.md#how-a-cause-is-named).
 
@@ -71,7 +71,7 @@ Recordings and `Game.log` move to `PoE2Recordings` in your home folder. Everythi
 | `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
 | `~/PoE2Recordings/<id>` | Recordings and `Game.log` | Made by `remove` and kept |
 
-The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes the display section only, so **key bindings, sound and interface settings start at the game's defaults**. Kestrel's HUD, the guide and other helpers do not run.
+The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes only display settings, both sets of key bindings, sound volumes and the WASD switch. Each line must match a known section, name and plain value. `prepare` prints how many lines were carried over and left out. **Other interface settings start at the game's defaults.** Kestrel's HUD, the guide and other helpers do not run.
 
 `session.py` refuses to continue if the game or Wine is running, a file is linked or unknown, the Preview is not release 20.22.0, or a clone fails. It never falls back to a normal copy. While it runs, the normal launcher cannot start.
 
@@ -82,12 +82,12 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | Name | Effect |
 | --- | --- |
 | `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. [Test results](README.md#early-frame-handoff) |
-| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. Needs a build with patch 59. |
-| `stalls` | Logs the cause of each long gap in a file next to the recording. Needs a build with patch 61. |
+| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` prints the counts. From the second launch on, `checked` should be above 0 and `mismatches` 0. It makes nothing faster. |
+| `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
 
 ## Read the result
 
-- **All intervals** and **past 25 ms** show the time between displayed frames, then every long gap with its time and length, longest first. This file does not say why a gap happened.
+- **All intervals** and **past 25 ms** show the time between displayed frames, then every long gap with its time and length, longest first.
 - **Losses** counts frames the recorder skipped. Treat a result with many losses as incomplete.
 - **GPU busy time** compares added GPU time with the clock. The reader warns when frames overlap, because their times then count twice.
 - **Growth** lists the passes that got more expensive in the fight, split into **passes**, **pixels**, **draws** and **per draw**. The split is arithmetic. It does not name a cause.

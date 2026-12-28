@@ -52,6 +52,17 @@ HEX = re.compile(r"[0-9a-f]{64}")
 KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Game\.log")
 GIB = 1 << 30
 WIDTH, HEIGHT = 2432, 1368
+# The only lines of Config.ini that reach the copy: exact section, known kind of name, plain value.
+# Names and formats come from a public PoE 2 file, https://github.com/doitsujin/dxvk/issues/4530.
+BINDING = (re.compile("(move|use|attack|weapon|direct|detonate|highlight|chat|open|generic|close|take|zoom|performance|enable|"
+                      "toggle|show|compare|skip|ritual|ultimatum|expedition|scourge|sanctum|gamepad)(_[a-z0-9]{1,16}){0,5}"),
+           re.compile("[0-9]{1,3}( [0-9]{1,3}){0,2}"))
+CARRIED = {
+    "DISPLAY": (re.compile("(?!adapter)[a-z][a-z0-9_]{1,63}"), re.compile("[A-Za-z0-9.+-]{1,24}")),
+    "ACTION_KEYS": BINDING, "WASD_ACTION_KEYS": BINDING,
+    "SOUND": (re.compile("([a-z]{1,16}_){1,4}volume2?"), re.compile("[0-9]{1,3}")),
+}
+WASD = "use_wasd_to_move"  # In [UI]. It selects one of the two key sets. Nothing else in [UI] is used.
 
 LAUNCHER = dict(
     WINEDLLOVERRIDES="winemenubuilder.exe,mshtml,mscoree=d;dxgi,d3d12,winemetal=b;d3d11,d3d10core,nvapi64,nvngx=",
@@ -62,6 +73,7 @@ LAUNCHER = dict(
 RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin")
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
+# The last two need patches 59 and 61.
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     "stage-store-verify": dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
@@ -288,32 +300,50 @@ def game_environment(p, mark, run, chosen):
 
 # ---- prepare ----
 
-def display_settings(raw):
-    """(new Config.ini, changed names, skipped names). Only [DISPLAY] is used. No other line is kept or shown."""
+def carry_settings(raw):
+    """(new Config.ini, what to tell the user). No other line is kept, and no value or unknown name is shown."""
     try:
         text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
     except UnicodeError:
         raise ValueError("Cannot read poe2_production_Config.ini.") from None
-    lines = [x.strip() for x in text.splitlines()]
-    require(lines.count("[DISPLAY]") == 1, "Expected one [DISPLAY] section in poe2_production_Config.ini.")
-    pairs, skipped = {}, 0
-    for line in lines[lines.index("[DISPLAY]") + 1:]:
-        if line.startswith("["):
-            break
-        key, _, value = line.partition("=")
-        if key.startswith("adapter") or not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", key) \
-                or not re.fullmatch(r"[A-Za-z0-9.+-]{1,24}", value) or key in pairs:
-            skipped += bool(line)
-        else:
-            pairs[key] = value
+    sections, lines = [], []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.lstrip().startswith("["):  # Any header ends a section, even one that is not spelled exactly.
+            lines = []
+            sections.append((line, lines))
+        elif line:
+            lines.append(line)
+
+    def only(name):
+        own = [v for k, v in sections if k == f"[{name}]"]
+        return own[0] if len(own) == 1 else None
+
+    require(only("DISPLAY") is not None, "Expected one [DISPLAY] section in poe2_production_Config.ini.")
+    found, told = {}, []
+    for name, (key_form, value_form) in CARRIED.items():
+        own, pairs = only(name), {}
+        for line in own or ():
+            key, _, value = line.partition("=")
+            if key not in pairs and key_form.fullmatch(key) and value_form.fullmatch(value):
+                pairs[key] = value
+        found[name] = pairs
+        told.append(f"{name}: " + (f"{len(pairs)} lines carried over, {len(own) - len(pairs)} left out" if own is not None else
+                                   "missing or not unique, so the game's defaults apply"))
     # The launcher's grid needs exactly this window.
     fixed = dict(renderer_type="DirectX12", fullscreen="false", maximize_window="false",
                  borderless_windowed_fullscreen="false", resolution_width=str(WIDTH), resolution_height=str(HEIGHT))
-    changed = [k for k, v in fixed.items() if pairs.get(k) != v]
-    pairs.update(fixed)
-    out = ["[DISPLAY]", *(f"{k}={v}" for k, v in pairs.items()), "[LOGIN]", "seen_intro=true",
-           "[GENERAL]", "engine_multithreading_mode=enabled", ""]
-    return "\r\n".join(out).encode("utf-8-sig"), changed, skipped
+    changed = [k for k, v in fixed.items() if found["DISPLAY"].get(k) != v]
+    found["DISPLAY"].update(fixed)
+    told.append("Window: " + (", ".join(changed) + " changed to" if changed else "already at") + " the launcher's grid")
+    choice = [x.partition("=")[2] for x in only("UI") or () if x.partition("=")[0] == WASD]
+    if choice in (["true"], ["false"]):
+        found["UI"] = {WASD: choice[0]}
+        told.append(f"{WASD}: carried over")
+    else:
+        told.append(f"{WASD}: NOT carried over. Choose WASD or mouse movement in the copy's Options before you play")
+    found["LOGIN"], found["GENERAL"] = dict(seen_intro="true"), dict(engine_multithreading_mode="enabled")
+    out = [line for name, pairs in found.items() if pairs for line in (f"[{name}]", *(f"{k}={v}" for k, v in pairs.items()))]
+    return "\r\n".join([*out, ""]).encode("utf-8-sig"), told
 
 
 def game_files(game):
@@ -360,7 +390,7 @@ def survey(p, build):
         s.caches += [(name / n, i) for n, i in listing(p.local / name)]
     if os.path.lexists(p.local / CACHE_VERSION):
         s.caches.append((Path(CACHE_VERSION), plain(p.local / CACHE_VERSION)))
-    s.config, s.changed, s.skipped = display_settings(read_small(p.config))
+    s.config, s.told = carry_settings(read_small(p.config))
     device = os.stat(p.home).st_dev
     require(all(i.st_dev == device for i in (os.stat(p.source), os.stat(p.engine), *(i for _, i in s.game))),
             "The profile and your home folder must share one APFS volume.")
@@ -456,7 +486,7 @@ def prepare(p, build, dry):
                            (p.engine, f"{len(s.engine)} entries"),
                            (p.game, f"{size(s.game) / 1e9:.1f} GB in {len(s.game)} entries"),
                            (p.local, f"{size(s.caches) / 1e6:.1f} MB in " + ", ".join((*CACHES, CACHE_VERSION))),
-                           (p.config, "[DISPLAY] only")):
+                           (p.config, "only the lines counted below")):
             print(f"  {path}  ({what})")
         for path, (built, digest) in s.modules.items():
             print(f"  {built}  ({digest[:12]})")
@@ -469,10 +499,11 @@ def prepare(p, build, dry):
         print(f"  {p.logs}  (recordings)")
         print(f"  {user_cache() / suffix(mark) if not dry else user_cache() / 'poe2-session-<new id>'}  "
               "(macOS makes it for Metal's shader cache)")
-        print("Leaves out: sign-in, account and shop data, key bindings, other game settings, filters, the old registry "
+        print("Leaves out: sign-in, account and shop data, other game settings, filters, the old registry "
               "and Metal's own shader cache. You sign in once inside the copy.")
-        print(f"Window: set {', '.join(s.changed) or 'nothing'} to the launcher's grid. "
-              f"Skipped {s.skipped} display entries.")
+        print(f"Settings in {p.config.name}")
+        for line in s.told:
+            print("  " + line)
         if dry:
             print("Dry run. Nothing was made.")
             return
@@ -574,6 +605,22 @@ def record(p, name, chosen, dry):
         require(any(x.name.startswith("Passes-") for x in files), f"The game closed without a recording. See {log}")
         for path in files:
             print(f"Recorded {path}  ({path.stat().st_size / 1e6:.1f} MB)")
+        for line in remarks(log, f"Passes-{run}.bin"):
+            print("Renderer:", line)
+        for option in chosen:
+            for value in OPTIONS[option].values():
+                name = Path(value.replace("{run}", run)).name
+                if value.startswith("{logs}") and name not in {x.name for x in files}:
+                    print(f"WARNING: option {option} wrote no file.")
+
+
+def remarks(log, name):
+    """The last line of each kind that the shader store and the gap log wrote during one launch."""
+    data = log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
+    last = {}
+    for line in re.findall(rb"^(?:LABSTORE|LABSTALLS) [ -~]{1,400}$", data, re.M):
+        last[tuple(line.split()[:2])] = line.decode()
+    return list(last.values())
 
 
 # ---- report ----
@@ -589,10 +636,15 @@ def report(p, name, extra):
     plain(log)
     print("Reading", path, flush=True)
     code = subprocess.run([sys.executable, "-IB", HERE / "passes.py", path, "--log", log, *extra]).returncode
-    for other in written(p, path.name[7:-4]):
-        if other.name.startswith("Stalls-"):
-            print("Also recorded", other)
-    if code:  # passes.py already said why, such as a recording too short to compare its parts.
+    # The analyser of patch 61 lists the longest gaps, what each waited for, and the time it cannot explain.
+    causes = [x for x in written(p, path.name[7:-4]) if x.name.startswith("Stalls-")]
+    for other in causes:
+        plain(other)
+        print("\nWhat the long gaps waited for, from", other, flush=True)
+        code = subprocess.run([sys.executable, "-IB", HERE / "freezes.py", other]).returncode or code
+    if not causes:
+        print("\nNo gap log was recorded, so the causes of gaps are unknown. Use --option stalls next time.")
+    if code:  # The reader already said why, such as a recording too short to compare its parts.
         raise SystemExit(code)
 
 

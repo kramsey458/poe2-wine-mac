@@ -36,6 +36,35 @@ fi
 SERVER = '#!/bin/sh\necho "server $@" >> "$WINEPREFIX/../Logs/calls"\n'
 
 
+# The shape of a real file. Every line that must stay behind says so.
+CONFIG = f"""[LOGIN]
+user={SECRET}
+[DISPLAY]
+renderer_type=DirectX12
+shadow_type=High
+adapter_name={SECRET}
+resolution_width=2432
+resolution_height=800
+odd={SECRET} two words
+[SOUND]
+master_volume2=80
+channel_count={SECRET}
+[UI]
+chat_name={SECRET}
+use_wasd_to_move=true
+[ACTION_KEYS]
+use_bound_skill1=1
+use_bound_skill9=81 2
+account_name=12345
+chat={SECRET}
+[WASD_ACTION_KEYS]
+move_up=87
+[OTHER]
+name={SECRET}
+use_bound_skill1=99
+"""
+
+
 def pe(text):
     return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + b"\x64\x86" + bytes(20) + text
 
@@ -117,8 +146,7 @@ class Case(unittest.TestCase):
             put(p.local / name / "a/data.mdb", "cache " + name)
         put(p.local / session.CACHE_VERSION, "1.2.3")
         put(p.local / "ShopData/shop", SECRET)
-        put(p.config, f"[LOGIN]\nuser={SECRET}\n[DISPLAY]\nrenderer_type=DirectX12\nshadow_type=High\nadapter_name={SECRET}\n"
-                      f"resolution_width=2432\nresolution_height=800\nodd={SECRET} two words\n[OTHER]\nname={SECRET}\n")
+        put(p.config, CONFIG)
         put(p.config.parent / "poe2_production_login.credentials", SECRET)
         for name in ("user.reg", "system.reg"):
             put(p.source / "Prefix" / name, SECRET)
@@ -181,12 +209,14 @@ class Prepare(Case):
                 self.assertNotIn(SECRET.encode(), (p.root / path).read_bytes(), path)
         self.assertEqual(p.new_config.read_text("utf-8-sig").split(), [
             "[DISPLAY]", "renderer_type=DirectX12", "shadow_type=High", "resolution_width=2432", "resolution_height=1368",
-            "fullscreen=false", "maximize_window=false", "borderless_windowed_fullscreen=false", "[LOGIN]", "seen_intro=true",
-            "[GENERAL]", "engine_multithreading_mode=enabled"])
+            "fullscreen=false", "maximize_window=false", "borderless_windowed_fullscreen=false", "[ACTION_KEYS]", "use_bound_skill1=1",
+            "use_bound_skill9=81", "2", "[WASD_ACTION_KEYS]", "move_up=87", "[SOUND]", "master_volume2=80", "[UI]",
+            "use_wasd_to_move=true", "[LOGIN]", "seen_intro=true", "[GENERAL]", "engine_multithreading_mode=enabled"])
         self.assertIn(["/usr/bin/tmutil", "addexclusion", str(p.root)], self.tools)
         self.assertEqual(self.calls()[0], "wineboot.exe -i")
         self.assertIn("RetinaMode", self.calls()[1])
-        for text in ("cache is empty in the copy", "warm-up", str(p.config), str(p.wine), "sign in once", "poe2-session-"):
+        for text in ("ACTION_KEYS: 2 lines carried over, 2 left out", "SOUND: 1 lines carried over, 1 left out",
+                     "use_wasd_to_move: carried over", "cache is empty in the copy", "warm-up", str(p.config), str(p.wine), "sign in once", "poe2-session-"):
             self.assertIn(text, out)
 
     def test_dry_run_makes_nothing(self):
@@ -256,6 +286,56 @@ class Prepare(Case):
             self.make_home()
             self.make_build()
         self.prepare()
+
+    def carried(self, text):
+        made, told = session.carry_settings(text.encode())
+        return made.decode("utf-8-sig").split("\r\n"), "\n".join(told)
+
+    def test_the_movement_line_is_exact_or_left_out(self):
+        base = "[DISPLAY]\na=1\n"
+        for value in ("true", "false"):
+            for end in ("", "\n", "\n[LOGIN]\nuse_wasd_to_move=true\nname=x", "\n[LOGIN]\nname=x\n[OTHER]\nuse_wasd_to_move=false"):
+                made, told = self.carried(base + f"[UI]\nchat=x\nuse_wasd_to_move={value}" + end)
+                self.assertEqual(made[made.index("[UI]"):], ["[UI]", "use_wasd_to_move=" + value, "[LOGIN]", "seen_intro=true",
+                                                            "[GENERAL]", "engine_multithreading_mode=enabled", ""])
+                self.assertIn("use_wasd_to_move: carried over", told)
+        line = "use_wasd_to_move=true"
+        for name, text in {
+                "missing": "[UI]\nchat=x", "no section": "", "duplicate": f"[UI]\n{line}\n{line}",
+                "duplicate with another value": f"[UI]\n{line}\nuse_wasd_to_move=maybe", "two sections": f"[UI]\n{line}\n[UI]\nx=1",
+                "lookalike": f"[UI]\nuse_wasd_to_move2=true\nxuse_wasd_to_move=true\nuse_wasd_to_move.gamepad=true\nUSE_WASD_TO_MOVE=true",
+                "spaced": f"[UI]\n {line}\nuse_wasd_to_move =true", "wrong section": f"[GENERAL]\n{line}\n[LOGIN]\n{line}",
+                "no section header": line, "lookalike section": f"[UI2]\n{line}\n[ UI]\n{line}\n[UI] \n{line}\n[ui]\n{line}",
+                "empty": "[UI]\nuse_wasd_to_move=", "word": "[UI]\nuse_wasd_to_move=True", "number": "[UI]\nuse_wasd_to_move=1",
+                "more": f"[UI]\n{line} {SECRET}", "tail": f"[UI]\n{line}\x00", "header first": f"[UI]\n[LOGIN]\n{line}"}.items():
+            with self.subTest(name):
+                made, told = self.carried((base if name != "no section header" else "") + text + ("" if name != "no section header" else "\n" + base))
+                self.assertFalse([x for x in made if "wasd" in x.lower()])
+                self.assertNotIn("[UI]", made)
+                self.assertIn("use_wasd_to_move: NOT carried over", told)
+                self.assertNotIn(SECRET, told)
+
+    def test_bindings_and_volumes_take_only_known_names_and_numbers(self):
+        good = ["move_up=0", "use_flask_in_slot1=49", "use_bound_skill9=81 2", "use_gamepad_bound_skill24=0", "chat=13", "weapon_swap=88",
+                "open_atlas_passives_screen=85 2", "generic_league_panel_key=222", "ultimatum_world_desc_visibility=0"]
+        bad = ["", "account_id=5", "email=1", "open_map=", "open_map", "open_options=x", "open_options=-1", "open_options=1234", "chat_=1",
+               "open_options=81  2", "open_options=81 ", " open_options=81", "Open_options=81", "open_options=8 1 2 3", "open options=1",
+               "open_options=\u0661", "openly=1", "open_options=81\t2", "open_options=81;", "use_bound_skill9=5", "=5", "open_" + "a" * 40 + "=1"]
+        for name in ("ACTION_KEYS", "WASD_ACTION_KEYS"):
+            made, told = self.carried("\r\n".join(["[DISPLAY]", "a=1", f"[{name}]", *good, *bad, "[LOGIN]", "open_map=1", "open_options=66"]))
+            at = made.index(f"[{name}]")
+            self.assertEqual(made[at + 1:at + 1 + len(good)], good)
+            self.assertEqual(made[at + 1 + len(good)], "[LOGIN]")
+            self.assertEqual(made.count("open_map=1") + made.count("open_options=66"), 0)
+            self.assertIn(f"{name}: {len(good)} lines carried over, {len(bad) - 1} left out", told)
+            for text in (f"[{name}]\nopen_map=9\n[{name}]\nopen_map=8", f"[ {name}]\nopen_map=9", f"[{name}2]\nopen_map=9", "", f"[{name}]x\nopen_map=9"):
+                made, told = self.carried("[DISPLAY]\na=1\n" + text)
+                self.assertNotIn("open_map", "".join(made))
+                self.assertIn(f"\n{name}: missing or not unique", told)
+        made, _ = self.carried("[DISPLAY]\na=1\n[SOUND]\nmaster_volume2=100\nchat_alert_sound_volume=0\nvolume=3\nmaster_volume2=4\n"
+                               "music_volume=loud\nmy_volume3=5\nreverb_enabled2=true\nmusic_volume2=1000")
+        at = made.index("[SOUND]")
+        self.assertEqual(made[at:at + 4], ["[SOUND]", "master_volume2=100", "chat_alert_sound_volume=0", "[LOGIN]"])
 
     def test_an_existing_target_is_never_touched(self):
         victim = self.top / "victim"
@@ -411,12 +491,14 @@ class Record(Case):
         self.run_tool("remove")
         self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d if k.startswith("DXMT_")])
         self.prepare()
+        self.assertIn("WARNING: option stalls wrote no file", self.run_tool("record", "none", "--option", "stalls"))
         self.writes += ["Stalls-{run}.bin"]
         out = self.run_tool("record", "idle", *(x for n in sorted(session.OPTIONS) for x in ("--option", n)))
         run = Path(self.env["DXMT_LAB_PASSES"]).name[7:]
         self.assertEqual(self.env["DXMT_LAB_STALLS"], str(self.p.logs / ("Stalls-" + run)))
         self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
+        self.assertNotIn("WARNING", out)
 
     def test_dry_run_starts_nothing(self):
         before = snapshot(self.top)
@@ -484,13 +566,35 @@ class Record(Case):
                            (("idle", "--quiet", "1:2", "--combat", "3:4"), "Passes-idle-20270101-000002.bin")):
             with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))) as run:
                 out = self.run_tool("report", *args)
-            command = [str(x) for x in run.call_args[0][0]]
+            command = [str(x) for x in run.call_args_list[0][0][0]]
+            self.assertEqual([[str(x) for x in c[0][0]][1:] for c in run.call_args_list[1:]],
+                             [["-IB", str(session.HERE / "freezes.py"), str(self.p.logs / want.replace("Passes", "Stalls"))]])
             self.assertEqual(command[1:6], ["-IB", str(session.HERE / "passes.py"), str(self.p.logs / want), "--log",
                                             str(self.p.logs / "Game.log")])
             self.assertEqual(command[6:], list(args[1:]))
             self.assertIn(want.replace("Passes", "Stalls"), out)
         self.assertIs(subprocess.run, real)
         self.refused("named other", "report", "other")
+        # A failing reader does not hide the other one, and the command still fails.
+        with mock.patch.object(session.subprocess, "run", mock.Mock(side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)])) as run:
+            with self.assertRaises(SystemExit):
+                self.run_tool("report")
+            self.assertEqual(run.call_count, 2)
+        for path in self.p.logs.glob("Stalls-*"):
+            path.unlink()
+        with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))) as run:
+            self.assertIn("causes of gaps are unknown", self.run_tool("report"))
+            self.assertEqual(run.call_count, 1)
+
+    def test_renderer_remarks_come_from_this_launch_only(self):
+        log = self.p.logs / "Game.log"
+        log.write_text("\nLABRUN Passes-a-1.bin x=1\nLABSTORE verify lookups=1 checked=0\nother\nLABSTORE verify lookups=9 checked=0\n"
+                       "LABSTALLS on\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
+                       "LABSTORE mismatch in stage, store disabled\nnot LABSTORE bad\n\nLABRUN Passes-a-3.bin x=1\n")
+        self.assertEqual(session.remarks(log, "Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on"])
+        self.assertEqual(session.remarks(log, "Passes-a-2.bin"),
+                         ["LABSTORE verify lookups=7 checked=7 mismatches=1", "LABSTORE mismatch in stage, store disabled"])
+        self.assertEqual(session.remarks(log, "Passes-a-3.bin") + session.remarks(log, "Passes-a-4.bin"), [])
 
 
 class Remove(Case):
