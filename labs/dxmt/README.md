@@ -93,13 +93,19 @@ Compression reduces memory traffic, not memory use. On the M5 Pro, Metal allocat
 
 *Pending review. Not in a released build.*
 
-Metal compresses a target in blocks of 16 × 16 pixels. On an M5 Pro with macOS 27, some copies and draws leave a block unready. The next pass then reads NaN or magenta from it, although the same block is correct a moment later. A Metal program without DXMT shows the same fault with fences, with events and with Metal's own hazard tracking. It affects every format that `DXMT_LAB_COLOR=1` or `DXMT_LAB_PACKED_COLOR=1` makes compressible, and copies into depth targets with any setting. Three patches avoid the cases we found:
+Metal compresses a target in blocks of 16 × 16 pixels. On an M5 Pro with macOS 27, some copies and draws leave a block unready. The next pass then reads NaN or magenta from it, although the same block is correct a moment later. A Metal program without DXMT shows the same fault with fences, with events and with Metal's own hazard tracking. It affects every format that `DXMT_LAB_COLOR=1` or `DXMT_LAB_PACKED_COLOR=1` makes compressible, and copies into depth targets with any setting. Three patches avoid the cases we found, except [one](#several-partial-copies):
 
 - [Patch 71](patches/71-copy-blocks.patch) cuts a copy that fills some blocks and covers others only in part, so that each part treats all of its blocks alike. Copies of a whole mip level, copies at multiples of 16 pixels and targets that Metal does not compress keep their single copy. `DXMT_LAB_COPY_BLOCKS=off` turns it off.
-- [Patch 72](patches/72-tile-layouts.patch) keeps the default tiles for a pass with a compressible color target. Only 16 × 16 tiles showed the fault, so this limits the [small filters](#small-filters-in-050) and [effect tiles](#effects-in-many-layers). `DXMT_LAB_TILE_LAYOUTS=off` turns it off.
+- [Patch 72](patches/72-tile-layouts.patch) keeps the default tiles for a pass with a compressible color target. Tiles of 16 × 16 and of 32 × 16 pixels showed the fault and the default of 32 × 32 did not, so the rule covers every smaller size. It limits the [small filters](#small-filters-in-050) and [effect tiles](#effects-in-many-layers). `DXMT_LAB_TILE_LAYOUTS=off` turns it off.
 - [Patch 73](patches/73-effect-depth.patch) does the same for effect passes that store a depth target. No test has seen a wrong depth value after a draw, but Metal documents no guarantee. `DXMT_LAB_TILE_LAYOUTS=tested` allows small tiles when the pass cannot change depth or stencil.
 
 Blending alone does not make a pass safe. If the shader always returns an alpha of 1, Metal treats the draw as opaque. [Run the tests](RUN.md#wrong-blocks-in-compressed-targets).
+
+### Several partial copies
+
+Patch 71 looks at one copy at a time. When several partial copies go into the same compressed target before a pass reads it, a wrong block is still possible, even though each copy is cut. A review counted 3 to 6 wrong reads in 64,000 after 12 thin lines, and 1 in 8,000 after two ordinary copies into a slice of a `D32_FLOAT` array. Copies in encoders of their own fail as well. Targets with `PixelFormatView` do not. It looks as if a later copy touches a block that an earlier one wrote, but this is not confirmed.
+
+Our recordings of the game show no such copies, so this is not fixed. One idea is to remember for each target that it had a partial copy since a pass last read it, and to send the next one down a path that is always safe.
 
 A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
 

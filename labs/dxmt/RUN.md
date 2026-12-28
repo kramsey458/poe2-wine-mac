@@ -371,12 +371,13 @@ python3 -IB labs/dxmt/tests/check72.py
 
 `check71.py` takes the function that [patch 71](README.md#wrong-blocks-in-compressed-targets) adds from the patched source. It cuts 78,000 random copies and requires every pixel exactly once, and parts that cover all of their blocks alike. Then it copies into real Metal textures of six formats, from textures and from buffers, half of the time up to an edge that cuts a block. The next pass has to read what the copy wrote. The same copies in one piece show the fault.
 
-`check72.py` compiles a small Metal program that draws into a compressed target and reads it in the next pass. It lists 18 kinds of pass. The renderer may only use kinds that never read a wrong block. On an M5 Pro with macOS 27, 10,000 reads per kind and format:
+`check72.py` compiles a small Metal program that draws into a compressed target and reads it in the next pass. It lists 19 kinds of pass. The renderer may only use kinds that never read a wrong block. On an M5 Pro with macOS 27, 10,000 reads per kind and format:
 
 | Pass with 16 × 16 tiles | `RG11B10` | `RG16F` |
 | --- | --- | --- |
 | Opaque draw over a part of the target | 135 | 25 |
 | Opaque draw over all 380 × 250 pixels | 353 | 198 |
+| The same with 32 × 16 tiles | 30 | 42 |
 | Blended, but the shader returns alpha 1 | 224 | 107 |
 | Blended draws and one opaque draw | 81 to 112 | 13 to 46 |
 | Blended or additive draws only, or a shader that reads the old color | 0 | 0 |
