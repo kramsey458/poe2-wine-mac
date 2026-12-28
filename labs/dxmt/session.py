@@ -92,20 +92,21 @@ OVERLAY = "overlay"
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
+PACKED = "packed-color"
 SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
 WAITS = ("vertex-waits", "vertex-waits-abba")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
-    VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
-    REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
+    # Each build and each choice of shader options keeps its own set. The driver's own limit of 512 MB would drop those of older builds too early.
+    **{name: dict(DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH="{home}/Stages", DXMT_LAB_STAGE_STORE_MB="1024") for name, mode in ((VERIFY, "verify"), (REUSE, "reuse"))},
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
     "pauses": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin", DXMT_LAB_PAUSES="1"),
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "early-discard": dict(DXMT_LAB_EARLY_DISCARD="1"),  # Patch 77.
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
-    "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    PACKED: dict(DXMT_LAB_PACKED_COLOR="1"),
     "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),
     "zero-alpha": dict(DXMT_LAB_ZERO_ALPHA="1"),
     # Without tested, patch 73 keeps the default tiles in every pass that stores depth, and that is nearly all of them.
@@ -116,10 +117,15 @@ OPTIONS = {
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
+# The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
+FIGHTS = "fights2"
+FIGHT_SET = (NEAR, PACKED, "zero-alpha", "early-discard", "vertex-waits")
+OPTIONS[FIGHTS] = {k: v for name in FIGHT_SET for k, v in OPTIONS[name].items()}
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
+# Small tiles change nothing on targets that packed-color compresses, so use one of the two.
 # All that take turns would switch in the same frames, so that a recording could not tell them apart.
 TURNS = tuple(pair[1] for pair in (SPRITES, WAITS))
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2), WAITS, *itertools.combinations(TURNS, 2))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), (RECORDS, FIGHTS), *itertools.product((PACKED, FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, *itertools.combinations(TURNS, 2))
 
 
 def require(ok, message):
@@ -438,7 +444,7 @@ def base_environment(p, mark):
 def game_environment(p, mark, run, chosen):
     """(environment, the settings worth logging). Values with a path stay out of the log."""
     extra = {**LAUNCHER, **RECORDER}
-    for name in chosen:
+    for name in sorted(chosen, key=lambda n: n != FIGHTS):  # The set first.
         extra.update(OPTIONS[name])
     logged = {k: v for k, v in extra.items() if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and "{" not in v}
     if OVERLAY in chosen:

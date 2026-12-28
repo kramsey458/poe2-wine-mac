@@ -734,6 +734,8 @@ class Record(Case):
         ("wait-log", "LEAD_LOG", "1"),
         ("zero-alpha", "ZERO_ALPHA", "1"),
     )
+    # What the set for heavy fights turns on.
+    FIGHTS = dict(NEAR_ZERO="1", PACKED_COLOR="1", ZERO_ALPHA="1", EARLY_DISCARD="1", VERTEX_WAITS="1")
     # A setting that is 1, or takes turns with abba.
     TURNS = (
         ("VERTEX_WAITS", "vertex-waits", "vertex-waits-abba"),
@@ -766,19 +768,23 @@ class Record(Case):
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
         for a, b in (("effect-tiles", "effect-tiles-abba"), ("effect-tiles", "effect-tiles-dry"), ("effect-tiles-abba", "effect-tiles-dry")):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
+        for name in session.SPRITES:
+            self.refused(f"packed-color or {name}, not both", "record", "idle", "--option", name, "--option", "packed-color")
         turning = ["effect-tiles-abba", *(pair[1] for setting, *pair in self.TURNS)]
         for a, b in (*itertools.combinations(turning, 2), *(pair for setting, *pair in self.TURNS)):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
         # Every option together, except those that exclude each other. Each one that takes turns has its own launch.
         for mode, other, reads, setting, off, tiles, value, taking in (
+                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", None, None, None),
                 *(("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1", setting) for setting, *names in self.TURNS),
                 ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry", None),
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba", None)):
             left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
             left_out.update(pair[setting != taking] for setting, *pair in self.TURNS)
+            left_out.update(["fights2", "packed-color"] if tiles else [])
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, "1", "1", "abba", value, "tested"])
+                             ["1", None, None if tiles else "1", "1", "abba", value, "tested" if tiles else None])
             for name, plain, text in self.PLAIN:
                 self.assertEqual(self.env.get("DXMT_LAB_" + plain), text, name)
             for turning, *names in self.TURNS:
@@ -786,6 +792,7 @@ class Record(Case):
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
+            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_MB"], "1024")
             self.assertIn(f" DXMT_LAB_STAGE_STORE={mode} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertIn("Shader store: the log has no result, so assume that every shader was converted as usual.", out)
         run = Path(self.env["DXMT_LAB_PASSES"]).name[7:]
@@ -803,6 +810,38 @@ class Record(Case):
             self.run_tool("record", "none", "--option", option)
             self.assertEqual({n: self.env[n] for n in names.values() if n in self.env}, {name: "1"})
             self.assertIn(f" {name}=1", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
+
+    def test_the_fight_set_turns_on_its_patches_and_nothing_else(self):
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d if k.startswith("DXMT_")])
+        self.prepare()
+
+        def settings(*options):
+            self.run_tool("record", "none", *(x for n in options for x in ("--option", n)))
+            told = (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2].splitlines()[0]
+            return {k[9:]: v for k, v in self.env.items() if k.startswith("DXMT_LAB_") and "/" not in v}, told
+
+        plain, _ = settings()
+        self.assertFalse(set(self.FIGHTS) & set(plain))
+        chosen, told = settings("fights2")
+        self.assertEqual(chosen, {**plain, **self.FIGHTS})
+        for name, value in self.FIGHTS.items():
+            self.assertIn(f" DXMT_LAB_{name}={value}", told)
+        # One part of the set can take turns while the others stay on.
+        for setting, single, option in self.TURNS:
+            if setting in self.FIGHTS:
+                for order in ((option, "fights2"), ("fights2", option)):
+                    self.assertEqual(settings(*order)[0], {**plain, **self.FIGHTS, setting: "abba"})
+        for other in ("record-reads", *session.SPRITES):
+            self.refused(f"{other} or fights2, not both" if other == "record-reads" else f"fights2 or {other}, not both",
+                         "record", "idle", "--option", "fights2", "--option", other)
+
+    def test_a_build_without_one_part_of_the_fight_set_is_refused(self):
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d
+                         if k.startswith("DXMT_") and k != "DXMT_LAB_VERTEX_WAITS"])
+        self.prepare()
+        self.refused("does not know DXMT_LAB_VERTEX_WAITS.", "record", "idle", "--option", "fights2")
 
     def test_lead_abba_replaces_one_launcher_setting(self):
         lead = lambda: [self.env.get("DXMT_LAB_" + x) for x in ("LEAD", "HEAP_LEAD", "TEXTURE_LEAD")]
