@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--frames", type=int, default=460)
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--interval", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--corner", action="store_true", help="check: show only four pixels of the window")
     a = parser.parse_args()
     os.umask(0o077)
     work = Path(os.path.abspath(a.work))
@@ -191,7 +192,8 @@ def main():
             runs = [(a.name, {k: every[k] for k in a.pauses.split(",")}, ())]
         else:
             runs = [(a.name, WANT, ()), (a.name + "-steady", STEADY, ("base=9", "more", "more")), (a.name + "-crowd", CROWD, ())]
-        raise SystemExit(not all([check(work, *run) for run in runs]))
+        corner = ("corner",) if a.corner else ()
+        raise SystemExit(not all([check(work, name, wants, (*corner, *options)) for name, wants, options in runs]))
     else:
         bench(work, a.name, a.rounds, a.frames, a.cycles, a.interval)
 

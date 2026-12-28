@@ -210,7 +210,7 @@
      os_unfair_lock_lock(&p_lock);
      p_lost += !written;
      // A command buffer that never finished can still write to its storage.
-@@ -2668,6 +2734,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+@@ -3103,6 +3169,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
    struct unixcall_generic_obj_cmd_noret *params = obj;
    const struct wmtcmd_base *next = params->cmd_head.ptr;
    id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
@@ -218,7 +218,7 @@
    while (next) {
      switch ((enum WMTRenderCommandType)next->type) {
      default:
-@@ -2754,6 +2821,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+@@ -3189,6 +3256,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
      case WMTRenderCommandSetPSO: {
        struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];

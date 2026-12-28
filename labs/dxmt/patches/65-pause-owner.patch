@@ -1,0 +1,498 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1458,6 +1458,10 @@
+ static uint64_t s_tail;
+ static _Thread_local uint16_t s_id;
+ static bool s_ticks; // Rosetta reports CPU time in 24 MHz ticks, not in nanoseconds
++static void o_open(void);
++static void o_note(const struct wmt_stall_note *n);
++static void o_presented(void);
++static void o_halt(void);
+ static uint64_t s_cpu(void) {
+   const uint64_t t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+   return s_ticks ? t * 125 / 3 : t;
+@@ -1528,6 +1532,7 @@
+     for (uint64_t i = 0; i < S_RING; ++i) atomic_store_explicit(&s_ring[i].turn, i, memory_order_relaxed);
+     s_table->frame = 1;
+     s_path = path;
++    o_open();
+   });
+   return (uint64_t)s_table;
+ }
+@@ -1573,6 +1578,7 @@
+     t->sampled = now;
+   }
+   if (t->internal) n->depth |= 1u << 31;
++  o_note(n);
+   if (n->type == WMT_STALL_SUM) {
+     uint64_t inside = 0, calls = 0;
+     for (unsigned k = 0; k < WMT_STALL_KINDS; ++k) {
+@@ -1642,10 +1648,12 @@
+ static void s_presented(uint64_t ticket) {
+   if (!s_table) return;
+   __atomic_store_n(&s_table->frame, (uint32_t)ticket + 1, __ATOMIC_RELAXED);
++  o_presented();
+   s_kick();
+ }
+ static void s_halt(void) {
+   if (!s_table) return;
++  o_halt();
+   s_push(&(struct wmt_stall_note){.type = WMT_STALL_END, .begin = p_clock()});
+   s_kick();
+ }
+@@ -1716,7 +1724,7 @@
+   s_count = 0;
+ }
+ static void s_put(const struct wmt_stall_note *n) {
+-  const bool frame = n->type >= WMT_STALL_FRAME;
++  const bool frame = n->type >= WMT_STALL_FRAME && n->type <= WMT_STALL_END;
+   // Frame times continue for a while after the detail budget is gone.
+   if (s_written + s_count * sizeof(*n) >= S_LIMIT + (frame ? S_LIMIT / 8 : 0)) return;
+   s_batch[s_count++] = *n;
+@@ -1768,6 +1776,433 @@
+   }
+   s_flush();
+ }
++
++// Begin pause record
++// DXMT_LAB_PAUSES=1 also says what a late frame's threads were doing outside
++// DXMT. One thread of our own sleeps until a present is late. Until the next
++// present it then asks macOS once a millisecond for run states, CPU times and
++// counters. It stops no thread, and reads no register, stack, code or memory
++// of the game. A frame that is on time costs the game two stores.
++#include <mach/mach_time.h>
++#include <mach/mach_vm.h>
++#include <mach/thread_act.h>
++#include <mach/thread_info.h>
++#include <mach/thread_policy.h>
++#include <libproc.h>
++#include <notify.h>
++#include <pthread.h>
++#include <signal.h>
++enum { O_THREADS = 1 << 10, O_SOME = 4, O_LIST = 64, O_RECENT = 128, O_BLOCK = 1000, O_BLOCKS = 256 };
++#define O_TICK UINT64_C(1000000)
++#define O_LATE UINT64_C(8000000)     // past the usual step
++#define O_USUAL UINT64_C(16000000)   // the longest usual step
++#define O_LONG UINT64_C(3000000000)  // one look in eight from here on
++#define O_GONE UINT64_C(20000000000) // no frame is coming
++struct o_thread {
++  mach_port_t port;
++  uint16_t id;
++  uint8_t state;
++  uint64_t number; // macOS gives it to no other thread
++  uint64_t at, user, system;
++  uint64_t counted; // when its time on each kind of core was last asked for
++  struct o_core { uint64_t time, cycles, instructions; } core[2]; // the fastest kind, and all others
++};
++static bool o_on;
++static _Atomic(bool) o_stop;
++static _Atomic(uint64_t) o_present;
++static _Atomic(uint64_t) o_number[WMT_STALL_THREADS];
++static _Atomic(uint32_t) o_worked[WMT_STALL_THREADS]; // the last frame this slot presented or closed a list for
++
++static void o_mark(unsigned slot) {
++  if (slot && slot <= WMT_STALL_THREADS)
++    atomic_store_explicit(&o_worked[slot - 1], __atomic_load_n(&s_table->frame, __ATOMIC_RELAXED), memory_order_relaxed);
++}
++// Runs on the thread the note is about.
++static void o_note(const struct wmt_stall_note *n) {
++  if (!o_on) return;
++  if (!atomic_load_explicit(&o_number[n->thread - 1], memory_order_relaxed)) {
++    uint64_t number = 0;
++    pthread_threadid_np(NULL, &number);
++    atomic_store_explicit(&o_number[n->thread - 1], number, memory_order_relaxed);
++  }
++  if (n->type == WMT_STALL_LIST) o_mark((unsigned)n->detail);
++}
++static void o_presented(void) {
++  if (!o_on) return;
++  o_mark(s_id);
++  atomic_store_explicit(&o_present, p_clock(), memory_order_release);
++}
++static void o_halt(void) { atomic_store_explicit(&o_stop, true, memory_order_relaxed); }
++
++// Watcher only from here on.
++static struct o_thread o_threads[O_THREADS];
++static unsigned o_count, o_next = WMT_STALL_THREADS;
++static thread_act_array_t o_held; // The last list. Its references keep a port's name from meaning another thread.
++static mach_msg_type_number_t o_held_count;
++static dispatch_queue_t o_queue;
++static _Atomic(uint64_t) o_walker; // the thread that counts regions right now
++// A freeze can bring thousands of looks. They have memory of their own, at most 16 MB, so they push no other note out of the ring.
++struct o_block { unsigned count; struct wmt_stall_note notes[]; };
++static struct o_block *o_block;
++static _Atomic(unsigned) o_blocks;
++static uint32_t o_frame;
++static uint64_t o_ms(time_value_t t) { return t.seconds * UINT64_C(1000000000) + t.microseconds * UINT64_C(1000); }
++
++static struct o_block *o_make(unsigned room) {
++  if (atomic_fetch_add_explicit(&o_blocks, 1, memory_order_relaxed) < O_BLOCKS) {
++    struct o_block *b = malloc(sizeof(*b) + room * sizeof(b->notes[0]));
++    if (b) {
++      b->count = 0;
++      return b;
++    }
++  }
++  atomic_fetch_sub_explicit(&o_blocks, 1, memory_order_relaxed);
++  atomic_fetch_add_explicit(&s_lost, 1, memory_order_relaxed);
++  return NULL;
++}
++static void o_write(void *p) { // on the queue that writes the file
++  struct o_block *b = p;
++  for (unsigned i = 0; i < b->count; ++i) s_put(&b->notes[i]);
++  s_flush();
++  free(b);
++  atomic_fetch_sub_explicit(&o_blocks, 1, memory_order_relaxed);
++}
++static void o_hand(void) {
++  if (o_block) dispatch_async_f(s_queue, o_block, o_write);
++  o_block = NULL;
++}
++static void o_add(const struct wmt_stall_note *n) {
++  if (!o_block && !(o_block = o_make(O_BLOCK))) return;
++  o_block->notes[o_block->count++] = *n;
++  if (o_block->count == O_BLOCK) o_hand();
++}
++static void o_single(const struct wmt_stall_note *n) {
++  struct o_block *b = o_make(1);
++  if (!b) return;
++  b->notes[b->count++] = *n;
++  dispatch_async_f(s_queue, b, o_write);
++}
++static void o_look(struct o_thread *t, bool first) {
++  thread_basic_info_data_t i;
++  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++  if (!t->port) return;
++  if (thread_info(t->port, THREAD_BASIC_INFO, (thread_info_t)&i, &count)) return; // It ended.
++  const uint64_t now = p_clock(), user = o_ms(i.user_time), system = o_ms(i.system_time);
++  const uint8_t before = t->state;
++  first |= t->number == atomic_load_explicit(&o_walker, memory_order_relaxed); // our own work
++  t->state = (uint8_t)i.run_state;
++  // A thread that slept all along needs no note. The counters show that somebody looked.
++  if (!first && (user != t->user || system != t->system || t->state != TH_STATE_WAITING || before != TH_STATE_WAITING))
++    o_add(&(struct wmt_stall_note){.type = WMT_STALL_SLICE, .kind = t->state, .thread = t->id, .frame = o_frame, .begin = t->at,
++                                   .end = now, .self = user - t->user, .detail = system - t->system, .cpu = before});
++  t->at = now;
++  t->user = user;
++  t->system = system;
++}
++// On which kind of core a thread ran since the last time, how fast that was, and what macOS knows about its priority. XNU answers
++// both questions for the threads of the own process, but its public headers do not name them.
++static void o_cores(struct o_thread *t, bool ended) {
++  enum { THREAD_COUNTS = 34, THREAD_QOS = 9 };
++  struct { uint16_t levels, unused[3]; struct { uint64_t instructions, cycles, user, system, energy; } of[4]; } c = {0};
++  if (!t->number || proc_pidinfo(getpid(), THREAD_COUNTS, t->number, &c, sizeof(c)) < 48) return;
++  const uint64_t now = p_clock();
++  struct o_core core[2] = {0};
++  for (unsigned i = 0; i < c.levels && i < 4; ++i) {
++    core[i > 0].time += c.of[i].user + c.of[i].system;
++    core[i > 0].cycles += c.of[i].cycles;
++    core[i > 0].instructions += c.of[i].instructions;
++  }
++  struct o_core d[2];
++  for (unsigned i = 0; i < 2; ++i)
++    d[i] = (struct o_core){core[i].time - t->core[i].time, core[i].cycles - t->core[i].cycles, core[i].instructions - t->core[i].instructions};
++  if (t->counted && d[0].time + d[1].time >= 24000) { // a millisecond
++    thread_extended_info_data_t e = {0};
++    struct { integer_t tier, importance; } qos = {0};
++    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT, two = 2;
++    boolean_t usual = false;
++    if (thread_info(t->port, THREAD_EXTENDED_INFO, (thread_info_t)&e, &count)) e.pth_priority = 0;
++    const bool known = !thread_policy_get(t->port, THREAD_QOS, (thread_policy_t)&qos, &two, &usual);
++    o_add(&(struct wmt_stall_note){.type = WMT_STALL_TASK, .kind = 4, .thread = t->id, .frame = o_frame, .begin = t->counted, .end = now,
++                                   .cpu = (uint32_t)(d[0].time / 24), .wall = (uint32_t)(d[1].time / 24),
++                                   .self = d[0].cycles >> 10 << 32 | (uint32_t)(d[1].cycles >> 10),
++                                   .detail = d[0].instructions >> 10 << 32 | (uint32_t)(d[1].instructions >> 10),
++                                   .faults = (uint32_t)(e.pth_curpri & 255) | (uint32_t)(e.pth_priority & 255) << 8 |
++                                             (uint32_t)(e.pth_maxpriority & 255) << 16 | (uint32_t)(e.pth_policy & 255) << 24,
++                                   .depth = known ? 1 + (uint32_t)qos.tier : 0, .extra = ended});
++  }
++  t->counted = now;
++  memcpy(t->core, core, sizeof(core));
++}
++// The slot of a thread that DXMT knows, or a number above them all.
++static void o_name(struct o_thread *t) {
++  if (t->id && t->id <= WMT_STALL_THREADS) return;
++  for (unsigned s = 0; s < WMT_STALL_THREADS && t->number; ++s)
++    if (atomic_load_explicit(&o_number[s], memory_order_relaxed) == t->number) {
++      t->id = (uint16_t)(s + 1);
++      return;
++    }
++  if (!t->id && o_next < UINT16_MAX) t->id = (uint16_t)++o_next;
++}
++// Every thread of the process, also those that never call DXMT.
++static void o_list(void) {
++  thread_act_array_t all = NULL;
++  mach_msg_type_number_t count = 0;
++  static struct o_thread old[O_THREADS];
++  if (task_threads(mach_task_self(), &all, &count)) return;
++  const unsigned known = o_count;
++  memcpy(old, o_threads, known * sizeof(old[0]));
++  o_count = 0;
++  for (unsigned i = 0; i < count && o_count < O_THREADS; ++i) {
++    if (all[i] == pthread_mach_thread_np(pthread_self())) continue;
++    struct o_thread *t = &o_threads[o_count++];
++    unsigned k = 0;
++    // The order rarely changes, so start at the same place.
++    while (k < known && old[(i + k) % known].port != all[i]) ++k;
++    if (k < known) {
++      *t = old[(i + k) % known];
++      o_name(t);
++    } else {
++      thread_identifier_info_data_t who = {0};
++      mach_msg_type_number_t size = THREAD_IDENTIFIER_INFO_COUNT;
++      thread_info(all[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&who, &size);
++      *t = (struct o_thread){.port = all[i], .number = who.thread_id};
++      o_name(t);
++      o_look(t, true);
++      o_cores(t, false);
++    }
++  }
++  for (unsigned i = 0; i < o_held_count; ++i) mach_port_deallocate(mach_task_self(), o_held[i]);
++  if (o_held) vm_deallocate(mach_task_self(), (vm_address_t)o_held, o_held_count * sizeof(all[0]));
++  o_held = all;
++  o_held_count = count;
++}
++// What a walk over the regions of the process says at the begin and the end of a pause: how much code Rosetta has translated,
++// by its tags, which mapped files gained pages in memory, and which got new views. macOS keeps the number of pages of a file, so
++// nothing is counted page by page, except in the new views. Only the names of files are recorded, never what is in them.
++struct o_file { uint32_t object, pages, size, before, before_size, views, fresh, present; mach_vm_address_t at; };
++enum { O_FILES = 1 << 13, O_VIEWS = 1 << 16, O_COUNTED = 1 << 15 }; // at most 512 MiB of new views are counted
++static struct o_file o_files[O_FILES]; // only the walk uses these
++static uint64_t o_views[O_VIEWS];
++static unsigned o_viewed;
++static struct o_file *o_file(uint32_t object) {
++  for (unsigned i = 0; i < O_FILES; ++i) {
++    struct o_file *f = &o_files[(object * 2654435761u + i) % O_FILES];
++    if (f->object == object || !f->object) return f;
++  }
++  return NULL;
++}
++// Whether this view was there at the begin. The begin adds it.
++static bool o_view(uint64_t at, uint64_t offset, uint32_t object, bool add) {
++  uint64_t key = (at >> 12) * UINT64_C(0x9e3779b97f4a7c15) ^ (offset >> 12) * UINT64_C(0xc2b2ae3d27d4eb4f) ^ object * UINT64_C(0x165667b19e3779f9);
++  key ^= key >> 31;
++  key += !key;
++  for (unsigned i = 0;; ++i) {
++    uint64_t *v = &o_views[(key + i) % O_VIEWS];
++    if (*v == key) return true;
++    if (*v) continue;
++    if (add && o_viewed < O_VIEWS * 3 / 4) {
++      *v = key;
++      ++o_viewed;
++    }
++    return o_viewed >= O_VIEWS * 3 / 4; // With a full table, no view counts as new.
++  }
++}
++// What macOS tells every program about Game Mode: 1 off, 2 on, 0 not known.
++static uint64_t o_mode(void) {
++  static int token = NOTIFY_TOKEN_INVALID;
++  uint64_t state = 0;
++  if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.apple.system.console_mode_changed", &token)) token = NOTIFY_TOKEN_INVALID;
++  return token == NOTIFY_TOKEN_INVALID || notify_get_state(token, &state) ? 0 : 1 + state;
++}
++static uint32_t o_most(const struct o_file *f) {
++  const uint32_t gained = f->pages > f->before ? f->pages - f->before : 0;
++  return !f->object ? 0 : gained > f->fresh ? gained : f->fresh;
++}
++static void o_gained(uint32_t frame) {
++  for (unsigned k = 1; k <= 12; ++k) { // the files with most new pages or views, by name
++    struct o_file *most = &o_files[0];
++    for (unsigned i = 1; i < O_FILES; ++i)
++      if (o_most(&o_files[i]) > o_most(most)) most = &o_files[i];
++    if (o_most(most) < 8) return;
++    char path[MAXPATHLEN + 1] = "";
++    const int length = proc_regionfilename(getpid(), most->at, path, MAXPATHLEN); // It refuses a smaller buffer.
++    const char *name = strrchr(path, '/');
++    uint64_t text[3] = {0};
++    if (length > 0) strncpy((char *)text, name ? name + 1 : path, sizeof(text)); // Without a name, the note says that much.
++    o_single(&(struct wmt_stall_note){.type = WMT_STALL_TASK, .kind = 3, .thread = (uint16_t)k, .frame = frame, .begin = p_clock(),
++                                      .cpu = most->size, .wall = most->before_size, .faults = most->pages - most->before,
++                                      .depth = most->pages, .self = text[0], .detail = text[1], .extra = text[2]});
++    if (most->views) o_single(&(struct wmt_stall_note){.type = WMT_STALL_TASK, .kind = 5, .thread = (uint16_t)k, .frame = frame,
++                                                       .begin = p_clock(), .cpu = most->views, .faults = most->fresh, .depth = most->present});
++    most->object = 0;
++  }
++}
++static void o_code(void *what) {
++  uint64_t self = 0;
++  pthread_threadid_np(NULL, &self);
++  atomic_store_explicit(&o_walker, self, memory_order_relaxed);
++  const bool ended = (uintptr_t)what & 1;
++  struct wmt_stall_note n = {.type = WMT_STALL_TASK, .kind = 2, .frame = (uint32_t)((uintptr_t)what >> 1), .begin = p_clock()};
++  if (!ended) {
++    memset(o_files, 0, sizeof(o_files));
++    memset(o_views, 0, sizeof(o_views));
++    o_viewed = 0;
++  }
++  uint32_t left = O_COUNTED;
++  mach_vm_address_t at = 0;
++  for (;; ++n.wall) {
++    mach_vm_size_t size = 0;
++    natural_t depth = 0;
++    vm_region_submap_short_info_data_64_t i;
++    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
++    if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&i, &count)) break;
++    // The other tags of Rosetta belong to a thread, not to code.
++    if (!i.is_submap && (i.user_tag == VM_MEMORY_ROSETTA || i.user_tag == VM_MEMORY_ROSETTA_INDIRECT_BRANCH_MAP ||
++                         i.user_tag == VM_MEMORY_ROSETTA_EXECUTABLE_HEAP)) {
++      ++n.cpu;
++      n.detail += size;
++      if (i.user_tag == VM_MEMORY_ROSETTA_EXECUTABLE_HEAP) n.self += size;
++    } else if (!i.is_submap && i.external_pager) {
++      vm_region_top_info_data_t top;
++      mach_vm_address_t same = at;
++      mach_vm_size_t whole = 0;
++      mach_port_t unused = MACH_PORT_NULL;
++      count = VM_REGION_TOP_INFO_COUNT;
++      struct o_file *f = NULL;
++      if (!mach_vm_region(mach_task_self(), &same, &whole, VM_REGION_TOP_INFO, (vm_region_info_t)&top, &count, &unused) && same == at &&
++          top.obj_id && (f = o_file(top.obj_id))) {
++        const uint32_t pages = top.private_pages_resident > top.shared_pages_resident ? top.private_pages_resident : top.shared_pages_resident;
++        if (!f->object || (ended && !f->at)) f->size = f->pages = 0;
++        f->object = top.obj_id;
++        f->at = at;
++        f->size += (uint32_t)(size >> 14);
++        if (pages > f->pages) f->pages = pages;
++        if (!o_view(at, i.offset, top.obj_id, !ended) && ended) {
++          const uint32_t fresh = (uint32_t)((size + 16383) >> 14);
++          ++f->views;
++          f->fresh += fresh;
++          vm_region_extended_info_data_t e;
++          count = VM_REGION_EXTENDED_INFO_COUNT;
++          same = at;
++          if (fresh <= left && same == at &&
++              !mach_vm_region(mach_task_self(), &same, &whole, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&e, &count, &unused)) {
++            left -= fresh;
++            f->present += (uint32_t)((uint64_t)e.pages_resident * vm_page_size >> 10); // KiB
++          }
++        }
++      }
++      if (!f) ++n.depth; // no room, or no answer
++    }
++    at += size;
++  }
++  n.extra = o_mode();
++  n.end = p_clock();
++  o_single(&n);
++  if (ended) o_gained(n.frame);
++  else for (unsigned i = 0; i < O_FILES; ++i) {
++    o_files[i].before = o_files[i].pages;
++    o_files[i].before_size = o_files[i].size;
++    o_files[i].at = 0;
++  }
++  atomic_store_explicit(&o_walker, 0, memory_order_relaxed);
++}
++// Totals, so that a note that goes missing does not spoil the next difference.
++static void o_task(void) {
++  struct rusage_info_v6 use;
++  task_events_info_data_t events;
++  task_vm_info_data_t vm;
++  mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT, size = TASK_VM_INFO_COUNT;
++  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&use) ||
++      task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count) ||
++      task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &size) || size < TASK_VM_INFO_REV6_COUNT) return;
++  const uint64_t now = p_clock();
++  o_add(&(struct wmt_stall_note){.type = WMT_STALL_TASK, .kind = 0, .frame = o_frame, .begin = now, .end = now,
++                                 .self = use.ri_diskio_bytesread, .detail = use.ri_page_wait_time_mach, .extra = vm.phys_footprint,
++                                 .cpu = (uint32_t)(use.ri_user_time / 24), .wall = (uint32_t)(use.ri_system_time / 24),
++                                 .faults = (uint32_t)events.faults, .depth = (uint32_t)use.ri_pageins});
++  // Kinds of memory in KiB: every page that is mapped and not a file's, pages of files, Metal's, and compressed.
++  const uint64_t metal = (uint64_t)(vm.ledger_tag_graphics_footprint + vm.ledger_tag_graphics_nofootprint);
++  o_add(&(struct wmt_stall_note){.type = WMT_STALL_TASK, .kind = 1, .frame = o_frame, .begin = now, .end = now,
++                                 .self = vm.internal >> 10 << 32 | vm.external >> 10, .detail = metal >> 10 << 32 | vm.compressed >> 10,
++                                 .cpu = (uint32_t)vm.decompressions, .wall = (uint32_t)vm.ledger_swapins, .faults = (uint32_t)events.cow_faults,
++                                 .depth = (uint32_t)events.csw,
++                                 .extra = (uint64_t)(uint32_t)events.syscalls_unix << 32 | (uint32_t)events.syscalls_mach});
++}
++static void o_until(uint64_t when) {
++  const uint64_t now = p_clock();
++  if (when <= now) return;
++  const struct timespec t = {.tv_sec = (time_t)((when - now) / 1000000000), .tv_nsec = (long)((when - now) % 1000000000)};
++  nanosleep(&t, NULL);
++}
++static void o_pause(uint64_t present) {
++  o_frame = __atomic_load_n(&s_table->frame, __ATOMIC_RELAXED);
++  uint64_t next = p_clock();
++  bool ended = false;
++  for (uint64_t i = 0; !ended; ++i) {
++    // The look after the present ends the last slice.
++    ended = atomic_load_explicit(&o_present, memory_order_acquire) != present || atomic_load_explicit(&o_stop, memory_order_relaxed) ||
++            next - present > O_GONE;
++    if (i % O_LIST == 0) o_list();
++    if (!i || ended) dispatch_async_f(o_queue, (void *)((uintptr_t)o_frame << 1 | ended), o_code);
++    if (!i) for (unsigned k = 0; k < o_count; ++k) o_look(&o_threads[k], true);
++    else for (unsigned k = 0; k < o_count; ++k) {
++      struct o_thread *t = &o_threads[k];
++      const bool frame = t->id && t->id <= WMT_STALL_THREADS &&
++                         o_frame - atomic_load_explicit(&o_worked[t->id - 1], memory_order_relaxed) < O_RECENT;
++      if (frame || ended || (i + k) % O_SOME == 0) o_look(t, false);
++    }
++    o_task();
++    if (!i || ended) for (unsigned k = 0; k < o_count; ++k) o_cores(&o_threads[k], ended);
++    if (i % 32 == 31 || ended) o_hand();
++    next += next - present > O_LONG ? 8 * O_TICK : O_TICK;
++    const uint64_t now = p_clock();
++    if (next < now) next = now + O_TICK / 4;
++    if (!ended) o_until(next);
++  }
++}
++static void *o_watch(void *unused) {
++  (void)unused;
++  pthread_setname_np("dxmt-pause-watch");
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++  uint64_t seen = 0, usual = O_USUAL;
++  uint32_t frame = 0;
++  while (!atomic_load_explicit(&o_stop, memory_order_relaxed)) {
++    const uint64_t present = atomic_load_explicit(&o_present, memory_order_acquire), now = p_clock();
++    const uint32_t current = __atomic_load_n(&s_table->frame, __ATOMIC_RELAXED);
++    if (present != seen) {
++      if (seen && current != frame) {
++        uint64_t step = (present - seen) / (current - frame);
++        if (step > O_USUAL) step = O_USUAL;
++        usual = usual - usual / 8 + step / 8;
++      }
++      seen = present;
++      frame = current;
++    }
++    if (!present || now - present > O_GONE) o_until(now + 50 * O_TICK);
++    else if (now < present + usual + O_LATE) o_until(present + usual + O_LATE);
++    else o_pause(present);
++  }
++  return NULL;
++}
++static void o_open(void) {
++  const char *on = getenv("DXMT_LAB_PAUSES");
++  if (!on || strcmp(on, "1")) return;
++  pthread_t thread;
++  pthread_attr_t detached;
++  sigset_t all, old;
++  // Wine's signal handlers expect a thread that Wine made.
++  sigfillset(&all);
++  pthread_attr_init(&detached);
++  pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED);
++  o_queue = dispatch_queue_create("dxmt.pause.code", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
++  o_on = true;
++  pthread_sigmask(SIG_SETMASK, &all, &old);
++  if (pthread_create(&thread, &detached, o_watch, NULL)) o_on = false;
++  pthread_sigmask(SIG_SETMASK, &old, NULL);
++  pthread_attr_destroy(&detached);
++  fprintf(stderr, "\nLABPAUSES %s\n", o_on ? "on" : "off reason=thread");
++}
++// End pause record
+ // End stall record
+ 
+ static char h_layer_key, h_queue_key, h_buffer_key;
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -83,6 +83,10 @@
+   WMT_STALL_FRAME,
+   WMT_STALL_FRAME_GPU,
+   WMT_STALL_END,
++  // Patch 65, only with DXMT_LAB_PAUSES and only while a present is late
++  WMT_STALL_SLICE,    // one thread between two looks. kind: its run state at the end, self and detail:
++                      // user and kernel time, thread: its slot, or a number above them all
++  WMT_STALL_TASK,     // counters of the whole process. kind: which ones, see o_task
+ };
+ struct wmt_stall_note {
+   uint8_t type, kind;

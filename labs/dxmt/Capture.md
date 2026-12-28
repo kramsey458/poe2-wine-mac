@@ -1,6 +1,6 @@
 # Record freezes and what a fight costs
 
-Three minutes of play show when the game stopped, for how long, and which GPU passes grow in a fight. The recording holds numbers only: sizes, formats, counts, shader hashes and times. It contains no images, input, names or account data. Nothing is uploaded.
+Three minutes of play show when the game stopped, for how long, and which GPU passes grow in a fight. The recording holds numbers only: sizes, formats, counts, shader hashes and times. It contains no images, input, names or account data. The option `pauses` adds the names of files that the game reads, without their folders. Nothing is uploaded.
 
 You play in a throwaway copy of your installed **DXMT Preview**. Your profile, game and app are only read.
 
@@ -85,6 +85,39 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 
 [What each word means](RUN.md#how-a-cause-is-named).
 
+## See who used the time of a freeze
+
+Many long gaps say **outside DXMT**. `--option pauses` divides that time. It includes `stalls`, so use it instead.
+
+```sh
+python3 -IB labs/dxmt/session.py record owner --option pauses
+python3 -IB labs/dxmt/pauses.py ~/PoE2Session/Logs/Stalls-owner-….bin
+```
+
+[Patch 65](patches/65-pause-owner.patch) waits until a frame is late. Until the next one it asks macOS once a millisecond what each thread is doing. It stops no thread and reads none of the game's code or memory. The parts of a freeze add up to its length.
+
+| Line | Who that is | What can be done in the renderer |
+| --- | --- | --- |
+| running code | The game | Nothing |
+| ~ Rosetta translating code | Rosetta, for code that ran for the first time in this launch | Nothing |
+| ~ first use of memory: the game's | macOS hands out new pages, one fault for every 4 KiB under Rosetta | Nothing, unless DXMT allocated them |
+| ~ first use of memory that DXMT got from Metal | DXMT's upload buffers and other shared memory | Touch it earlier on another thread, or keep and reuse it |
+| ~ memory that macOS had compressed | macOS, short of memory | Use less memory |
+| asleep in the kernel without a disk read | Most likely macOS, looking for a free page | Use less memory |
+| ~ pages of mapped files | The game's files and the disk. The last line names the files. | Nothing |
+| asleep in the kernel while the process read from disk | The game's file reads | Nothing |
+| other kernel work | System calls. A read that macOS serves from its cache is one. | Depends on the call |
+| asleep until another thread woke it | See the threads listed below the line | Depends on that thread |
+| could run, but had no processor | Too many busy threads | Fewer or less urgent DXMT threads |
+
+Below a wait, the report names the threads that were busy meanwhile and says whether each one stopped when the wait ended. Only then can it be what the frame waited for.
+
+The line **this thread** says how long it ran on the fastest cores and on the others, how fast those were, and what priority macOS gives it. The last line also says whether Game Mode was on, and which mapped files gained pages or got new views.
+
+Lines with **~** are estimates. [How they are made](RUN.md#how-the-time-of-a-freeze-is-divided).
+
+**Do not compare the length of freezes between a launch with `pauses` and one without.** Watching costs some time itself.
+
 ## See whether the Mac was short of memory
 
 Every `record` also writes `Memory-….txt` next to the recording, one line a second. It holds the clock time and the free, compressed and swapped memory of the whole Mac. It also counts the pages read from files, moved from and to swap, compressed and decompressed since the line before. It names no programs. `report` shows these numbers beside each pause over 50 ms.
@@ -141,6 +174,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stage-store-reuse` | Uses the shaders that `stage-store-verify` kept and skips their conversion. Nothing is compared, so use it only after a verify launch ended with **Good.** The result shows how many were found. Missing ones are converted as usual and kept. After an update of macOS or the renderer, that is all of them. It cannot be combined with `stage-store-verify`. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
+| `pauses` | Does what `stalls` does, and divides each late frame into computing, kernel work, disk, waiting and no processor. [See who used the time](#see-who-used-the-time-of-a-freeze) |
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `read-log` | Writes a line to the log for each converted shader whose reads changed. Use it in a warm-up only. [How to read it](#compare-structured-buffer-reads) |

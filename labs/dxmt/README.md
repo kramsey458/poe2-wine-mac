@@ -61,6 +61,8 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+[Patch 65](patches/65-pause-owner.patch) divides the time a frame spent outside the renderer: running code, the kernel, the disk, waiting, or no free processor. It is off by default and only works while a frame is late. [See who used the time of a freeze](Capture.md#see-who-used-the-time-of-a-freeze).
+
 [Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
 
 ## Effects in many layers

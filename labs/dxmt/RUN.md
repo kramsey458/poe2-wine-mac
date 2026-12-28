@@ -492,3 +492,27 @@ Lines that start with **NOT RECORDED** say what the file cannot show: dropped no
 The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
 
 Outside the launchers, set `DXMT_LAB_STALLS` to the absolute path of a new file and `DXMT_LAB_HITCHES=all`.
+
+### How the time of a freeze is divided
+
+`DXMT_LAB_PAUSES=1` needs `DXMT_LAB_STALLS`. One thread of the renderer sleeps until a present is 8 ms later than usual. Until the next present it asks macOS once a millisecond for the run state, user time and kernel time of every thread that presents or records lists, and for the counters of the process. It looks at all other threads every 4 ms. After 3 seconds it looks eight times less often, and after 20 seconds it stops. At the begin and the end of the pause, a second thread asks for the list of memory regions.
+
+In the game, one walk takes long enough that a short pause is watched by a busy extra thread for most of its length.
+
+It never suspends a thread, and never reads registers, stacks, code or memory of the game. Sampling where a thread is would need a short stop of that thread and a look at its registers. Debuggers and cheats do the same, so this recorder does not.
+
+macOS measures some of it for each thread: user time, kernel time, and whether the thread was running, asleep, or asleep inside the kernel. It counts faults, page-ins and decompressions only for the whole process. `pauses.py` divides those in steps of 8 ms:
+
+- A thread gets the share that it has in the kernel time of the process.
+- Each kind of work gets what one operation cost a translated process in the fixture: 0.6 µs of kernel time and 0.33 µs of user time for the first use of a page, 2 µs for a decompressed page, 10 µs for a page-in without its wait. What remains is **other kernel work**.
+- New memory raises the footprint of the process. The first write to memory that the renderer had already registered with Metal does not, so the two can be told apart.
+- Waiting for pages of a file goes to the sleeping threads that used the kernel in between, because each page wakes its thread.
+- Rosetta tags the regions that hold its translated code. For each KiB that its tables grew, 45 µs count as translation. This is shared by the threads that ran code.
+- The files are the mapped ones of which macOS holds more pages at the end than at the begin, or that got new views in between. Any program can have read the pages. **If macOS drops as many pages of a file as it reads, the gain is zero**, so look at the new views as well. For `Content.ggpk` the gain is wrong in any case: it stayed far below the size of the new views that were in memory. Views that the game removed before the end are missing, and so are macOS's own libraries.
+- The time on each kind of core, its cycles and its instructions come from macOS, for each thread. XNU has no public name for that question, so a later macOS may stop answering. The lines are then missing.
+- What the fastest cores would have saved is the time on the other cores, less what the same instructions take at the thread's own speed on the fastest ones. That compares different parts of the program, so take it as a rough limit.
+- Game Mode is the state of the notification `com.apple.system.console_mode_changed`. Apple does not document it. It was 1 during launches of the game and 0 between them.
+
+**A thread listed below a wait was busy at the same time. That is no proof that the frame waited for it, even if it stopped at the same moment.** The first 17 to 20 ms of every pause are not looked at, so a pause of 30 ms is mostly unseen. A shortage of free pages was never caused on purpose, so that line is an interpretation.
+
+`python3 -IB labs/dxmt/tests/check65_wine.py` causes 12 kinds of pauses in a DX12 window under Wine, each twice in a launch, and prints a table of caused and named. `python3 -IB labs/dxmt/tests/check65.py` does the same inside the bridge alone, without a window. Its action `clean` checks that the recorder is off by default and runs the address and thread sanitizers, and `cost` measures ordinary frames and the work done during a pause. `python3 -IB labs/dxmt/PauseCheck.py` tests the reader without any of them.
