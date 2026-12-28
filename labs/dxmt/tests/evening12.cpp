@@ -13,7 +13,8 @@
 // play FRAMES EARLY LABEL FRAME... also writes the pictures of these frames to files.
 //   With a file expected.txt from an earlier log, the first frame that differs from it is written as well.
 // stray FRAMES KIND  the compute queue stores behind a view (KIND 1) or to a null view (2) or stays inside (0). D3D12 drops
-//   such stores. KIND 4 counts through a null view that came by a copy instead, which has to do nothing. At the same time a pixel shader reads null views and records behind live views. All of that has to be zero.
+//   such stores. KIND 4 counts through null views that came by copies instead, which has to do nothing. At the same time
+//   a pixel shader reads null views and records behind live views. All of that has to be zero.
 // routes FRAMES  the same stores next to null and empty views that came into the heap in different ways.
 // edge FRAMES WAYS [FORMAT]  one pass writes a target and the next pass reads it. The target is read again when the GPU has
 //   been done with it for long. Both reads have to agree. FORMAT is the DXGI number of a color or depth format, 26 is the
@@ -222,7 +223,7 @@ struct Game {
       OK(d->CreateDescriptorHeap(&h, IID_PPV_ARGS(&o)));
       return o;
     };
-    views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Part * Slots, true);
+    views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Part * Slots + 16, true);
     staging = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 32, false);
     rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64 * Slots, false);
     dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, Slots, false);
@@ -754,8 +755,10 @@ struct Game {
     rawToo[slot] = raw;
   }
   static constexpr const char *ways[] = {"made in the heap", "copied from a staging heap", "copied in ranges", "from another visible heap that is gone",
-                                         "over a live view", "over another type", "no elements of a live buffer", "no elements, copied"};
-  // Fourteen slots, t0 to t6 and t8 to t14, that all have to read as zero.
+                                         "over a live view", "over another type", "no elements of a live buffer", "no elements, copied",
+                                         "copied over a view with a counter", "copied through two heaps", "never written, copied", "never written"};
+  static constexpr UINT Ways = sizeof(ways) / sizeof(*ways);
+  // Fourteen slots, t0 to t6 and t8 to t14. All of them have to read as zero, except where nobody ever wrote a view.
   UINT way(UINT k, UINT slot, Area &a, Random &rnd) {
     auto put = [&](D3D12_CPU_DESCRIPTOR_HANDLE base, ID3D12Resource *live) {
       for (UINT i = 0; i < 14; ++i) {
@@ -828,7 +831,28 @@ struct Game {
       break;
     }
     case 6: put(here, ring.Get()); break;
-    default: put(there, ring.Get()); d->CopyDescriptorsSimple(14, here, there, T);
+    case 7: put(there, ring.Get()); d->CopyDescriptorsSimple(14, here, there, T); break;
+    case 8:
+      for (UINT i = 0; i < 14; ++i) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.StructureByteStride = 16;
+        u.Buffer.NumElements = 100;
+        d->CreateUnorderedAccessView(a.gpu[slot].Get(), a.gpu[slot].Get(), &u, {here.ptr + SIZE_T(i) * inc});
+      }
+      put(there, nullptr);
+      d->CopyDescriptorsSimple(14, here, there, T);
+      break;
+    case 9: case 10: {
+      const D3D12_DESCRIPTOR_HEAP_DESC h{T, 64, k == 9 ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+      ComPtr<ID3D12DescriptorHeap> other;
+      OK(d->CreateDescriptorHeap(&h, IID_PPV_ARGS(&other)));
+      const auto middle = other->GetCPUDescriptorHandleForHeapStart();
+      if (k == 9) { put(there, nullptr); d->CopyDescriptorsSimple(14, middle, there, T); }
+      d->CopyDescriptorsSimple(14, here, middle, T);
+      break;
+    }
+    default: return Part * Slots; // The heap has a few slots that nobody writes.
     }
     return table;
   }
@@ -1107,25 +1131,51 @@ struct Game {
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     u.Format = P;
     d->CreateUnorderedAccessView(a.aux.r.Get(), nullptr, &u, cpuAt(writes + 2));
+    UINT counters[4]{};
     if (kind == 4) {
+      constexpr auto T = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
       const auto from = staging->GetCPUDescriptorHandleForHeapStart();
+      const D3D12_CPU_DESCRIPTOR_HANDLE second{from.ptr + inc};
       u = {};
       u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
       u.Buffer.StructureByteStride = 4;
       u.Buffer.NumElements = 1;
+      for (UINT &x : counters) { x = at; at += 3; }
+      const auto empty = [&](D3D12_CPU_DESCRIPTOR_HANDLE h) { structured(nullptr, 0, 0, 16, rnd, h); };
+      // A copy, a copy over a null view for reading, a copy through a slot and a heap that held such views, and a
+      // buffer view without a counter over one.
       d->CreateUnorderedAccessView(nullptr, nullptr, &u, from);
-      d->CopyDescriptorsSimple(1, cpuAt(writes), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      d->CopyDescriptorsSimple(1, cpuAt(counters[0]), from, T);
+      empty(second);
+      d->CopyDescriptorsSimple(1, cpuAt(counters[1]), second, T);
+      d->CopyDescriptorsSimple(1, cpuAt(counters[1]), from, T);
+      const D3D12_DESCRIPTOR_HEAP_DESC h{T, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+      ComPtr<ID3D12DescriptorHeap> other;
+      OK(d->CreateDescriptorHeap(&h, IID_PPV_ARGS(&other)));
+      const auto middle = other->GetCPUDescriptorHandleForHeapStart();
+      empty(middle);
+      d->CopyDescriptorsSimple(1, second, middle, T);
+      d->CreateUnorderedAccessView(nullptr, nullptr, &u, second);
+      d->CopyDescriptorsSimple(1, middle, second, T);
+      d->CopyDescriptorsSimple(1, cpuAt(counters[2]), middle, T);
+      empty(second);
+      d->CreateUnorderedAccessView(a.gpu[slot].Get(), nullptr, &u, second);
+      d->CopyDescriptorsSimple(1, cpuAt(counters[3]), second, T);
     }
     c->SetPipelineState(kind == 4 ? tally.Get() : make.Get());
     c->SetComputeRootDescriptorTable(3, gpuAt(writes));
-    for (UINT i = 0; i < 40; ++i) { constants(rnd(), f, a.w, a.h, 1, 0, 0, true); c->Dispatch(512, 1, 1); }
+    for (UINT i = 0; i < 40; ++i) {
+      if (kind == 4) c->SetComputeRootDescriptorTable(3, gpuAt(counters[i & 3]));
+      constants(rnd(), f, a.w, a.h, 1, 0, 0, true);
+      c->Dispatch(512, 1, 1);
+    }
     OK(async->Close());
     open(slot, 1);
     if (kind == 3) {
       begin(routes.Get(), {&a.none});
-      for (UINT k = 0; k < 8; ++k) {
+      for (UINT k = 0; k < Ways; ++k) {
         const UINT table = way(k, slot, a, rnd);
-        const D3D12_RECT part{0, LONG(k * a.h / 8), LONG(a.w), LONG((k + 1) * a.h / 8)};
+        const D3D12_RECT part{0, LONG(k * a.h / Ways), LONG(a.w), LONG((k + 1) * a.h / Ways)};
         c->RSSetScissorRects(1, &part);
         constants(rnd(), f, a.w, a.h);
         c->SetGraphicsRootDescriptorTable(1, gpuAt(table));
@@ -1163,9 +1213,9 @@ struct Game {
   void report(Area &a, UINT slot, UINT number) {
     const BYTE *p;
     OK(a.back[slot]->Map(0, nullptr, (void **)&p));
-    if (byWay) for (UINT k = 0; k < 8; ++k) {
+    if (byWay) for (UINT k = 0; k < Ways; ++k) {
       UINT lit[4]{}, sample[4]{};
-      for (UINT y = k * a.h / 8; y < (k + 1) * a.h / 8; ++y) {
+      for (UINT y = k * a.h / Ways; y < (k + 1) * a.h / Ways; ++y) {
         const UINT *q = (const UINT *)(p + a.noneAt + UINT64(y) * pitch(a.w, 16));
         for (UINT x = 0; x < a.w * 4; ++x) if (q[x]) { ++lit[x % 4]; sample[x % 4] = q[x]; }
       }
@@ -1174,6 +1224,7 @@ struct Game {
     }
     else nonzero(a, p, number);
     a.back[slot]->Unmap(0, nullptr);
+    std::fflush(stdout); // The driver writes to the same log. A full buffer would end inside a line.
   }
   void nonzero(const Area &a, const BYTE *p, UINT number) {
     UINT lit[4]{}, sample[4]{};

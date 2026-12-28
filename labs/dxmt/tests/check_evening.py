@@ -162,11 +162,12 @@ def main():
         for arm, extra in {"off": {}, "near": NEAR, "three": THREE}.items():
             if a.arm and arm not in a.arm and arm != "off":
                 continue
-            for kind, what in {0: "inside the view", 1: "behind the view", 2: "to a null view", 4: "to the counter of a copied null view"}.items() if a.action == "stray" else ((0, "to a null view"),):
+            for kind, what in {0: "inside the view", 1: "behind the view", 2: "to a null view", 4: "to the counters of copied null views"}.items() if a.action == "stray" else ((0, "to a null view"),):
                 _, bad, seen = play(work, f"{a.name}-{arm}-{kind}", [a.action, a.frames, kind], extra)
                 lit = seen["lit"]
                 plain.setdefault(kind, lit)
-                worse = {k: f"{v} of {a.frames} frames" for k, v in lit.items() if k not in plain[kind]}
+                # D3D12 leaves open what a slot reads that nobody ever wrote.
+                worse = {k: f"{v} of {a.frames} frames" for k, v in lit.items() if k not in plain[kind] and "never written" not in k}
                 wrong += bool(worse)
                 print(f"{arm:6} stores {what}: frames with a value that is not zero {dict(lit)}, messages {len(bad)}{'  WORSE THAN off: ' + str(worse) if worse else ''}", flush=True)
         print("FAIL reads that are zero today return something else" if wrong else "PASS nothing that is zero without the options is anything else with them")
