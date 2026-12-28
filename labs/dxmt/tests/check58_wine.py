@@ -78,7 +78,9 @@ def check(work, name, rounds, extra=()):
     both = passes.cross_check(capture, rows58)
     probe.require(len(want) == 125 and loss["presents"] >= 235 and loss["frames_with_passes"] == loss["written"] and not any(
         loss[k] for k in ("missing", "counted_lost", "missed_passes", "untimed_passes", "overflow", "unfinished")), str(loss))
-    probe.require(both["matched"] >= 230 and not both["different"] and not both["only_in_log"], str(both))
+    # The scene is not paced, so a frame can be replaced before the display shows it. All others have an interval, but the first.
+    shown = sum(bool(f.head.shown) for f in capture.frames)
+    probe.require(shown >= 200 and both["matched"] >= shown - 2 and not both["different"] and not both["only_in_log"], f"{both} of {shown} shown")
     # The calls that reach no Metal command are counted on the Windows side.
     rows12 = passes.hints(lines)
     probe.require(rows12 and all(d == 2 * n and a == n for n, d, a in rows12[1:]), f"Discards and aliasing barriers {rows12}")
