@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show which render passes with 16 x 16 tiles leave a compressed Metal target unready for the next pass, and that others do not.
+"""Show which render passes with small tiles leave a compressed Metal target unready for the next pass, and that others do not.
 
 Metal only, offscreen, without DXMT, Wine or a game. The fault belongs to the GPU or its driver. It was seen on an M5 Pro with
 macOS 27. Patches 72 and 73 avoid such passes. A wrong block reads as NaN or magenta, not as its old pixels.
@@ -18,6 +18,7 @@ KINDS = (
     ("blended, but the shader returns alpha 1", False, "16 load one one"),
     ("blended, then one opaque draw", False, "16 load over over opaque"),
     ("one opaque draw, then blended", False, "16 load opaque over over"),
+    ("opaque, the whole target, 32 x 16 tiles", False, "32x16 load opaque:whole"),
     ("opaque, at multiples of 16 pixels", None, "16 load opaque:block"),
     ("opaque after a clear", None, "16 clear opaque"),
     ("opaque without old pixels", None, "16 dontcare opaque:whole"),

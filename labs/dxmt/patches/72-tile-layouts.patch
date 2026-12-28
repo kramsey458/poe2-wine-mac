@@ -4,7 +4,7 @@
      return wider_grid_ ? 96 : 32;
    }
  
-+  // Metal can keep a color target compressed in blocks of 16 x 16 pixels. With tiles of that size, some tiles of a pass may
++  // Metal can keep a color target compressed in blocks of 16 x 16 pixels. With tiles below 32 x 32, some tiles of a pass may
 +  // load their old pixels while others do not, because an opaque draw covers them. On the M5 Pro with macOS 27, the next
 +  // pass can then read NaN or magenta from a block, whatever orders the two passes. That also happens in a draw over a
 +  // whole target whose edge cuts a tile, and with blending when Metal knows that the alpha is 1. So a pass with such a

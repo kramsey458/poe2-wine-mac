@@ -3,7 +3,7 @@
 //
 // check72 ROUNDS FORMAT TILE LOAD DRAW [DRAW...]
 //   FORMAT rg11 rgba16f bgra8 rg16f r32f, with + behind it for a texture with PixelFormatView
-//   TILE   0 for Metal's own choice, 16 or 32
+//   TILE   0 for Metal's own choice, 16, 32 or WIDTHxHEIGHT
 //   LOAD   load clear dontcare
 //   DRAW   KIND[:PLACE]  opaque, over (source alpha), one (the same, but the shader always returns alpha 1), add, zero (adds nothing),
 //          fetch (the shader reads the old color). PLACE is part, whole or block (a part at multiples of 16 pixels).
@@ -50,6 +50,7 @@ int main(int argc, char **argv) { @autoreleasepool {
   const std::map<std::string, MTLPixelFormat> formats{{"rg11", MTLPixelFormatRG11B10Float}, {"rgba16f", MTLPixelFormatRGBA16Float},
     {"bgra8", MTLPixelFormatBGRA8Unorm}, {"rg16f", MTLPixelFormatRG16Float}, {"r32f", MTLPixelFormatR32Float}};
   const unsigned rounds = unsigned(std::atoi(argv[1])), tile = unsigned(std::atoi(argv[3]));
+  const char *times = std::strchr(argv[3], 'x'); const unsigned tall = times ? unsigned(std::atoi(times + 1)) : tile;
   std::string name = argv[2]; const bool view = name.back() == '+';
   if (view) name.pop_back();
   const MTLPixelFormat format = formats.at(name), deepFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -126,7 +127,7 @@ int main(int argc, char **argv) { @autoreleasepool {
       d.colorAttachments[0].texture = p.color.made; d.colorAttachments[0].loadAction = load; d.colorAttachments[0].storeAction = MTLStoreActionStore;
       d.colorAttachments[0].clearColor = MTLClearColorMake(rnd(100) * .01, .2, .3, .4);
       if (depth) attach(d, p.deep.made, MTLLoadActionLoad);
-      if (tile) d.tileWidth = d.tileHeight = tile;
+      if (tile) { d.tileWidth = tile; d.tileHeight = tall; }
       id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:d];
       if (depth) [e setDepthStencilState:writes ? always : test];
       for (const Draw &draw : draws) put(e, draw.state, draw.place);
