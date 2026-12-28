@@ -1,0 +1,322 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -375,6 +375,11 @@ AIRCONV_API void SM50GetCompiledBitcode(
+   sm50_bitcode_t pBitcode, struct SM50_COMPILED_BITCODE *pData
+ );
+ AIRCONV_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode);
++/* Counts what one converted shader consists of. Reads only a library with a single function, as
++   SM50Compile makes them. Returns the length of the text in line, or 0. name gets its function. */
++AIRCONV_API size_t SM50CountShader(
++  const void *library, size_t size, char *name, size_t name_size, char *line, size_t line_size
++);
+ AIRCONV_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize);
+ AIRCONV_API void SM50FreeError(sm50_error_t pError);
+ 
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -1,6 +1,14 @@
+ #include "metallib_writer.hpp"
++#include "airconv_public.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Bitcode/BitcodeReader.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Operator.h"
++#include <cstring>
++#include <map>
+ 
+ using namespace llvm;
+ 
+@@ -409,4 +417,220 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+   OS << bitcode;
+ }
+ 
+-} // namespace dxmt::metallib
+\ No newline at end of file
++// What a converted shader consists of, before Apple's compiler sees it. A
++// vector operation counts once for each component. Numbers and AIR's own names
++// for texture access only.
++struct ShaderCounts {
++  unsigned math = 0, half = 0, divide = 0, special = 0, strict = 0, mad = 0, integer = 0, compare = 0, convert = 0;
++  unsigned derivative = 0, constant = 0, handle = 0, device = 0, shared = 0, store = 0, atomic = 0, discard = 0;
++  unsigned branches = 0, loops = 0, depth = 0, loop_math = 0, loop_texture = 0, loop_load = 0;
++  std::map<std::string, unsigned> texture;
++
++  static unsigned width(const Type *type) {
++    auto *vector = dyn_cast<FixedVectorType>(type);
++    return vector ? vector->getNumElements() : 1;
++  }
++  void load(const Type *type, unsigned space, bool looped) {
++    type->getScalarType()->isPointerTy() || type->isStructTy() || type->isIntegerTy(64) ? ++handle
++    : space == 2                                                                         ? ++constant
++    : space == 1                                                                         ? ++device
++                                                                                         : ++shared;
++    loop_load += looped;
++  }
++  void access(const CallInst &call, StringRef name, StringRef::size_type at) {
++    auto kind = name.take_front(at), shape = name.drop_front(at + 1).split('.').first;
++    shape.consume_front("texture_");
++    std::string how = kind.str();
++    if (kind.startswith("sample")) {
++      how = kind == "sample" ? "" : "compare_";
++      const unsigned n = call.arg_size();
++      auto *level = n > 4 ? dyn_cast<ConstantInt>(call.getArgOperand(n - 4)) : nullptr;
++      auto *bias = n > 4 ? dyn_cast<Constant>(call.getArgOperand(n - 3)) : nullptr;
++      how += shape.consume_back("_grad")            ? "gradient"
++             : !level || !level->getType()->isIntegerTy(1) ? "other"
++             : level->isOne()                       ? "level"
++             : bias && bias->isNullValue()          ? "auto"
++                                                    : "bias";
++    } else if (kind.startswith("get_"))
++      how = "size";
++    else if (kind.startswith("calculate"))
++      how = "lod";
++    ++texture[(shape + ":" + how).str()];
++  }
++  void call(const CallInst &call, bool looped) {
++    auto *callee = call.getCalledFunction();
++    if (!callee)
++      return;
++    auto name = callee->getName();
++    if (!name.consume_front("air."))
++      return;
++    for (const char *kind : {"_texture_", "_depth_"})
++      if (auto at = name.find(kind); at != StringRef::npos) {
++        access(call, name, at);
++        loop_texture += looped;
++        return;
++      }
++    if (!name.consume_front("fast_"))
++      name.consume_front("precise_");
++    auto base = name.split('.').first;
++    auto *type = call.getType();
++    const unsigned n = width(call.arg_size() ? call.getArgOperand(0)->getType() : type);
++    if (base.startswith("atomic"))
++      ++atomic;
++    else if (base == "load")
++      load(type, 1, looped);
++    else if (base == "store")
++      ++store;
++    else if (base == "discard_fragment")
++      ++discard;
++    else if (base.startswith("dfd"))
++      derivative += n;
++    else if (base == "convert")
++      convert += n;
++    else if (base == "dot")
++      add(type, 2 * n - 1, looped);
++    else if (is_contained(ArrayRef<StringRef>{"sqrt", "rsqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
++                                              "sinh", "cosh", "tanh", "exp", "exp2", "exp10", "log", "log2", "log10",
++                                              "pow", "powr", "sincos"}, base))
++      special += n;
++    else if (type->isFPOrFPVectorTy())
++      add(type, n, looped);
++    else if (type->isIntOrIntVectorTy() && call.arg_size() && !base.startswith("get_"))
++      integer += n;
++  }
++  void add(const Type *type, unsigned n, bool looped) {
++    (type->getScalarType()->isHalfTy() ? half : math) += n;
++    if (looped)
++      loop_math += n;
++  }
++  void count(const Instruction &i, bool looped) {
++    auto *type = i.getType();
++    const unsigned n = width(type), op = i.getOpcode();
++    if (auto *c = dyn_cast<CallInst>(&i))
++      call(*c, looped);
++    else if (auto *l = dyn_cast<LoadInst>(&i))
++      load(type, l->getPointerAddressSpace(), looped);
++    else if (isa<StoreInst>(i))
++      ++store;
++    else if (isa<AtomicRMWInst, AtomicCmpXchgInst>(i))
++      ++atomic;
++    else if (isa<CmpInst, SelectInst>(i))
++      compare += n;
++    else if (isa<FPToSIInst, FPToUIInst, SIToFPInst, UIToFPInst, FPTruncInst, FPExtInst>(i))
++      convert += n;
++    else if (isa<BinaryOperator>(i) && type->isFPOrFPVectorTy()) {
++      op == Instruction::FDiv || op == Instruction::FRem ? void(divide += n) : add(type, n, looped);
++      if (!i.hasAllowContract()) {
++        strict += n;
++        if (op == Instruction::FAdd)
++          for (auto &x : i.operands())
++            if (auto *m = dyn_cast<BinaryOperator>(x); m && m->getOpcode() == Instruction::FMul && m->hasOneUse()) {
++              mad += n;
++              break;
++            }
++      }
++    } else if (isa<BinaryOperator>(i))
++      integer += n;
++    else if (auto *b = dyn_cast<BranchInst>(&i))
++      branches += b->isConditional();
++    else if (isa<SwitchInst>(i))
++      ++branches;
++  }
++  void count(Function &function) {
++    DominatorTree tree(function);
++    LoopInfo info(tree);
++    loops += info.getLoopsInPreorder().size();
++    for (auto &block : function) {
++      const unsigned inside = info.getLoopDepth(&block);
++      depth = std::max(depth, inside);
++      for (auto &i : block)
++        count(i, inside);
++    }
++  }
++};
++
++static size_t countShader(StringRef library, char *name, size_t name_size, char *line, size_t line_size) {
++  MTLBHeader header;
++  uint32_t functions;
++  if (library.size() < sizeof(header) + sizeof(functions))
++    return 0;
++  memcpy(&header, library.data(), sizeof(header));
++  if (header.Magic != MTLB_Magic || header.BitcodeOffset > library.size() ||
++      header.BitcodeSize > library.size() - header.BitcodeOffset || header.FunctionListOffset != sizeof(header))
++    return 0;
++  memcpy(&functions, library.data() + sizeof(header), sizeof(functions));
++  if (functions != 1)
++    return 0;
++  LLVMContext context;
++  auto parsed = parseBitcodeFile(
++    MemoryBufferRef(library.substr(header.BitcodeOffset, header.BitcodeSize), "shader"), context
++  );
++  if (!parsed) {
++    consumeError(parsed.takeError());
++    return 0;
++  }
++  auto &module = **parsed;
++  const MDNode *entry = nullptr;
++  const char *stage = "";
++  for (const char *kind : {"fragment", "vertex", "kernel", "object", "mesh"})
++    if (auto *list = module.getNamedMetadata((Twine("air.") + kind).str()); list && list->getNumOperands() == 1)
++      entry = list->getOperand(0), stage = kind;
++  auto *function = entry && entry->getNumOperands() > 2 ? mdconst::dyn_extract<Function>(entry->getOperand(0)) : nullptr;
++  if (!function || function->getName().size() >= name_size)
++    return 0;
++  memcpy(name, function->getName().data(), function->getName().size());
++  name[function->getName().size()] = 0;
++
++  // Inputs that the shader reads, of all that the rasterizer interpolates.
++  unsigned inputs = 0, used = 0, targets = 0, depth = 0;
++  auto kind = [](const Metadata *node, unsigned i) {
++    auto *tuple = dyn_cast<MDNode>(node);
++    auto *text = tuple && tuple->getNumOperands() > i ? dyn_cast<MDString>(tuple->getOperand(i)) : nullptr;
++    return text ? text->getString() : StringRef();
++  };
++  if (auto *list = dyn_cast<MDNode>(entry->getOperand(1)))
++    for (auto &x : list->operands()) {
++      targets += kind(x, 0) == "air.render_target";
++      depth += kind(x, 0) == "air.depth";
++    }
++  if (auto *list = dyn_cast<MDNode>(entry->getOperand(2)))
++    for (auto &x : list->operands())
++      if (kind(x, 1) == "air.fragment_input") {
++        auto *index = mdconst::dyn_extract<ConstantInt>(cast<MDNode>(x)->getOperand(0));
++        ++inputs;
++        used += index && index->getZExtValue() < function->arg_size() && !function->getArg(index->getZExtValue())->use_empty();
++      }
++  bool early = false;
++  for (unsigned i = 3; i < entry->getNumOperands(); ++i)
++    if (auto *text = dyn_cast<MDString>(entry->getOperand(i)))
++      early |= text->getString() == "early_fragment_tests";
++
++  ShaderCounts c;
++  for (auto &f : module)
++    if (!f.isDeclaration())
++      c.count(f);
++  std::string text;
++  raw_string_ostream out(text);
++  out << stage << " math=" << c.math << " half=" << c.half << " divide=" << c.divide << " special=" << c.special
++      << " strict=" << c.strict << " mad=" << c.mad << " integer=" << c.integer << " compare=" << c.compare
++      << " convert=" << c.convert << " derivative=" << c.derivative << " constant=" << c.constant << " handle=" << c.handle
++      << " device=" << c.device << " shared=" << c.shared << " store=" << c.store << " atomic=" << c.atomic
++      << " discard=" << c.discard << " branches=" << c.branches << " loops=" << c.loops << " depth=" << c.depth
++      << " loop_math=" << c.loop_math << " loop_texture=" << c.loop_texture << " loop_load=" << c.loop_load
++      << " inputs=" << inputs << " used=" << used << " targets=" << targets << " writes_depth=" << depth << " early=" << early;
++  for (auto &[key, n] : c.texture)
++    out << " " << key << "=" << n;
++  out.flush();
++  if (text.size() >= line_size)
++    return 0;
++  memcpy(line, text.c_str(), text.size() + 1);
++  return text.size();
++}
++
++} // namespace dxmt::metallib
++
++AIRCONV_API size_t SM50CountShader(
++  const void *library, size_t size, char *name, size_t name_size, char *line, size_t line_size
++) {
++  return dxmt::metallib::countShader({(const char *)library, size}, name, name_size, line, line_size);
++}
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -786,6 +786,48 @@ static void p_wait(obj_handle_t event, uint64_t value) {
+   atomic_fetch_add_explicit(&p_waits, 1, memory_order_relaxed);
+   if (t && t->a < value) atomic_fetch_add_explicit(&p_early, 1, memory_order_relaxed);
+ }
++static uint32_t p_name(uint64_t code, const char *name) {
++  // Pixel entry points already carry the digest used by earlier traces.
++  if (strlen(name) == 15 && !strncmp(name, "ps_main", 7)) return strtoul(name + 7, NULL, 16);
++  return p_hash(code, name, strlen(name));
++}
++// With DXMT_LAB_SHADER_COUNTS=/new/file, one line for each converted shader:
++// the id that the passes name it by, its stage and what it consists of.
++static int p_counts(void) {
++  static dispatch_once_t once;
++  static int fd = -1;
++  dispatch_once(&once, ^{
++    const char *path = getenv("DXMT_LAB_SHADER_COUNTS");
++    char name[1024];
++    for (unsigned i = 0; path && path[0] == '/' && fd < 0 && i < 10; ++i) {
++      const int n = i ? snprintf(name, sizeof(name), "%s.%u", path, i) : snprintf(name, sizeof(name), "%s", path);
++      if (n <= 0 || n >= (int)sizeof(name)) break;
++      fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
++      if (fd < 0 && errno != EEXIST) break;
++    }
++    if (path) fprintf(stderr, "\nLABSHADERS %s\n", fd < 0 ? "off reason=file" : "on");
++  });
++  return fd;
++}
++static void p_count(uint64_t code, dispatch_data_t blob) {
++  // The same library can be loaded many times. A full table only repeats lines.
++  enum { SEEN = 1 << 16 };
++  static _Atomic(uint64_t) seen[SEEN];
++  for (unsigned n = 0, i = p_mix(code); n < 64; ++n, ++i) {
++    uint64_t none = 0;
++    if (atomic_compare_exchange_strong(&seen[i % SEEN], &none, code)) break;
++    if (none == code) return;
++  }
++  const void *data = NULL;
++  size_t size = 0;
++  dispatch_data_t whole = dispatch_data_create_map(blob, &data, &size);
++  char name[64], text[1536], line[1600];
++  if (SM50CountShader(data, size, name, sizeof(name), text, sizeof(text))) {
++    const int n = snprintf(line, sizeof(line), "%08x %s\n", p_name(code, name), text);
++    if (n > 0 && n < (int)sizeof(line) && write(p_counts(), line, n) != n) fprintf(stderr, "\nLABSHADERS lost=1\n");
++  }
++  dispatch_release(whole);
++}
+ static void p_library(obj_handle_t library, const void *data, size_t size, dispatch_data_t blob) {
+   __block uint64_t h = 0;
+   if (blob)
+@@ -796,14 +838,12 @@ static void p_library(obj_handle_t library, const void *data, size_t size, dispa
+     });
+   else h = p_hash(0, data, size);
+   p_set(library, h, h);
++  if (library && blob && p_counts() >= 0) p_count(h, blob);
+ }
+ static void p_function(obj_handle_t function, obj_handle_t library, const char *name) {
+   const struct p_tag *l = p_get(library);
+   const uint64_t code = l ? l->a : 0;
+-  uint64_t id = (uint32_t)p_hash(code, name, strlen(name));
+-  // Pixel entry points already carry the digest used by earlier traces.
+-  if (strlen(name) == 15 && !strncmp(name, "ps_main", 7)) id = strtoul(name + 7, NULL, 16);
+-  p_set(function, id, code);
++  p_set(function, p_name(code, name), code);
+ }
+ static void p_pipeline(obj_handle_t pso, const struct WMTColorAttachmentBlendInfo *colors, bool coverage,
+                        unsigned samples, unsigned depth, obj_handle_t vertex, obj_handle_t fragment) {
