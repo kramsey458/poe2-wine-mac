@@ -185,6 +185,9 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `zero-alpha` | Experiment, patch 75. Skips the light of effect pixels that have faded out completely. [What it does](README.md#effects-that-have-faded-out). With `pixels`, such pixels also disappear from the counts, so compare the pixels per instance of a shader with a launch without the option to see its share. |
 | `effect-tiles` | Experiment, patches 68 and 73. Smaller GPU tiles for passes made of blended effects that only test depth. [What it does](README.md#effects-in-many-layers). It changes nothing on targets that `packed-color` compresses, so [use one of the two](README.md#wrong-blocks-in-compressed-targets). |
 | `effect-tiles-abba` | The same, switched on and off in halves of 12 frames, so that [one fight compares both](#compare-two-tile-sizes-in-one-fight). |
+| `vertex-waits` | Experiment, patch 76. Lets vertices start in front of a clear, and wait only for the pass that wrote their textures. [What it does](README.md#vertices-behind-a-clear). |
+| `vertex-waits-abba` | The same, switched on and off in halves of 12 frames, so that [one recording compares both](#compare-early-vertices-in-one-recording). It cannot be combined with `effect-tiles-abba`. |
+| `wait-log` | With either of the two, explains the vertex waits of one frame in 240. [How to read it](#compare-early-vertices-in-one-recording) |
 | `effect-tiles-dry` | Does everything that `effect-tiles-abba` does, except changing a tile. Any difference it shows is an error of the comparison. Use one of these three at a time. |
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
@@ -218,6 +221,27 @@ Add `--option pixels` when you record. **Without it, nobody can tell whether eff
 | **clock** | How much longer passes with unchanged work took. Heat, power and other programs cause this. |
 | Counts explain … % | Whether a pass follows its draws, instances and vertices from frame to frame. A low value points to layers and covered pixels. |
 | Most likely targets | Up to five, by growth at p95, each with an experiment and how to judge it. |
+
+### Compare early vertices in one recording
+
+After a launch with `--option vertex-waits-abba`, this compares its two halves:
+
+```sh
+python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --waits --fight 70:150
+```
+
+It works like [the comparison of tile sizes](#compare-two-tile-sizes-in-one-fight) and finds the halves by the vertices that start in front of a clear. It names no passes, because early vertices move work from one pass to another.
+
+If a recording shows no gain, `--option wait-log` says why. One frame in 240 then writes a `LABWAIT` line to the log for each pass with vertices that read textures:
+
+| Field | Meaning |
+| --- | --- |
+| `full` | Why the vertices waited for everything. `none`: they did not. `order`: a copy, compute work or the start of a submission came before. `edge`: a special barrier. `query`: an occlusion query. `shader`: a shader that writes memory, or an unclassified one. `inputs`: more textures than the driver tracks. `unknown`: a descriptor that was never written. |
+| `behind` | How many passes in front of this one the vertices ran beside. 0 means that the pass right before it wrote one of their textures. -1 means that they waited for no single pass. With `full=none` they then waited only for the last copy or compute work. |
+| `textures`, `written` | Textures that the vertex shaders can read, and how many of them a pass wrote since the last copy or compute work. |
+| `neighbors`, `empty`, `unknown` | Textures on the same heap as a written one, empty descriptors and unwritten ones. The first two waited for everything before patch 76. |
+
+With `full=order` the overlap starts again at this pass, so no other wait hides behind it. `written` and `neighbors` then still describe the passes before the copy. Ignore them.
 
 ### Compare two tile sizes in one fight
 

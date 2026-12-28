@@ -93,6 +93,7 @@ OVERLAY = "overlay"
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
 SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
+WAITS = ("vertex-waits", "vertex-waits-abba")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -108,11 +109,16 @@ OPTIONS = {
     "zero-alpha": dict(DXMT_LAB_ZERO_ALPHA="1"),
     # Without tested, patch 73 keeps the default tiles in every pass that stores depth, and that is nearly all of them.
     **{name: dict(DXMT_LAB_EFFECT_TILES=value, DXMT_LAB_TILE_LAYOUTS="tested") for name, value in zip(SPRITES, ("1", "abba", "dry"))},
+    # Patch 76. Both need the three LEAD settings that the launcher always sets.
+    **{name: dict(DXMT_LAB_VERTEX_WAITS=value) for name, value in zip(WAITS, ("1", "abba"))},
+    "wait-log": dict(DXMT_LAB_LEAD_LOG="1"),
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
+# All that take turns would switch in the same frames, so that a recording could not tell them apart.
+TURNS = tuple(pair[1] for pair in (SPRITES, WAITS))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2), WAITS, *itertools.combinations(TURNS, 2))
 
 
 def require(ok, message):

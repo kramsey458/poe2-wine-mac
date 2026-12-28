@@ -39,7 +39,7 @@ def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, enc
         formats = (r["color"],) + (0,) * 7 + (r["depth"], 0)
         ids = passes.mix(r["shader"] + 1) & 0xffffffff
         body += passes.ROW.pack(r["kind"], r["queue"], r["buffer"], 1, r["width"], r["height"], 1, 0,
-                                (passes.DEPTH_PLACED if r["depth"] else 0) | (passes.SMALL_TILES if r.get("small") else 0), r["placed"], r["load"], 1, *formats,
+                                (passes.DEPTH_PLACED if r["depth"] else 0) | (passes.SMALL_TILES if r.get("small") else 0) | (passes.EARLY if r.get("early") else 0), r["placed"], r["load"], 1, *formats,
                                 r["draws"], 0, 1, r["blended"], 0, r["draws"], 3 * r["draws"], ids, 1, 0, 0, begin, end)
         psos += passes.PSO.pack(i, 1 if r["blended"] else 0, r["shader"], r["shader"], r["draws"], r["draws"], 3 * r["draws"])
     main = [r for r in rows if not r["queue"]]

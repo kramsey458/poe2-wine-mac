@@ -33,6 +33,19 @@ CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cach
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
 LEAD_CASES = ("lead", "lead-tiles", *PLACED_CASES, *TEXTURE_CASES)
+# Passes between a texture and the vertices that read it: the settings that vary. Both cases draw the same images.
+WAIT_CASES = {"vertex-waits": dict(DXMT_LAB_VERTEX_WAITS="1"), "vertex-waits-off": {}}
+# Clears that keep the chain open, early vertex stages behind them that read a buffer or a texture,
+# and how many of the latter wait for the pass that wrote it.
+WAIT_COUNTS = {
+    "buffer": (8, 8, 0, 0), "texture": (8, 0, 8, 0), "twice": (24, 8, 0, 0), "color": (8, 0, 8, 8), "color-twice": (24, 0, 8, 8),
+    "drawn": (8, 0, 8, 8), "mip": (8, 0, 8, 8), "slice": (8, 0, 8, 8), "depth": (8, 0, 8, 8), "placed": (8, 8, 0, 0),
+    "placed-color": (8, 0, 8, 8), "covered": (4, 4, 0, 0), "rebind": (8, 0, 8, 4), "uav-barrier": (0, 0, 0, 0),
+    "alias-barrier": (0, 0, 0, 0), "split-barrier": (0, 0, 0, 0), "compute-before": (8, 8, 0, 0), "compute-after": (8, 0, 0, 0),
+    "copy-after": (8, 0, 0, 0), "rect": (0, 0, 0, 0), "lists": (8, 8, 0, 0), "lists-color": (8, 0, 8, 8), "reseal": (8, 0, 8, 0),
+    "submissions": (0, 0, 0, 0), "query": (0, 0, 0, 0), "fold": (0, 8, 0, 0), "neighbor": (8, 0, 8, 0), "same-bytes": (8, 0, 8, 8),
+    "empty": (8, 0, 8, 0), "empty-copy": (8, 0, 8, 0), "unwritten": (8, 0, 0, 0), "unwritten-copy": (8, 0, 0, 0), "older": (8, 0, 8, 8), "reused": (1128, 0, 8, 8),
+}
 # Target macro, tile policy, pixels per image, number of eligible passes.
 FILTERS = {
     "filters": (1, "1", 188 * 106, 18),
@@ -49,7 +62,7 @@ HEAP_CASES = ("heaps", "heaps-tracked")
 PACKED_CASES = ("packed-color", "packed-setup", "packed-bench")
 # Per queue. Copies seen, copies that needed the exact words, whether a wait ran ahead.
 PACKED_COPIES = ((35, 33, 1), (1, 1, 1))
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", "records", "stray", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", "records", "stray", *NEAR_CASES, *LEAD_CASES, *WAIT_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -64,6 +77,7 @@ SOURCES = {
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
+    **{name: "vertex-waits.cpp" for name in WAIT_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp", "records": "groups.cpp", **dict.fromkeys(NEAR_CASES, "groups.cpp"),
     "stray": "stray.cpp",
@@ -185,7 +199,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "records", "stray", *NEAR_CASES, "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *WAIT_CASES, *BIND_CASES, "groups", "records", "stray", *NEAR_CASES, "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -598,6 +612,27 @@ def run_bindings(case, work, identity, env, exe, report):
     return " ".join(output)
 
 
+def evaluate_waits(case, text, log):
+    checked = 8 * 64 * 64 * 4 * (2 * len(WAIT_COUNTS)) - 8 * 64 * 4  # One mode leaves a row of the second image out.
+    expected = f"PASS vertex-waits modes={len(WAIT_COUNTS)} checked={checked} failures=0"
+    require(text.splitlines().count(expected) == 1, f"Missing verdict on vertex waits in {log}")
+    # Each mode has its own queue. It reports its counts when the mode ends.
+    parts = re.split(r"(?m)^end mode=(\S+)\r?$", text)
+    require(parts[1::2] == list(WAIT_COUNTS), f"Unexpected modes in {log}")
+    on = bool(WAIT_CASES[case])
+    for mode, part in zip(parts[1::2], parts[2::2]):
+        # Four frames, then the same four again. One mode submits the three parts of a frame separately.
+        batches = (["execute"] * (12 if mode == "submissions" else 4) + ["signal"]) * 2
+        rows = re.findall(r"LABGPU (\d+) (\w+) (?:\d+ ){6}(\d+)", part)
+        require(rows == [(str(n + 1), kind, "0") for n, kind in enumerate(batches)] and
+                re.findall(r"LABEND (\d+) (\d+)", part) == [(str(len(rows)),) * 2], f"Failed or missing submission in {mode} in {log}")
+        kept, buffers, reads, narrow = WAIT_COUNTS[mode] if on or mode == "fold" else (0, 0, 0, 0)
+        found = [re.findall(pattern, part) for pattern in (r"LABNARROW (\d+) (\d+)", r"LABLEAD \d+ (\d+)", r"LABTEXTURES (\d+)")]
+        require(found == [[(str(kept), str(narrow))] if on else [], [str(buffers)], [str(reads)]],
+                f"Unexpected early vertex stages in {mode} in {log}: {found}")
+    return expected
+
+
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
@@ -636,6 +671,8 @@ def evaluate(case, log, report):
                 f"Missing conversion counts in {log}")
         require("D3D12Buffer: no 32-bit reach across 17179869184 bytes" in text, f"Unexplained refusal in {log}")
         return expected
+    if case in WAIT_CASES:
+        return evaluate_waits(case, text, log)
     if case == "color-copy":
         expected = "PASS color-copy formats=9 pixels=589824 casts=3 cast_pixels=196608"
         require(text.splitlines().count(expected) == 1, f"Missing color-copy verdict in {log}")
@@ -1431,6 +1468,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                                          ("BUFFER_GROUPS", "RECORDS", "NEAR_ZERO", "GROUP_LOG")})
             if case == "color-copy":
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
+            if case in WAIT_CASES:
+                probe_env = dict(env, DXMT_LAB_LEAD="1", DXMT_LAB_HEAP_LEAD="1", DXMT_LAB_TEXTURE_LEAD="1", **WAIT_CASES[case])
             if case in LEAD_CASES:
                 probe_env = dict(env, DXMT_LAB_LEAD="1")
                 if case in ("lead-tiles", "lead-texture-tiles"):

@@ -4,6 +4,7 @@ import contextlib
 import errno
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -726,6 +727,17 @@ class Record(Case):
         self.clock = 0
         self.refused("Wait a second", "record", "warm-up")
 
+    # One setting each: option, setting, value.
+    PLAIN = (
+        ("pixels", "PASSES_PIXELS", "1"),
+        ("wait-log", "LEAD_LOG", "1"),
+        ("zero-alpha", "ZERO_ALPHA", "1"),
+    )
+    # A setting that is 1, or takes turns with abba.
+    TURNS = (
+        ("VERTEX_WAITS", "vertex-waits", "vertex-waits-abba"),
+    )
+
     def test_options_are_named_and_need_a_build_that_knows_them(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.run_tool("record", "idle", "--option", "DXMT_LAB_NEAR_ZERO=1")
@@ -735,7 +747,8 @@ class Record(Case):
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
-                              ("pixels", "PASSES_PIXELS"), ("zero-alpha", "ZERO_ALPHA"), *((name, "EFFECT_TILES") for name in session.SPRITES)):
+                              *((name, setting) for name, setting, value in self.PLAIN), *((name, "EFFECT_TILES") for name in session.SPRITES),
+                              *((name, setting) for setting, *names in self.TURNS for name in names)):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -752,14 +765,23 @@ class Record(Case):
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
         for a, b in (("effect-tiles", "effect-tiles-abba"), ("effect-tiles", "effect-tiles-dry"), ("effect-tiles-abba", "effect-tiles-dry")):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
-        for mode, other, reads, setting, off, tiles, value in (
-                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1"),
-                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry"),
-                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
+        turning = ["effect-tiles-abba", *(pair[1] for setting, *pair in self.TURNS)]
+        for a, b in (*itertools.combinations(turning, 2), *(pair for setting, *pair in self.TURNS)):
+            self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
+        # Every option together, except those that exclude each other. Each one that takes turns has its own launch.
+        for mode, other, reads, setting, off, tiles, value, taking in (
+                *(("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1", setting) for setting, *names in self.TURNS),
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry", None),
+                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba", None)):
             left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
+            left_out.update(pair[setting != taking] for setting, *pair in self.TURNS)
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "ZERO_ALPHA", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, "1", "1", "abba", "1", "1", value, "tested"])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "EFFECT_TILES", "TILE_LAYOUTS")],
+                             ["1", None, "1", "1", "abba", value, "tested"])
+            for name, plain, text in self.PLAIN:
+                self.assertEqual(self.env.get("DXMT_LAB_" + plain), text, name)
+            for turning, *names in self.TURNS:
+                self.assertEqual(self.env.get("DXMT_LAB_" + turning), "abba" if turning == taking else "1", names)
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -770,7 +792,10 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_ZERO_ALPHA", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS"} & set(self.env))
+        settings = {"STAGE_STORE", "GROUP_LOG", "RECORDS", "NEAR_ZERO", "PACKED_COLOR", "EFFECT_TILES", "TILE_LAYOUTS"}
+        settings.update(setting for name, setting, value in self.PLAIN)
+        settings.update(setting for setting, *names in self.TURNS)
+        self.assertFalse({"DXMT_LAB_" + x for x in settings} & set(self.env))
         names = {"record-reads": "DXMT_LAB_RECORDS", "near-zero-reads": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
         self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
         for option, name in names.items():

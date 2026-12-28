@@ -36,6 +36,7 @@ CAUSE = re.compile(rb"LABGAP n=(\d+) cause=([\w+.-]+)((?: \w+=[\w.+-]+)*)")
 KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER, COUNTED = [
     1 << i for i in range(12)]
 RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
+EARLY = 32  # Since patch 76: the vertices have their own fence, so they can run beside earlier passes.
 WHOLE, COPY_SOURCE, COPY_TARGET, SOURCE_PLACED, TARGET_PLACED = [1 << i for i in range(5)]
 PACKED = 92 # R11G11B10_FLOAT
 HELD_MS = 4.5
