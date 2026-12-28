@@ -360,6 +360,44 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 - Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
 - The numbers describe the presenting queue. Work on other queues has its own total.
 
+## Memory account
+
+`python3 -IB labs/dxmt/tests/check66_wine.py setup /private/new-folder --engine ENGINE --build BUILD` makes a private Wine prefix. `check /private/new-folder --name one` then makes DX12 objects of known kinds and sizes, frees a part of them and compares the file that `DXMT_LAB_MEMORY` writes with what was made. It fails if a kind, count or size is wrong, if a freed object is still counted, if macOS does not count all registered memory after the first GPU work and give it back after the release, or if anything is logged without the setting. `cost /private/new-folder --name two` prices memory that is used for the first time: creating, writing, first GPU use, freeing and using again, in milliseconds for each MiB. Run it with `iterate.py ... measure --`. `left /private/new-folder --name three --dxc FOLDER` makes pipelines on a thread, or small textures with `--modes textures`, releases them and ends the thread, to show what stays behind on the macOS side. FOLDER holds `dxc.exe`, `dxcompiler.dll` and `dxil.dll`. The readers have their own CPU-only tests in `python3 -IB labs/dxmt/HoldCheck.py`.
+
+- `python3 -IB labs/dxmt/holds.py Holds-....txt Stalls-....bin` shows who held the memory of a launch, and who gained it in each long pause.
+- `python3 -IB labs/dxmt/fresh.py Stalls-....bin` estimates DXMT's share of new memory in each long pause from an ordinary gap recording. Only pieces of 16 MiB or more, or calls of 1 ms or more, have a size there. The rest is bounded by the time spent.
+
+**First result inside the game:** almost none of the memory gained in the pause at map load belonged to DXMT. The game, Wine and Rosetta held it, so DXMT cannot remove it. DXMT freed nothing late.
+
+**Prices in the fixture** (x86_64 under Rosetta, 4 rounds in mirrored order, 32 MiB pieces, no shortage of memory), in ms for each MiB:
+
+| Memory | Create and register | First CPU write | Write again | First GPU use | Release |
+| --- | --- | --- | --- | --- | --- |
+| Upload buffer | 0.034 | 0.191 | 0.020 | 0.019 | under 0.001 |
+| Upload heap | 0.037 | 0.197 | 0.021 | 0.015 | under 0.001 |
+| Readback buffer | 0.022 | 0.204 | 0.022 | 0.015 | under 0.001 |
+| GPU buffer | 0.029 | | | 0.016 | under 0.001 |
+| Texture | 0.034 | | | 0.018 | under 0.001 |
+| Memory of the game (`VirtualAlloc`) | under 0.001 | 0.182 | 0.038 | | 0.025 |
+
+- macOS enters 4 KiB at a time into the page table of an x86_64 process. That is the price of the first write, also when the page itself exists already.
+- Reading each page before the first write makes it dearer: 0.146 for the reads, then still 0.235 for the write. A read enters the page without the right to write.
+- `madvise(MADV_WILLNEED)` enters it with that right and changes no byte: 0.087, then 0.021 for the write.
+- After the first GPU work of a queue, macOS gives real, wired pages to everything that is registered, used or not. Empty heap space therefore costs memory. After a release they return within half a second (native probe, one run).
+
+**Pipelines leave nothing behind** (fixture, one run for each mode of the shader store, 5 rounds of 120 new pipelines with 18 KiB of DXIL, each round released before the next). KiB from malloc on the macOS side for each pipeline:
+
+| Stored shaders | While it exists | Left by round 1 | Left by rounds 2 to 5, mean (lowest to highest) |
+| --- | --- | --- | --- |
+| off | 31 to 49 | 15.4 | 0.6 (-2.6 to 3.4) |
+| verify | 31 to 46 | 12.8 | -0.7 (-1.7 to 0.9) |
+| reuse | 32.4 | 0.0 | 0.0 (0.0 to 0.0) |
+
+- What round 1 leaves is made once, 1.5 to 1.8 MiB in all. It does not grow with later pipelines.
+- 1,000 pipelines that the game keeps hold about 32 MiB in every mode. That is use, not a leak.
+- The whole process kept 49 to 151 KiB for each pipeline of round 1 and 2 to 6 for each of round 5.
+- 2,000 small textures left nothing either. `--rounds 5 --count 120 --modes verify` repeats one row in about a minute.
+
 ## Freeze causes
 
 `python3 -IB labs/dxmt/tests/check61_wine.py` causes 29 known situations in a DX12 window, such as a pipeline on the presenting thread, a pipeline another thread needs first, a burst nobody waits for, a wait for a busy worker through the game's own event, a sleep, a full submission queue and a slow GPU frame. `check` compares each with the side and cause that `freezes.py` names. Two of them have a launch of their own: steady game work with some extra GPU work, and more threads than the recorder has room for. `bench` measures the cost against no recording and against frame intervals alone. `python3 -IB labs/dxmt/tests/check61.py /path/to/patched/src` runs the scenes of the pass recorder's test with both recorders on. Seven more threads make nested calls, and one of them stays in a single call from the first frame to the last. It also covers a stopped writer, the size limit, a killed process and the default path, and takes the same `--arch` and `--sanitize` options. The reader has its own CPU-only tests in `python3 -IB labs/dxmt/StallCheck.py`. See [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).

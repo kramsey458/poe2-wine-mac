@@ -733,7 +733,7 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+        for name, setting in (("stalls", "STALLS"), ("memory-use", "MEMORY"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -742,7 +742,7 @@ class Record(Case):
         self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d if k.startswith("DXMT_")])
         self.prepare()
         self.assertIn("WARNING: option stalls wrote no file", self.run_tool("record", "none", "--option", "stalls"))
-        self.writes += ["Stalls-{run}.bin"]
+        self.writes += ["Stalls-{run}.bin", "Holds-{run}.txt"]
         both = [x for n in sorted(session.OPTIONS) for x in ("--option", n)]
         before = snapshot(self.top)
         self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
@@ -761,9 +761,11 @@ class Record(Case):
         run = Path(self.env["DXMT_LAB_PASSES"]).name[7:]
         self.assertEqual(self.env["DXMT_LAB_STALLS"], str(self.p.logs / ("Stalls-" + run)))
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
+        self.assertEqual(self.env["DXMT_LAB_MEMORY"], str(self.p.logs / ("Holds-" + run.replace(".bin", ".txt"))))
+        self.assertIn("Recorded " + self.env["DXMT_LAB_MEMORY"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_MEMORY"} & set(self.env))
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"

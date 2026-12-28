@@ -1,0 +1,641 @@
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -27,6 +27,7 @@
+   D3D12_RESOURCE_DESC desc_;
+   D3D12_HEAP_PROPERTIES heap_props_;
+   D3D12_HEAP_FLAGS heap_flags_;
++  MemoryAccount::Held held_;
+ 
+ public:
+   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+@@ -80,6 +81,12 @@
+       buffer->rename(buffer->allocate(flags));
+     }
+     device_->RegisterResidencyAndVA(buffer->current());
++    if (MemoryAccount::on()) {
++      held_.set(pHeap ? MemoryAccount::PlacedBuffer : MemoryAccount::buffer(heap_props_.Type), pHeap ? allocation_bytes : desc_.Width,
++                desc_.Width, &this->m_refCount);
++      if (pHeap)
++        held_.place(pHeap->use, Offset);
++    }
+ 
+     return S_OK;
+   };
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -143,6 +143,7 @@
+   gpu_heap_buffer_ = std::move(buffer);
+   gpu_heap_ = info.memory.get();
+   gpu_heap_buffer_address_ = info.gpu_address;
++  arguments_held_.set(MemoryAccount::ListArguments, 0, kGPUHeapSize, &this->m_refCount);
+   if (allocatorStats()) Logger::info(str::format("LABALLOC map ", unsigned(type_)));
+   return true;
+ }
+@@ -161,6 +162,11 @@
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+ 
++  if (MemoryAccount::on()) {
++    commands_held_.set(MemoryAccount::ListCommands, 0, cpu_heap_capacity_, &this->m_refCount);
++    commands_held_.block(cpu_heap_capacity_);
++  }
++
+   // Only WriteBufferImmediate needs argument storage on a COPY list.
+   // Keep its buffer, once mapped, across every subsequent legal Reset.
+   if (type_ != D3D12_COMMAND_LIST_TYPE_COPY || !reusePrograms()) {
+@@ -206,6 +212,8 @@
+   if (encoder_last)
+     return E_FAIL;
+ 
++  commands_held_.used(cpu_heap_offset_);
++  arguments_held_.used(gpu_heap_offset_);
+   ReleaseRecordings();
+   return Initialize();
+ }
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -95,6 +95,7 @@
+   void *gpu_heap_ = nullptr;
+   size_t gpu_heap_offset_;
+   uint64_t gpu_heap_buffer_address_;
++  MemoryAccount::Held commands_held_, arguments_held_;
+ 
+   EncoderData *encoder_last;
+   EncoderData *encoder_current;
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -83,6 +83,7 @@
+   std::unique_ptr<Type[]> kinds_;
+   std::unique_ptr<UAVPayload[]> uavs_;
+   std::unique_ptr<uintptr_t[]> staging_ids_;
++  MemoryAccount::Held held_, beside_;
+ 
+   void publish(UINT index, Type type, uintptr_t identity = 0) {
+     kinds_[index] = type;
+@@ -176,6 +177,14 @@
+       );
+       if (!mapped_argument_buffer_)
+         return E_OUTOFMEMORY;
++    }
++    if (MemoryAccount::on()) {
++      const bool visible = desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++      const uint64_t table = count * sizeof(ShaderVisibleDescriptorGPUStorage);
++      const uint64_t beside = count * (sizeof(Type) + sizeof(UAVPayload) + (vertex_mirror || staging_ids_ ? sizeof(uintptr_t) : 0));
++      if (visible)
++        held_.set(MemoryAccount::Descriptors, table, table, &this->m_refCount);
++      beside_.set(MemoryAccount::HiddenDescriptors, visible ? beside : beside + table, table, &this->m_refCount);
+     }
+ 
+     return S_OK;
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -25,7 +25,9 @@
+ #include "dxmt_format.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include "util_env.hpp"
++#include <algorithm>
+ #include <chrono>
++#include <tuple>
+ #include <array>
+ #include <new>
+ #include "log/log.hpp"
+@@ -126,6 +128,201 @@
+   }
+ };
+ 
++// Begin memory account
++namespace {
++dxmt::mutex account_lock;
++MemoryAccount::Item account = {&account, &account, nullptr, {0}, {0}, 0, 0, 0, 0, 0, 0, 0};
++std::atomic<uint64_t> account_filled[3], account_evicted{0};
++constexpr uint64_t kPiece = 65536;
++constexpr const char *kAccountNames[] = {"heap", "heap_upload", "heap_readback", "buffer", "buffer_upload", "buffer_readback",
++                                         "texture", "target", "in_heap_buffer", "in_heap_texture", "in_heap_target", "descriptors",
++                                         "descriptors_hidden", "list_commands", "list_arguments", "queries"};
++static_assert(std::size(kAccountNames) == MemoryAccount::Kinds);
++
++uint64_t
++AccountTime() {
++  return GetTickCount64();
++}
++
++// The sums, and with detail also the largest groups of equal objects.
++std::string
++AccountLines(bool detail) {
++  struct Sum {
++    uint64_t count, bytes, asked, idle;
++  } sums[MemoryAccount::Kinds] = {};
++  struct Group {
++    MemoryAccount::Kind kind;
++    uint32_t width, height, format, layers, mips;
++    uint64_t bytes, count, asked, oldest, idle;
++  };
++  std::vector<Group> all;
++  const uint64_t now = AccountTime();
++  {
++    std::lock_guard<dxmt::mutex> lock(account_lock);
++    for (auto *i = account.next; i != &account; i = i->next) {
++      const uint64_t bytes = i->bytes.load(std::memory_order_relaxed);
++      const uint64_t asked = i->asked.load(std::memory_order_relaxed);
++      const bool idle = i->refs && !i->refs->load(std::memory_order_relaxed);
++      auto &s = sums[i->kind];
++      ++s.count;
++      s.bytes += bytes;
++      s.asked += asked;
++      s.idle += idle ? bytes : 0;
++      if (detail)
++        all.push_back({MemoryAccount::Kind(i->kind), i->width, i->height, i->format, i->layers, i->mips, bytes, 1, asked,
++                       now - i->made, idle});
++    }
++  }
++  constexpr double mib = 1048576.0;
++  char text[200];
++  std::string out = "K";
++  for (unsigned k = 0; k < MemoryAccount::Kinds; ++k) {
++    const auto &s = sums[k];
++    if (!s.count)
++      continue;
++    out.append(text, std::min<size_t>(sizeof(text) - 1, snprintf(text, sizeof(text), " %s=%llu/%.1f/%.1f", kAccountNames[k],
++                                      (unsigned long long)s.count, s.bytes / mib, s.asked / mib)));
++    if (k < 3)
++      out.append(text, std::min<size_t>(sizeof(text) - 1, snprintf(text, sizeof(text), "/%.1f",
++                                        account_filled[k].load(std::memory_order_relaxed) / mib)));
++    if (s.idle)
++      out.append(text, std::min<size_t>(sizeof(text) - 1, snprintf(text, sizeof(text), " %s_released=%.1f", kAccountNames[k], s.idle / mib)));
++  }
++  out.append(text, std::min<size_t>(sizeof(text) - 1, snprintf(text, sizeof(text), " evictions=%llu\n",
++                                    (unsigned long long)account_evicted.load(std::memory_order_relaxed))));
++  if (!detail)
++    return out;
++  const auto key = [](const Group &g) { return std::tie(g.kind, g.width, g.height, g.format, g.layers, g.mips, g.bytes); };
++  std::sort(all.begin(), all.end(), [&](const Group &a, const Group &b) { return key(a) < key(b); });
++  size_t n = 0;
++  for (const auto &g : all) {
++    if (n && key(all[n - 1]) == key(g)) {
++      auto &to = all[n - 1];
++      ++to.count;
++      to.asked += g.asked;
++      to.idle += g.idle;
++      to.oldest = std::max(to.oldest, g.oldest);
++    } else {
++      all[n++] = g;
++    }
++  }
++  all.resize(n);
++  std::sort(all.begin(), all.end(), [](const Group &a, const Group &b) { return a.bytes * a.count > b.bytes * b.count; });
++  for (size_t i = 0; i < std::min<size_t>(n, 60); ++i) {
++    const auto &g = all[i];
++    out.append(text, std::min<size_t>(sizeof(text) - 1, snprintf(text, sizeof(text),
++        "L %s count=%llu each=%.3f asked=%.1f size=%ux%u layers=%u mips=%u format=%u oldest=%llu released=%llu\n", kAccountNames[g.kind],
++        (unsigned long long)g.count, g.bytes / mib, g.asked / mib, g.width, g.height, g.layers, g.mips, g.format,
++        (unsigned long long)g.oldest / 1000, (unsigned long long)g.idle)));
++  }
++  return out;
++}
++
++DWORD WINAPI
++AccountThread(void *device) {
++  StallScope::internal(); // Not a thread of the game.
++  for (unsigned turn = 0;; ++turn) {
++    std::string text;
++    if (turn % 10 == 0)
++      text = AccountLines(turn % 100 == 0);
++    const wmt_memory_note note = {uint64_t(uintptr_t(device)), uint64_t(uintptr_t(text.data())), text.size()};
++    if (!WMTMemoryNote(&note))
++      return 0;
++    Sleep(100);
++  }
++}
++} // namespace
++
++void
++MemoryAccount::HeapUse::add(uint64_t offset, uint64_t size, int by) {
++  std::lock_guard<dxmt::mutex> hold(lock);
++  int64_t changed = 0;
++  for (uint64_t i = offset / kPiece; size && i <= (offset + size - 1) / kPiece && i < pieces.size(); ++i) {
++    const bool before = pieces[i];
++    pieces[i] += by;
++    changed += int(bool(pieces[i])) - int(before);
++  }
++  account_filled[kind].fetch_add(uint64_t(changed * int64_t(kPiece)), std::memory_order_relaxed);
++}
++
++void
++MemoryAccount::Held::set(Kind kind, uint64_t bytes, uint64_t asked, const std::atomic<uint32_t> *refs, const D3D12_RESOURCE_DESC *desc) {
++  if (__builtin_expect(!on() || item_, 1))
++    return;
++  auto *item = new (std::nothrow) Item{};
++  if (!item)
++    return;
++  item->refs = refs;
++  item->bytes = bytes;
++  item->asked = asked;
++  item->made = AccountTime();
++  item->kind = kind;
++  if (desc && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
++    item->width = uint32_t(desc->Width);
++    item->height = desc->Height;
++    item->format = desc->Format;
++    item->layers = desc->DepthOrArraySize;
++    item->mips = desc->MipLevels;
++  }
++  std::lock_guard<dxmt::mutex> lock(account_lock);
++  item->next = &account;
++  item->prev = account.prev;
++  account.prev->next = item;
++  account.prev = item;
++  item_ = item;
++}
++
++void
++MemoryAccount::Held::place(const std::shared_ptr<HeapUse> &use, uint64_t offset) {
++  if (__builtin_expect(!item_ || !use || use_, 1))
++    return;
++  use_ = use;
++  offset_ = offset;
++  use_->add(offset_, item_->bytes, 1);
++}
++
++void
++MemoryAccount::Held::clear() {
++  if (use_)
++    use_->add(offset_, item_->bytes, -1);
++  use_ = nullptr;
++  {
++    std::lock_guard<dxmt::mutex> lock(account_lock);
++    item_->prev->next = item_->next;
++    item_->next->prev = item_->prev;
++  }
++  delete item_;
++  item_ = nullptr;
++}
++
++// The bytes of all texels, without any padding.
++uint64_t
++MemoryAccount::texels(const D3D12_RESOURCE_DESC &desc, const MTL_DXGI_FORMAT_DESC &format) {
++  const bool blocks = format.Flag & MTL_DXGI_FORMAT_BC, volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++  uint64_t sum = 0;
++  for (unsigned m = 0; m < std::max<unsigned>(desc.MipLevels, 1); ++m) {
++    const uint64_t w = std::max<uint64_t>(desc.Width >> m, 1), h = std::max(desc.Height >> m, 1u);
++    sum += (blocks ? (w + 3) / 4 * ((h + 3) / 4) : w * h) * (volume ? std::max(desc.DepthOrArraySize >> m, 1) : 1) * format.BytesPerTexel;
++  }
++  return sum * (volume ? 1 : desc.DepthOrArraySize) * std::max(desc.SampleDesc.Count, 1u);
++}
++
++void
++MemoryAccount::evict(uint64_t objects) {
++  account_evicted.fetch_add(objects, std::memory_order_relaxed);
++}
++
++void
++MemoryAccount::start(WMT::Device device) {
++  static std::atomic_flag started = ATOMIC_FLAG_INIT;
++  if (!on() || started.test_and_set())
++    return;
++  NSObject_retain(device.handle); // For good. The thread runs until the process ends.
++  if (HANDLE thread = CreateThread(nullptr, 0, AccountThread, reinterpret_cast<void *>(uintptr_t(device.handle)), 0, nullptr))
++    CloseHandle(thread);
++}
++// End memory account
++
+ // The digest other traces use for a pixel shader. Only for a pipeline that was slow.
+ static uint32_t
+ StallShader(const D3D12_SHADER_BYTECODE &code) {
+@@ -247,6 +444,7 @@
+     }
+ 
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
++    MemoryAccount::start(GetMTLDevice());
+ 
+     return S_OK;
+   };
+@@ -927,6 +1125,7 @@
+ 
+   HRESULT STDMETHODCALLTYPE
+   Evict(UINT ObjectCount, ID3D12Pageable *const *objects) {
++    MemoryAccount::evict(ObjectCount);
+     return E_NOTIMPL;
+   };
+ 
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -32,10 +32,12 @@
+ #include "dxmt_command_clear.hpp"
+ #include "dxmt_fence.hpp"
+ #include <atomic>
++#include <vector>
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "dxmt_texture.hpp"
+ #include "log/log.hpp"
++#include "util_env.hpp"
+ 
+ #define IMPLEMENT_ME                                                                                                   \
+   do {                                                                                                                 \
+@@ -57,6 +59,76 @@
+ };
+ using PresentLead = FramePacing<PresentTimer>;
+ 
++// Begin memory account
++// With DXMT_LAB_MEMORY every object that holds memory for the game is on one
++// list with its kind and size. A side thread writes the sums once a second and
++// the largest groups every ten seconds. Without it each hook is one test of a
++// pointer that stays null. Numbers only, no names and no contents.
++class MemoryAccount {
++public:
++  enum Kind : uint8_t {
++    HeapDefault, HeapUpload, HeapReadback, BufferDefault, BufferUpload, BufferReadback, Sampled, Target,
++    PlacedBuffer, PlacedSampled, PlacedTarget, Descriptors, HiddenDescriptors, ListCommands, ListArguments, Queries, Kinds
++  };
++  struct Item {
++    Item *prev, *next;
++    const std::atomic<uint32_t> *refs; // The game's own references, or null.
++    std::atomic<uint64_t> bytes, asked; // What the object takes. For lists, the most that was ever used.
++                                        // The second is what D3D12 needs at least. For lists, the size of the block.
++    uint64_t made;
++    uint32_t width, height, format;
++    uint16_t layers, mips;
++    uint8_t kind;
++  };
++  // Which 64 KiB pieces of a heap have a resource in them.
++  struct HeapUse {
++    dxmt::mutex lock;
++    std::vector<uint16_t> pieces;
++    uint8_t kind;
++    void add(uint64_t offset, uint64_t size, int by);
++  };
++
++  class Held {
++    Item *item_ = nullptr;
++    std::shared_ptr<HeapUse> use_;
++    uint64_t offset_ = 0;
++
++  public:
++    Held() = default;
++    Held(const Held &) = delete;
++    Held &operator=(const Held &) = delete;
++    ~Held() {
++      if (__builtin_expect(!!item_, 0))
++        clear();
++    }
++    void clear();
++    void set(Kind kind, uint64_t bytes, uint64_t asked, const std::atomic<uint32_t> *refs = nullptr,
++             const D3D12_RESOURCE_DESC *desc = nullptr);
++    void place(const std::shared_ptr<HeapUse> &use, uint64_t offset);
++    void used(uint64_t bytes) {
++      if (__builtin_expect(!!item_, 0) && bytes > item_->bytes.load(std::memory_order_relaxed))
++        item_->bytes.store(bytes, std::memory_order_relaxed);
++    }
++    void block(uint64_t bytes) {
++      if (__builtin_expect(!!item_, 0))
++        item_->asked.store(bytes, std::memory_order_relaxed);
++    }
++  };
++
++  static bool on() {
++    static const bool value = !env::getEnvVar("DXMT_LAB_MEMORY").empty();
++    return value;
++  }
++  static Kind heap(D3D12_HEAP_TYPE type) {
++    return type == D3D12_HEAP_TYPE_UPLOAD ? HeapUpload : type == D3D12_HEAP_TYPE_READBACK ? HeapReadback : HeapDefault;
++  }
++  static Kind buffer(D3D12_HEAP_TYPE type) { return Kind(heap(type) + BufferDefault); }
++  static uint64_t texels(const D3D12_RESOURCE_DESC &desc, const MTL_DXGI_FORMAT_DESC &format);
++  static void start(WMT::Device device);
++  static void evict(uint64_t objects); // Counts what the game offered to give up.
++};
++// End memory account
++
+ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
+ public:
+   EncoderData *entry = nullptr;
+@@ -141,6 +213,7 @@
+   WMT::Reference<WMT::Heap> heap;
+   std::shared_ptr<std::atomic_bool> has_buffers;
+   std::shared_ptr<HeapBufferPages> buffer_pages;
++  std::shared_ptr<MemoryAccount::HeapUse> use;
+ };
+ 
+ class MTLD3D12Fence : public ID3D12Fence1 {
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -25,6 +25,7 @@
+ class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
+ 
+   D3D12_HEAP_DESC desc_;
++  MemoryAccount::Held held_;
+ 
+ public:
+   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
+@@ -104,6 +105,13 @@
+       buffer_pages = std::make_shared<HeapBufferPages>(pDesc->SizeInBytes);
+ 
+     device_->RegisterResidency(heap);
++    if (MemoryAccount::on()) {
++      const auto kind = MemoryAccount::heap(desc_.Properties.Type);
++      held_.set(kind, size_aligned, pDesc->SizeInBytes, &this->m_refCount);
++      use = std::make_shared<MemoryAccount::HeapUse>();
++      use->pieces.resize(size_aligned / D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
++      use->kind = kind;
++    }
+ 
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -22,6 +22,8 @@
+ namespace dxmt {
+ 
+ class MTLD3D12QueryHeapImpl : public MTLD3D12Pageable<MTLD3D12QueryHeap> {
++  MemoryAccount::Held held_;
++
+ public:
+   MTLD3D12QueryHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12QueryHeap>(pDevice) {}
+ 
+@@ -49,6 +51,7 @@
+     }
+     query_heap_address = info.gpu_address;
+     device_->RegisterResidency(query_heap);
++    held_.set(MemoryAccount::Queries, info.length, info.length, &this->m_refCount);
+     return S_OK;
+   }
+ 
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -176,6 +176,7 @@
+   D3D12_RESOURCE_DESC desc_;
+   D3D12_HEAP_PROPERTIES heap_props_;
+   D3D12_HEAP_FLAGS heap_flags_;
++  MemoryAccount::Held held_;
+ 
+ public:
+   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+@@ -276,6 +277,19 @@
+     } else {
+       texture->rename(texture->allocate(flags));
+       device_->RegisterResidency(texture->current()->texture());
++    }
++    if (MemoryAccount::on()) {
++      MTL_DXGI_FORMAT_DESC format{};
++      MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format);
++      const bool target = desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
++                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
++      if (!pHeap)
++        allocation_bytes = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size;
++      held_.set(pHeap ? target ? MemoryAccount::PlacedTarget : MemoryAccount::PlacedSampled
++                      : target ? MemoryAccount::Target : MemoryAccount::Sampled,
++                allocation_bytes, MemoryAccount::texels(desc_, format), &this->m_refCount, &desc_);
++      if (pHeap)
++        held_.place(pHeap->use, HeapOffset);
+     }
+     if (measure && texture->current()) {
+       auto &s = device_->mip_stats;
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -59,10 +59,12 @@
+   return STATUS_SUCCESS;
+ }
+ 
++static _Atomic(uint32_t) m_budgets; // How often the game asked for its video memory budget.
+ static NTSTATUS
+ _MTLDevice_recommendedMaxWorkingSetSize(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+   params->ret = [(id<MTLDevice>)params->handle recommendedMaxWorkingSetSize];
++  atomic_fetch_add_explicit(&m_budgets, 1, memory_order_relaxed);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1770,6 +1772,77 @@
+ }
+ // End stall record
+ 
++// Begin memory account
++// One reading of what macOS counts for this process and for the whole Mac.
++// All sizes are MiB. compressed is the part of the footprint that macOS has
++// compressed or swapped. graphics is what Metal holds, internal the same
++// with all of the game, Wine and Rosetta. bridge is what malloc has handed out on
++// the macOS side, and what it has reserved for that.
++#include <mach/mach_host.h>
++#include <malloc/malloc.h>
++static uint64_t m_note(const struct wmt_memory_note *note) {
++  static int fd = -1;
++  static bool failed;
++  static uint64_t written;
++  static unsigned turn;
++  if (failed || !note) return 0;
++  if (fd < 0) {
++    const char *path = getenv("DXMT_LAB_MEMORY");
++    char name[1024];
++    // The launcher may hand over to a second process with the same settings.
++    for (unsigned i = 0; path && path[0] == '/' && fd < 0 && i < 10; ++i) {
++      const int n = i ? snprintf(name, sizeof(name), "%s.%u", path, i) : snprintf(name, sizeof(name), "%s", path);
++      if (n <= 0 || n >= (int)sizeof(name)) break;
++      fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
++      if (fd < 0 && errno != EEXIST) break;
++    }
++    if (fd < 0) {
++      failed = true;
++      fprintf(stderr, "\nLABMEMORY off reason=file\n");
++      return 0;
++    }
++    fprintf(stderr, "\nLABMEMORY on\n");
++  }
++  if (written > UINT64_C(64) << 20) return 0;
++  task_vm_info_data_t vm = {0};
++  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count)) return 1;
++  task_events_info_data_t events = {0};
++  count = TASK_EVENTS_INFO_COUNT;
++  task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&events, &count);
++  static mach_port_t host;
++  if (!host) host = mach_host_self();
++  vm_statistics64_data_t mac = {0};
++  count = HOST_VM_INFO64_COUNT;
++  host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&mac, &count);
++  static double used, held; // Counting them locks each malloc zone for a moment, so only once a second.
++  if (note->size || !turn++) {
++    malloc_statistics_t heap = {0};
++    malloc_zone_statistics(NULL, &heap);
++    used = heap.size_in_use / 1048576.0;
++    held = heap.size_allocated / 1048576.0;
++  }
++  const double mib = 1048576.0, page = vm_kernel_page_size / mib;
++  char line[640];
++  const int n = snprintf(line, sizeof(line),
++      "S %.3f footprint=%.1f graphics=%.1f graphics_compressed=%.1f internal=%.1f compressed=%.1f metal=%.1f bridge=%.1f/%.1f "
++      "faults=%u pageins=%u decompressions=%d wired=%.0f free=%.0f budgets=%u\n",
++      p_clock() / 1e9, vm.phys_footprint / mib, vm.ledger_tag_graphics_footprint / mib, vm.ledger_tag_graphics_footprint_compressed / mib,
++      vm.internal / mib, vm.compressed / mib, [(id<MTLDevice>)note->device currentAllocatedSize] / mib, used, held,
++      (unsigned)events.faults, (unsigned)events.pageins, vm.decompressions, mac.wire_count * page, mac.free_count * page,
++      atomic_load_explicit(&m_budgets, memory_order_relaxed));
++  if (n <= 0 || n >= (int)sizeof(line)) return 1;
++  struct iovec parts[2] = {{line, n}, {(void *)note->text, note->size}};
++  if (writev(fd, parts, note->size ? 2 : 1) != (ssize_t)(n + note->size)) {
++    failed = true;
++    fprintf(stderr, "\nLABMEMORY stopped reason=write\n");
++    return 0;
++  }
++  written += n + note->size;
++  return 1;
++}
++// End memory account
++
+ static char h_layer_key, h_queue_key, h_buffer_key;
+ static void h_commit(id<MTLCommandBuffer> cmd) {
+   p_commit(cmd);
+@@ -4881,6 +4954,9 @@
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+   double ns = 1000000000;
+   switch (params->arg) {
++  case WMT_MEMORY_NOTE_V1:
++    params->ret = m_note((const struct wmt_memory_note *)params->handle);
++    break;
+   case WMT_STALL_OPEN_V1:
+     params->ret = s_open();
+     break;
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -325,6 +325,17 @@
+ #endif
+ // End stall record
+ 
++// Begin memory account
++// DXMT_LAB_MEMORY names a new local file. A side thread of d3d12 sends the
++// sizes it holds, and the bridge adds what macOS counts for this process.
++#define WMT_MEMORY_NOTE_V1 UINT64_C(0x44584d544d454d01)
++struct wmt_memory_note {
++  uint64_t device;
++  uint64_t text; // Lines that are ready to write, or nothing.
++  uint64_t size;
++};
++// End memory account
++
+ #ifdef _WIN32
+ #define WINEMETAL_IMPORT __declspec(dllimport)
+ #else
+@@ -2349,6 +2360,9 @@
+ };
+ 
+ WINEMETAL_API uint64_t MTLCommandBuffer_property(obj_handle_t cmdbuf, enum WMTCommandBufferProperty prop);
++
++// False when the file cannot be written, so that the caller stops.
++WINEMETAL_API bool WMTMemoryNote(const struct wmt_memory_note *note);
+ 
+ struct WMTTileRenderPipelineInfo {
+   enum WMTPixelFormat color_formats[8];
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1210,6 +1210,13 @@
+   return params.ret;
+ }
+ 
++WINEMETAL_API bool
++WMTMemoryNote(const struct wmt_memory_note *note) {
++  struct unixcall_generic_obj_uint64_uint64_ret params = {(obj_handle_t)(uintptr_t)note, WMT_MEMORY_NOTE_V1, 0};
++  UNIX_CALL(WMTCommandBufferPropertyCall, &params);
++  return params.ret;
++}
++
+ 
+ #if defined(_WIN64) || !defined(_WIN32)
+ static void

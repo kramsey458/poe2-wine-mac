@@ -61,6 +61,8 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+[Patch 66](patches/66-memory-account.patch) can log who holds the game's memory: Metal for DXMT, the macOS side, or the game itself, with the size of every kind of DX12 object. Use it with [`--option memory-use`](Capture.md#extra-settings-for-one-launch). It is off by default and changes nothing about what is allocated.
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

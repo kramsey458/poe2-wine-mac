@@ -51,7 +51,7 @@ WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
-KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Game\.log")
+KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Holds-[a-z0-9-]{1,40}\.txt(\.[1-9])?|Game\.log")
 SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
 SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 # macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
@@ -87,7 +87,7 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56.
+# The shader store needs patch 59, stalls needs patch 61, and memory-use needs patch 66. The three experiments need patches 53, 57 and 56.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
@@ -97,6 +97,7 @@ OPTIONS = {
     VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
+    "memory-use": dict(DXMT_LAB_MEMORY="{logs}/Holds-{run}.txt"),
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
@@ -760,7 +761,7 @@ def ready(p):
 
 
 def written(p, run):
-    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin(\.[1-9])?|txt)$", "", x.name).partition("-")[2] == run
+    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin|txt)(\.[1-9])?$", "", x.name).partition("-")[2] == run
                   and KEPT.fullmatch(x.name))
 
 
@@ -862,7 +863,7 @@ def remarks(log, name):
         out.append(f"Overlay: above the game in {above} of {game} seconds." + ("" if game and above >= CLOSE * game else
                    " WARNING: it did not cover the game all the time, so do not use this launch as the one with an overlay.")
                    + ("" if focus == b"0" else f" WARNING: it had the focus {int(focus)} times."))
-    for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
+    for line in re.findall(r"^(?:LABSTORE|LABSTALLS|LABMEMORY) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
         n = {k: int(v) for k, v in re.findall(r" (\w+)=(\d+)", line)}
@@ -944,6 +945,11 @@ def report(p, name, extra):
         plain(other)
         print("\nWhat the long gaps waited for, from", other, flush=True)
         code = subprocess.run([sys.executable, "-IB", HERE / "freezes.py", other]).returncode or code
+    for other in [x for x in written(p, path.name[7:-4]) if x.name.startswith("Holds-")]:
+        plain(other)
+        print("\nWho held the game's memory, from", other, flush=True)
+        gaps = [x for x in causes if x.name.partition(".bin")[2] == other.name.partition(".txt")[2]]
+        code = subprocess.run([sys.executable, "-IB", HERE / "holds.py", other, *gaps]).returncode or code
     if not causes:
         print("\nNo gap log was recorded, so the causes of gaps are unknown. Use --option stalls next time.")
     if code:  # The reader already said why, such as a recording too short to compare its parts.
