@@ -20,7 +20,7 @@
  #include "llvm/IR/IRBuilder.h"
  #include "llvm/Analysis/OptimizationRemarkEmitter.h"
  #include "llvm/Analysis/ScalarEvolution.h"
-@@ -425,6 +431,314 @@ retirePixelQuads(Function &fn) {
+@@ -425,6 +431,323 @@ retirePixelQuads(Function &fn) {
      std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
  }
  
@@ -53,9 +53,14 @@
 +}
 +
 +static bool
-+atMostZero(Value *v) {
++isFinite(Value *v) {
 +  auto *k = dyn_cast<ConstantFP>(v);
-+  return k && !k->getValueAPF().isNaN() && (k->isZero() || k->isNegative());
++  return k && k->getValueAPF().isFinite();
++}
++
++static bool
++atMostZero(Value *v) {
++  return isFinite(v) && (cast<ConstantFP>(v)->isZero() || cast<ConstantFP>(v)->isNegative());
 +}
 +
 +// True if the value is certain to lie between 0 and 1.
@@ -82,10 +87,12 @@
 +  return false;
 +}
 +
-+// Values that can decide a test of x alone: x <= max(value, 0) for each of them,
-+// or, for a test for zero, x is zero if the value is.
++// Values that can decide a test of x alone: x <= max(value, 0) for each finite
++// one, or, for a test for zero, x is zero if the value is. Infinity times zero
++// is a NaN, which no test discards. So nothing else that x is a product of may
++// be infinite. A saturated value never is.
 +static void
-+deciders(Value *x, bool zero, SmallSetVector<Instruction *, 8> &out) {
++deciders(Value *x, bool zero, SmallSetVector<Instruction *, 8> &out, bool scaled = false) {
 +  auto *i = dyn_cast<Instruction>(x);
 +  if (!i || !x->getType()->isFloatTy() || out.size() >= 32)
 +    return;
@@ -99,11 +106,11 @@
 +    return;
 +  for (unsigned k : {0, 1}) {
 +    auto *value = i->getOperand(choice + k), *other = i->getOperand(choice + 1 - k);
-+    if (least             ? !zero || isShare(other)
++    if (least             ? isShare(other) || (!zero && (!scaled || isFinite(other)))
 +        : product        ? isShare(other)
 +        : choice && zero ? PatternMatch::match(other, PatternMatch::m_AnyZeroFP())
 +                         : atMostZero(other))
-+      deciders(value, zero, out);
++      deciders(value, zero, out, scaled || product);
 +  }
 +}
 +
@@ -115,7 +122,8 @@
 +//
 +// The new test repeats the shader's comparison on a slightly larger value, so
 +// different rounding cannot discard a pixel that the shader would keep. A NaN
-+// fails it. If the shader also discards for alpha == 0, so does a factor of 0.
++// or infinite factor fails it, because alpha can then be a NaN, which passes the
++// shader's test. If the shader also discards for alpha == 0, so does a factor of 0.
 +// Only code that every pixel runs exactly once is moved, and never a value that
 +// depends on a branch. Returns the number of tests.
 +unsigned
@@ -311,7 +319,8 @@
 +      continue;
 +    }
 +    // The margin is far above any rounding, also of the values added on the way.
-+    auto *x = ir.CreateSelect(ir.CreateFCmpOLT(t.factor, number(0)), number(0), t.factor);
++    // Minus infinity times 0 is a NaN.
++    auto *x = ir.CreateSelect(ir.CreateFCmpOLT(t.factor, number(0)), ir.CreateFMul(t.factor, number(0)), t.factor);
 +    x = ir.CreateFAdd(ir.CreateFMul(x, number(1.001)), number(1e-5));
 +    auto allow = [&](Value *v) { x = ir.CreateFAdd(x, ir.CreateFMul(size(v), number(1e-5))); };
 +    for (auto *s : llvm::reverse(t.steps)) {

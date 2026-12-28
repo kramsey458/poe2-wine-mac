@@ -38,7 +38,8 @@ static int verifyFactor(NSString *name, bool time) {
     t[0] = kind < 8 ? (next32() >> 8) * 0x1p-24f : odd[next32() >> 28];
     // Many covers are exactly 1, so the early factor alone decides.
     t[1] = other < 8 ? 1 : other == 8 ? -1 : (next32() >> 8) * 0x1p-24f;
-    t[2] = other < 6 ? 0 : other == 9 ? -2 : (next32() >> 8) * 0x1p-26f;
+    // 2 makes the last factor exactly 0. Infinity times that is a NaN, which passes the shader's test.
+    t[2] = other < 6 ? 0 : other == 9 ? -2 : other == 10 ? 2 : (next32() >> 8) * 0x1p-26f;
     t[3] = 1;
   }
   auto fades = make(MTLPixelFormatRGBA32Float, n, n, MTLTextureUsageShaderRead, MTLStorageModeShared);
