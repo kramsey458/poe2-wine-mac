@@ -153,7 +153,7 @@ static void init(Heap &h, bool visible) {
     for (UINT i = 0; h.zero_address_ && i < (records || nearby ? 2048 / sizeof(Words) : 1); ++i)
         assert(h.mapped_argument_buffer_[Slots + i].ZeroFilled == Words{});
     for (UINT i = 0; i < Slots; ++i) {
-        assert(h.GetUAV(i).type == Kind::Null);
+        assert(h.GetUAV(i).type == Kind::Unwritten);
         if (h.vertex_mirror) assert(!h.vertex_mirror->entries[i].load());
     }
 }
@@ -167,8 +167,11 @@ static Words bytes(const Heap &h, UINT i) {
     std::memcpy(r.data(), &h.mapped_argument_buffer_[i], sizeof(r));
     return r;
 }
+// What the calls made of a slot. It does not depend on how the heap names it.
+enum class View { None, Reads, Writes, Constants };
 struct Expected {
-    Kind kind = Kind::Null;
+    Kind kind = Kind::Unwritten;
+    View view = View::None;
     uintptr_t identity = 0;
     Words gpu{};
     void *resource = nullptr;
@@ -178,6 +181,8 @@ struct Expected {
     void verify(Heap &h, UINT i) const {
         auto [tag, payload] = h.GetUAV(i);
         assert(tag == kind && bytes(h, i) == gpu);
+        // A counter is changed through the third word. No UAV may find zeros there that others read.
+        if (view == View::Writes && h.zero_address_) assert(bytes(h, i)[2] != h.zero_address_);
         if (h.vertex_mirror) assert(h.vertex_mirror->entries[i].load() == identity);
         if (kind == Kind::SRVTexture && track) assert(h.textureIdentity(i) == identity);
         if (!resource) return;
@@ -195,9 +200,13 @@ struct Expected {
     }
     Expected copied(const Heap &dest) const {
         auto e = *this;
-        const bool near = UseNearZeroReads();
-        if (dest.zero_address_ && (kind == Kind::Null || (kind == Kind::SRVBuffer && !(near && gpu[0]))))
-            e.gpu[near ? 2 : 3] = dest.zero_address_;
+        if (!dest.zero_address_) return e;
+        if (UseNearZeroReads()) {
+            // Only a view that reads, and only one that has no buffer.
+            if (view == View::None || (view == View::Reads && !gpu[0])) e.gpu[2] = dest.zero_address_;
+        } else if (view == View::None || kind == Kind::NullSRV || kind == Kind::NullUAV || kind == Kind::SRVBuffer) {
+            e.gpu[3] = dest.zero_address_;
+        }
         return e;
     }
 };
@@ -215,15 +224,19 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
     e.gpu = bytes(h, i);
     auto &v = e.gpu;
     const bool near = UseNearZeroReads();
+    const bool writes = op == 1 || op == 6 || op == 7 || op == 9 || op == 10;
+    e.view = writes ? View::Writes : op == 2 ? View::Constants : View::Reads;
     // Near reads of a null view start at the third word.
     const Words null = near ? Words{0, 0, h.zero_address_, 0} : Words{0, 0, 0, h.zero_address_};
     switch (op) {
     case 0:
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
+        e.kind = Kind::NullSRV;
         v = null;
         break;
     case 1:
         assert(h.AddUnorderedAccessView(i, &nullU) == S_OK);
+        e.kind = Kind::NullUAV;
         v = {};
         break;
     case 2:
@@ -246,6 +259,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         e.resource = &o.tex[1]; e.key = n;
         e.width = n + 31; e.height = n + 19;
         v[0] = 200; v[1] = uint64_t(n + 2) << 32;
+        if (near) v[2] = 0;
         break;
     case 7: case 8:
         if (op == 7) {
@@ -253,6 +267,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             e.kind = Kind::UAVTexelBuffer;
             e.resource = &o.typed; e.key = n;
             e.x = n; e.width = n + 5;
+            if (near) v[2] = 0;
         } else {
             assert(h.AddShaderResourceView(i, &o.typed, key, slice) == S_OK);
             e.kind = Kind::SRVTexelBuffer;
@@ -281,11 +296,13 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         nullS.Format = op == 12 ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
         nullS.Buffer.Flags = op == 12 ? 0 : D3D12_BUFFER_SRV_FLAG_RAW;
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
+        e.kind = Kind::NullSRV;
         v = null;
         break;
     case 14: {
         nullS.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
+        e.kind = Kind::NullSRV;
         v = null;
         break;
     }

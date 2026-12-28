@@ -306,7 +306,23 @@ D3D12 returns zero for a structured read past the end of a view. Grouped reads g
 
 The zeros are outside the resource. A committed buffer gets a longer allocation, with the zeros in its last 2,048 bytes. A 256-byte buffer then takes 2,304 bytes, one of 16 KiB takes 32 KiB and one of 64 KiB takes 80 KiB. A heap that accepts buffers gets one extra 16 KiB page, which no resource can be placed on. `GetDesc`, views, copies and clears keep the requested size. Creation fails with a message in the log if the zeros cannot be allocated, or if a buffer or heap reaches 16 GiB, the range of the 32-bit index. A view that is empty or misaligned, or that starts past the zeros, becomes a null view. The last two are logged.
 
-The driver sends every store that misses its view to the null address, so a read there can return what another queue has just dropped. With the switch, reads start from the third word of the view instead of the first. A live view has its own pointer there too. A null view has the address of 2,048 zero bytes at the end of its descriptor heap, which nothing writes to. The driver sets that address again when it copies the view to another heap. The first word of a null view stays null, as it does without the switch, so nothing changes for null textures and raw loads. Other stages, byte-address buffers and raw loads still read null views at the null address, with and without the switch. So do pixel shaders without the switch if the offset of the field is known only at run time.
+The driver sends every store that misses its view to the null address, so a read there can return what another queue has just dropped. With the switch, reads start from the third word of the view instead of the first. A live view has its own pointer there too. A null view has the address of 2,048 zero bytes at the end of its descriptor heap, which nothing writes to. The driver sets that address again when it copies the view to another heap. No writable view may hold it, null or not, because a shader changes the counter of a writable view through the third word. The first word of a null view stays null, as it does without the switch, so nothing changes for null textures and raw loads. Other stages, byte-address buffers and raw loads still read null views at the null address, with and without the switch. So do pixel shaders without the switch if the offset of the field is known only at run time.
+
+With the switch on, a slot of a visible heap holds these four words. *Left over* means what the slot held before.
+
+| Slot | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| Structured or raw buffer, readable | address | bytes | address | distance to the zeros |
+| The same, empty or misaligned or past the zeros | 0 | 0 | zeros of the heap | 0 |
+| Null view for reading, of any dimension | 0 | 0 | zeros of the heap | 0 |
+| Structured or raw buffer, writable | address | bytes | address of the counter, or 0 | left over |
+| Texture or typed buffer, writable | handle | size | 0 | left over |
+| Null view for writing, of any dimension | 0 | 0 | 0 | 0 |
+| Texture or typed buffer, readable | handle | size | left over | left over |
+| Constant buffer, null or not | address or 0 | bytes or 0 | left over | left over |
+| Copy of a slot that was never written | as in the source | as in the source | zeros of the heap | as in the source |
+
+Acceleration structures arrive as null views for reading. Samplers have a heap of their own, without zeros. D3D12 does not allow a shader to use a slot that was never written. Its copy still gets the zeros, so that a stray read returns zero as it does without the switch.
 
 The switch also adds bounds checks. D3D12 drops a write or an atomic past the end of a view in a descriptor table. The original translator checks shader model 5 stores, but not atomics of either shader format or the raw stores that shader model 6.2 and later uses for structured buffers too. Without a check, a valid program could overwrite the zeros. With the switch on, atomics and raw stores are checked in pixel, vertex, geometry and compute shaders, and their byte offsets of 2 GiB or more no longer count as negative. Reads change only in pixel shaders.
 

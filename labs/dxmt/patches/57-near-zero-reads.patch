@@ -485,7 +485,30 @@
      return S_OK;
 --- a/src/d3d12/d3d12_descriptor_heap.cpp
 +++ b/src/d3d12/d3d12_descriptor_heap.cpp
-@@ -134,7 +134,7 @@ public:
+@@ -98,6 +98,13 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+     return staging_ids_ ? staging_ids_[index] : 0;
+   }
+ 
++  // The view before this one can have left the address of the zeros here. No
++  // UAV may hold it, since a counter is changed through the third word.
++  static void dropZeros(ShaderVisibleDescriptorGPUStorage &words) {
++    if (UseNearZeroReads())
++      words.ZeroFilled[2] = 0;
++  }
++
+   Rc<Buffer> buffer_;
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
+@@ -119,7 +126,7 @@ public:
+       return E_INVALIDARG;
+     }
+     const size_t count = pDesc->NumDescriptors;
+-    static_assert(Type{} == Type::Null);
++    static_assert(Type{} == Type::Unwritten);
+     kinds_.reset(new (std::nothrow) Type[count]{});
+     uavs_.reset(new (std::nothrow) UAVPayload[count]);
+     if (!kinds_ || !uavs_)
+@@ -134,7 +141,7 @@ public:
  
      if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
        const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
@@ -494,7 +517,23 @@
        const auto tail = UseGroupedBufferReads() ? rows * sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
        buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
  
-@@ -344,6 +344,25 @@ public:
+@@ -266,6 +273,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = TextureMetadata(Texture->arrayLength(View), 0);
++      dropZeros(gpu_storage);
+     }
+     std::construct_at(&uavs_[Index].UAVTexture, UAVTextureCPUStorage{Texture, View});
+     publish(Index, Type::UAVTexture);
+@@ -286,6 +294,7 @@ public:
+         gpu_storage.UAVTexelBuffer.resource_id = 0;
+         gpu_storage.UAVTexelBuffer.metadata = 0;
+       }
++      dropZeros(gpu_storage);
+     }
+     std::construct_at(&uavs_[Index].UAVTexelBuffer, UAVTexelBufferCPUStorage{UAVBuffer, View, Slice});
+     publish(Index, Type::UAVTexelBuffer);
+@@ -344,6 +353,25 @@ public:
          gpu_storage.SRVBuffer.metadata = 0;
        }
        gpu_storage.SRVBuffer.padding = zero_address_;
@@ -520,7 +559,7 @@
      }
      publish(Index, Type::SRVBuffer);
      return S_OK;
-@@ -360,7 +379,8 @@ public:
+@@ -360,9 +388,10 @@ public:
       */
      if (mapped_argument_buffer_) {
        auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -528,9 +567,21 @@
 +      gpu_storage.ZeroFilled = {};
 +      gpu_storage.ZeroFilled[UseNearZeroReads() ? 2 : 3] = zero_address_;
      }
-     publish(Index, Type::Null);
+-    publish(Index, Type::Null);
++    publish(Index, Type::NullSRV);
      return S_OK;
-@@ -400,10 +420,9 @@ public:
+   }
+ 
+@@ -379,7 +408,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+     }
+-    publish(Index, Type::Null);
++    publish(Index, Type::NullUAV);
+     return S_OK;
+   }
+ 
+@@ -400,10 +429,16 @@ public:
        // A staging heap has no GPU address and a source heap can be
        // released immediately. Resolve the guard in the destination.
        if (dst->zero_address_) {
@@ -538,9 +589,16 @@
 -          entry.SRVBuffer.padding = dst->zero_address_;
 -        else if (kind == Type::Null)
 -          entry.ZeroFilled[3] = dst->zero_address_;
-+        const bool live = UseNearZeroReads() && entry.SRVBuffer.pointer;
-+        if (kind == Type::Null || (kind == Type::SRVBuffer && !live))
-+          entry.ZeroFilled[UseNearZeroReads() ? 2 : 3] = dst->zero_address_;
++        const bool empty = kind == Type::Unwritten || kind == Type::NullSRV;
++        if (!UseNearZeroReads()) {
++          // No other view uses the fourth word.
++          if (empty || kind == Type::NullUAV || kind == Type::SRVBuffer)
++            entry.ZeroFilled[3] = dst->zero_address_;
++        } else if (empty || (kind == Type::SRVBuffer && !entry.SRVBuffer.pointer)) {
++          // A UAV keeps the pointer to its counter in the third word. It must
++          // never get this address, or counting changes the zeros of the heap.
++          entry.ZeroFilled[2] = dst->zero_address_;
++        }
        }
        dst->mapped_argument_buffer_[DescriptorTo + i] = entry;
        dst->publish(DescriptorTo + i, kind, identity);
@@ -554,7 +612,7 @@
  #include "util_env.hpp"
  #include <cstdint>
  #include <type_traits>
-@@ -74,6 +75,28 @@
+@@ -74,6 +75,28 @@ UseWholeRecordReads() {
    return enabled;
  }
  
@@ -583,6 +641,17 @@
  struct EMBEDDED_DESCRIPTOR_HANDLE {
  #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
    SIZE_T Tag        : 5;
+@@ -122,7 +145,9 @@ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ static_assert(sizeof(EMBEDDED_DESCRIPTOR_HANDLE) == sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
+ 
+ enum class ShaderVisibleDescriptorType : uint8_t {
+-  Null,
++  Unwritten,
++  NullSRV,
++  NullUAV,
+   SRVTexture,
+   ConstantBuffer,
+   UAVTexture,
 --- a/src/d3d12/d3d12_device.hpp
 +++ b/src/d3d12/d3d12_device.hpp
 @@ -133,6 +133,8 @@
