@@ -322,7 +322,25 @@ Motion gets less even when the GPU time varies strongly from frame to frame. Wit
 
 We also replayed private recordings of the game. We publish no figures from them.
 
-**A real GPU has not confirmed the gain yet, and it has not run in the game.** In a real DX12 window with two drawables, it switched on. But that window's queue is shorter than the game's. With 14 ms of GPU time there was nothing to gain. It does not raise the frame rate.
+**Measured on a real GPU, also with invented loads.** `tests/check80_wine.py` ran them in a DX12 window with two drawables, on one M5 Pro on mains power. Every frame took the GPU 20 ms, and the reserve was 5 ms. First, pacing took turns with the full queue within one process, in blocks of 240 frames. Two runs, each with 780 frames off and 800 on:
+
+| | Off | On |
+| --- | ---: | ---: |
+| From the start of a frame to the end of its GPU work, median | 39.2 and 39.3 ms | 34.1 and 34.0 ms |
+| The same, p95 | 39.6 and 39.6 ms | 34.5 and 34.6 ms |
+| Time per frame | 20.01 and 20.01 ms | 20.04 and 20.01 ms |
+
+Then one long CPU frame at a time, two runs of each. This is the longest step between two finished frames around it:
+
+| CPU frame | Off | On |
+| --- | ---: | ---: |
+| 12 ms | 20.0 and 20.1 ms | 20.1 and 20.2 ms |
+| 26 ms | 27.9 and 27.9 ms | 33.9 and 33.7 ms |
+| 47 ms | 48.9 and 48.8 ms | 54.1 and 54.4 ms |
+
+The simulation expected 6.3 ms younger frames and 7 ms longer gaps for these loads. The window showed 5 and 5 to 6 ms.
+
+**It has not run in the game yet.** The test window gets its drawables back later than the game, so its queue is shorter. With 14 ms of GPU time there was nothing to gain in it, and nothing changed. At 90 FPS it did not wait once in two runs of 1,199 frames. Pacing does not raise the frame rate.
 
 ## Reproduce the source build
 

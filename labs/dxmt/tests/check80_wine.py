@@ -68,7 +68,9 @@ def score(lines, frames, turns=False):
     ids = [n for n in stamps if n in shown]
     low, high = max(shown[n]["req"] - stamps[n][2] for n in ids), min(shown[n]["req"] - stamps[n][1] for n in ids)
     base.probe.require(low <= high + 200, "The clocks do not agree.")
-    offset = (low + high) / 2
+    # It comes at the end of the call, only pacing waits after it. So the frame with the shortest rest gives the offset.
+    # The middle would be up to 2 ms off in a run where no call was short.
+    offset = low
     rows = [(shown[n]["show"] - offset, stamps[n][0], shown[n]["gpuGap"] - shown[n]["busy"], stamps[n][2] - stamps[n][1], stamps[n][1] - stamps[n][0], shown[n]["busy"], shown[n]["show"] - shown[n]["end"])
             for n in ids if n > 60 and shown[n]["show"]]
     if turns:  # The blocks of 240 frames, without the first 40 after each switch. The frame time counts to the end of the GPU's work.
