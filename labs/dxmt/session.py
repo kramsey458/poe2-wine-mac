@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
+import memory  # noqa: E402
 import play  # noqa: E402
 
 # The one launcher release whose source was compared with this file. Another
@@ -50,7 +51,7 @@ WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
-KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Game\.log")
+KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Game\.log")
 SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
 SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 # macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
@@ -759,7 +760,7 @@ def ready(p):
 
 
 def written(p, run):
-    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.bin(\.[1-9])?$", "", x.name).partition("-")[2] == run
+    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin(\.[1-9])?|txt)$", "", x.name).partition("-")[2] == run
                   and KEPT.fullmatch(x.name))
 
 
@@ -792,6 +793,7 @@ def record(p, name, chosen, dry):
         print("With", app)
         print("Renderer build", driver)
         print("Writes", p.logs / f"Passes-{run}.bin")
+        print("Writes", p.logs / f"Memory-{run}.txt", " (free, compressed and swapped memory of the whole Mac, once a second)")
         for option in chosen:
             print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
         print("Settings", line.partition(" driver=")[2])
@@ -806,7 +808,8 @@ def record(p, name, chosen, dry):
         with os.fdopen(fd, "ab") as out:
             plain(log)
             out.write(f"\n{line}\n".encode("ascii"))
-        with overlay(p, run) if OVERLAY in chosen else contextlib.nullcontext([]) as seen:
+        with (overlay(p, run) if OVERLAY in chosen else contextlib.nullcontext([]) as seen,
+              memory.log(p.logs / f"Memory-{run}.txt") as trouble):
             print("Play now. Close the game as usual when you are done, and leave this window open.", flush=True)
             # The launcher also starts the game through Launch Services, which native full screen needs.
             tool("/usr/bin/caffeinate", "-di", "/usr/bin/open", "-n", "-W", app,
@@ -823,6 +826,8 @@ def record(p, name, chosen, dry):
             print(line)
         if distrust(p) != distrusted:
             print(distrust(p))
+        for error in trouble:
+            print(f"WARNING: the memory log stopped early or is missing. {error}")
         for option in chosen:
             for value in OPTIONS[option].values():
                 name = Path(value.replace("{run}", run)).name
@@ -926,6 +931,13 @@ def report(p, name, extra):
         print(distrust(p))
     print(flush=True)
     code = subprocess.run([sys.executable, "-IB", HERE / "passes.py", path, "--log", log, *extra]).returncode
+    logs = [x for x in written(p, path.name[7:-4]) if x.name.startswith("Memory-")]
+    for other in logs:
+        plain(other)
+        print(flush=True)
+        code = subprocess.run([sys.executable, "-IB", HERE / "memory.py", other, path]).returncode or code
+    if not logs:
+        print("\nNo memory log was recorded, so it is unknown whether the Mac was short of memory.")
     # The analyser of patch 61 lists the longest gaps, what each waited for, and the time it cannot explain.
     causes = [x for x in written(p, path.name[7:-4]) if x.name.startswith("Stalls-")]
     for other in causes:

@@ -75,6 +75,16 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 
 [What each word means](RUN.md#how-a-cause-is-named).
 
+## See whether the Mac was short of memory
+
+Every `record` also writes `Memory-….txt` next to the recording, one line a second. It holds the clock time and the free, compressed and swapped memory of the whole Mac. It also counts the pages read from files, moved from and to swap, compressed and decompressed since the line before. It names no programs. `report` shows these numbers beside each pause over 50 ms.
+
+**SHORT** means that in one of those seconds macOS moved memory to disk, reported memory pressure or compressed at least 16 MB to make room. **read back** means that memory moved to disk earlier was needed again. Many page-ins or decompressions alone are normal, so compare them with the row **usual second**.
+
+- The recorder stores its start time in whole seconds, so a pause belongs to one of two or three lines. The table shows the worst of them.
+- The numbers cover every program. A shortage in the same second is a hint, not a cause.
+- If you stop `record` with Ctrl-C, the log ends and the game keeps recording. Later pauses then say **not logged**.
+
 ## Try another driver build
 
 ```sh
@@ -95,7 +105,7 @@ The copy's `system32` folder keeps the first build's DLLs. Wine loads the ones f
 python3 -IB labs/dxmt/session.py remove
 ```
 
-Recordings, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
+Recordings, memory logs, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
 
 ## What is made
 
@@ -103,7 +113,7 @@ Recordings, screenshots and `Game.log` move to `PoE2Recordings` in your home fol
 | --- | --- | --- |
 | `~/PoE2Session` | Cloned engine with the new driver, a new Wine prefix, the cloned game and its own shader caches, recordings | Deleted |
 | `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
-| `~/PoE2Recordings/<id>` | Recordings, screenshots and `Game.log` | Made by `remove` and kept |
+| `~/PoE2Recordings/<id>` | Recordings, memory logs, screenshots and `Game.log` | Made by `remove` and kept |
 | `org.poe2-wine-mac.game.plist` and `org.winehq.wine.plist` in `~/Library/Preferences` | macOS keeps preferences by app name, so the copy cannot have its own. It may create or change these small files, as your normal launcher's Wine can. | Left alone, and named by `prepare` and `remove` |
 
 The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes only display settings, both sets of key bindings, sound volumes and the WASD switch. Each line must match a known section, name and plain value. `prepare` prints how many lines were carried over and left out. **Other interface settings start at the game's defaults.** Kestrel's HUD, the guide and other helpers do not run.

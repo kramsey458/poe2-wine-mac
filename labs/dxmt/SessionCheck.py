@@ -720,7 +720,7 @@ class Record(Case):
     def test_each_launch_gets_its_own_name(self):
         self.writes = ["Passes-{run}.bin", "Passes-{run}.bin.1"]
         for name in ("warm-up", "idle", "fight", "fight"):
-            self.assertEqual(self.run_tool("record", name).count("Recorded"), 2)
+            self.assertEqual(self.run_tool("record", name).count("Recorded"), 3)
         self.assertEqual(len(list(self.p.logs.glob("Passes-*.bin"))), 4)
         self.assertEqual((self.p.logs / "Game.log").read_text().count("LABRUN"), 4)
         self.clock = 0
@@ -835,6 +835,26 @@ class Record(Case):
         self.assertEqual(self.tools, [])
         self.run_tool("record", "idle")
 
+    def test_the_memory_log_covers_the_launch_and_cannot_stop_it(self):
+        counts = iter(range(1000))
+        self.during = lambda: session.time.sleep(.2)
+        real, stage = session.memory.log, []
+        def quick(path):
+            stage.append(len(self.tools))
+            return real(path, .02, lambda: session.memory.Sample(1, 2, 3, 1, next(counts), 0, 0, 0, 0))
+        with mock.patch.object(session.memory, "log", quick):
+            out = self.run_tool("record", "idle", "--option", "overlay")
+        log, = self.p.logs.glob("Memory-*")
+        self.assertEqual(log.stem.partition("-")[2], Path(self.env["DXMT_LAB_PASSES"]).stem.partition("-")[2])
+        self.assertIn(f"Recorded {log} ", out)
+        self.assertGreater(len(session.memory.read(log)), 5)
+        self.assertNotIn("WARNING: the memory", out)
+        self.assertNotIn(log.name, self.run_tool("record", "idle", "--dry-run"))
+        with mock.patch.object(session.memory, "log", lambda path: real(path, .02, mock.Mock(side_effect=OSError("Cannot read the memory counters.")))):
+            out = self.run_tool("record", "idle")
+        self.assertIn("WARNING: the memory log stopped early or is missing. Cannot read the memory counters.", out)
+        self.assertIn("Recorded", out)
+
     def test_a_game_that_recorded_nothing(self):
         self.writes = []
         self.refused("without a recording", "record", "idle")
@@ -851,7 +871,9 @@ class Record(Case):
                 out = self.run_tool("report", *args)
             command = [str(x) for x in run.call_args_list[0][0][0]]
             self.assertEqual([[str(x) for x in c[0][0]][1:] for c in run.call_args_list[1:]],
-                             [["-IB", str(session.HERE / "freezes.py"), str(self.p.logs / want.replace("Passes", "Stalls"))]])
+                             [["-IB", str(session.HERE / "memory.py"), str(self.p.logs / want.replace("Passes", "Memory").replace(".bin", ".txt")),
+                               str(self.p.logs / want)],
+                              ["-IB", str(session.HERE / "freezes.py"), str(self.p.logs / want.replace("Passes", "Stalls"))]])
             self.assertEqual(command[1:6], ["-IB", str(session.HERE / "passes.py"), str(self.p.logs / want), "--log",
                                             str(self.p.logs / "Game.log")])
             self.assertEqual(command[6:], list(args[1:]))
@@ -859,14 +881,16 @@ class Record(Case):
         self.assertIs(subprocess.run, real)
         self.refused("named other", "report", "other")
         # A failing reader does not hide the other one, and the command still fails.
-        with mock.patch.object(session.subprocess, "run", mock.Mock(side_effect=[mock.Mock(returncode=1), mock.Mock(returncode=0)])) as run:
+        with mock.patch.object(session.subprocess, "run", mock.Mock(side_effect=[mock.Mock(returncode=x) for x in (1, 0, 0)])) as run:
             with self.assertRaises(SystemExit):
                 self.run_tool("report")
-            self.assertEqual(run.call_count, 2)
-        for path in self.p.logs.glob("Stalls-*"):
+            self.assertEqual(run.call_count, 3)
+        for path in (*self.p.logs.glob("Stalls-*"), *self.p.logs.glob("Memory-*")):  # As in a recording by an older version.
             path.unlink()
         with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))) as run:
-            self.assertIn("causes of gaps are unknown", self.run_tool("report"))
+            out = self.run_tool("report")
+            self.assertIn("causes of gaps are unknown", out)
+            self.assertIn("unknown whether the Mac was short of memory", out)
             self.assertEqual(run.call_count, 1)
 
     def test_renderer_remarks_come_from_this_launch_only(self):
@@ -1202,11 +1226,11 @@ class Remove(Case):
         self.assertEqual((self.cache / "dxmt/PathOfExile.exe/shared").read_text(), "the installed game's cache")
         self.assertEqual((outside / "mine").read_text(), "mine")
         self.assertEqual(sorted(x.name for x in self.keep.iterdir()),
-                         ["Game.log", "Passes-idle-20270101-000001.bin", "Stalls-idle-20270101-000001.bin"])
+                         ["Game.log", "Memory-idle-20270101-000001.txt", "Passes-idle-20270101-000001.bin", "Stalls-idle-20270101-000001.bin"])
         self.refused("Nothing to remove", "remove")
         self.prepare()
         self.run_tool("remove")
-        self.assertEqual(len(list(self.keep.iterdir())), 3)
+        self.assertEqual(len(list(self.keep.iterdir())), 4)
 
     def test_foreign_folders_are_refused(self):
         p, saved = self.p, self.top / "saved"
@@ -1355,7 +1379,7 @@ class Remove(Case):
         self.assertTrue((p.client / "Content.ggpk").exists())
 
     def test_stopping_at_any_point_can_be_finished(self):
-        for name, target, counts in (("rename", session.os, range(3)), ("rmtree", session.shutil, range(5)),
+        for name, target, counts in (("rename", session.os, range(4)), ("rmtree", session.shutil, range(5)),
                                      ("rmdir", session.os, (0,)), ("unlink", session.os, (0,))):
             for count in counts:
                 with self.subTest(point=(name, count)):
@@ -1373,7 +1397,7 @@ class Remove(Case):
                     self.refused("Run remove", "record", "idle")
                     self.run_tool("remove")
                     self.assertFalse(self.p.root.exists() or self.private.exists())
-                    self.assertEqual(len(list(self.keep.iterdir())), 3)
+                    self.assertEqual(len(list(self.keep.iterdir())), 4)
 
     def setUp_again(self):
         self.prepare()
