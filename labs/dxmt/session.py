@@ -763,7 +763,7 @@ def remarks(log, name):
         out.append(f"Overlay: above the game in {above} of {game} seconds." + ("" if game and above >= CLOSE * game else
                    " WARNING: it did not cover the game all the time, so do not use this launch as the one with an overlay.")
                    + ("" if focus == b"0" else f" WARNING: it had the focus {int(focus)} times."))
-    for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
+    for line in re.findall(r"^(?:LABSTORE|LABSTALLS|LABCONVERT) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
         n = {k: int(v) for k, v in re.findall(r" (\w+)=(\d+)", line)}

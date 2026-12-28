@@ -319,10 +319,12 @@ class Synthetic(unittest.TestCase):
         path = self.path
         expected = "PASS stray stages=11 writers=234 readers=22 overruns=2"
         refusal = "err:   D3D12Buffer: no 32-bit reach across 17179869184 bytes\n"
-        raw = "LABNEAR 5 1\n" + refusal + expected + "\n"
+        counts = "LABCONVERT shaders ps 5.0=4 6.0=1 6.2=4 vs 5.0=6 6.2=7 gs 5.0=4 6.2=4 cs 5.0=1 6.2=2 raw loads=25\n"
+        raw = "LABNEAR 5 1\n" + refusal + expected + "\n" + counts
         path.write_text(raw)
         self.assertEqual(run.evaluate("stray",path,report),expected)
-        for bad in (raw.replace("LABNEAR 5 1\n",""), raw.replace(refusal,""), raw.replace("writers=234","writers=233"),
+        for bad in (raw.replace("LABNEAR 5 1\n",""), raw.replace(counts,""), raw.replace("loads=25","loads=0"),
+                    raw.replace("gs 5.0=4 6.2=4","gs 5.0=4"), raw.replace(refusal,""), raw.replace("writers=234","writers=233"),
                     raw + expected + "\n"):
             path.write_text(bad)
             with self.assertRaises(ValueError): run.evaluate("stray",path,report)

@@ -625,6 +625,10 @@ def evaluate(case, log, report):
         expected = "PASS stray stages=11 writers=234 readers=22 overruns=2"
         require(text.splitlines().count(expected) == 1, f"Missing stray access verdict in {log}")
         require(re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text), f"Missing near-zero reads in {log}")
+        # Both formats in every stage.
+        made = "".join(rf" {stage} 5\.0=\d+ (?:6\.0=\d+ )?6\.2=\d+" for stage in ("ps", "vs", "gs", "cs"))
+        require(re.search(rf"(?m)^LABCONVERT shaders{made} raw loads=[1-9]\d*\r?$", text),
+                f"Missing conversion counts in {log}")
         require("D3D12Buffer: no 32-bit reach across 17179869184 bytes" in text, f"Unexplained refusal in {log}")
         return expected
     if case == "color-copy":
@@ -1050,8 +1054,9 @@ def run_near_store(work, identity, env, exe):
                               r"bad=0 mismatches=0 unwritten=0\r?$", text)
             require(len(rows) == text.count("LABSTORE") == 1, f"Missing or bad store report in {log}")
             lookups, hits, stored, checked = map(int, rows[0])
-            found = re.findall(r"(?m)^(LAB(?:RECORD|NEAR) .*?)\r?$", text)
-            require(found == ([] if step == "again" else marks), f"Shaders of other options in {log}")
+            found = re.findall(r"(?m)^(LAB(?:RECORD|NEAR|CONVERT) .*?)\r?$", text)
+            made = ["LABCONVERT shaders ps 6.0=1 vs 6.0=1 raw loads=0"]
+            require(found == ([] if step == "again" else marks + made), f"Shaders of other options in {log}")
             require(lookups and (hits, bool(stored), checked) == {
                 "first": (0, True, 0), "again": (lookups, False, 0), "compare": (lookups, False, lookups)}[step],
                 f"Unexpected store use in {log}: {rows[0]}")

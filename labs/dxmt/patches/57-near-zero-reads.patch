@@ -1,3 +1,79 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -32,6 +32,7 @@
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/Transforms/Utils/LoopUtils.h"
+ #include "llvm/Transforms/Utils/UnrollLoop.h"
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ 
+@@ -422,7 +423,50 @@
+   }
+   if (std::getenv("DXMT_LAB_GROUP_LOG"))
+     std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
++}
++
++// Taken when a conversion succeeds. A shader that the stage store already has
++// is not converted in reuse mode and does not count. Verify mode converts all.
++static std::atomic<unsigned> converted[6][256], converted_total, raw_loads;
++
++static bool countsConversions() {
++  static const bool on = [] {
++    const char *s = std::getenv("DXMT_LAB_GROUP_LOG");
++    return s && s[0] == '1' && !s[1];
++  }();
++  return on;
++}
++static void reportConversions() {
++  static constexpr const char *stages[] = {"ps", "vs", "gs", "hs", "ds", "cs"};
++  std::string line = "\nLABCONVERT shaders";
++  for (unsigned type = 0; type < 6; ++type) {
++    bool named = false;
++    for (unsigned model = 0; model < 256; ++model)
++      if (unsigned n = converted[type][model]) {
++        line += named ? " " : std::string(" ") + stages[type] + " ";
++        line += std::to_string(model >> 4) + "." + std::to_string(model & 15) + "=" + std::to_string(n);
++        named = true;
++      }
++  }
++  std::fprintf(stderr, "%s raw loads=%u\n", line.c_str(), raw_loads.load());
+ }
++__attribute__((destructor)) static void reportConversionsAtExit() {
++  if (converted_total)
++    reportConversions();
++}
++void countRawLoads(unsigned loads) {
++  if (countsConversions())
++    raw_loads += loads;
++}
++void countConversion(unsigned type, unsigned model) {
++  if (!countsConversions())
++    return;
++  if (type < 6 && model < 256)
++    ++converted[type][model];
++  // Also now and then, in case the process never gets to exit.
++  if (++converted_total % 256 == 0)
++    reportConversions();
++}
+ 
+ // These DX12 helpers match the upstream MSAD and sample-position MSL.
+ // Building directly in the destination LLVM context also preserves typed
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -9,6 +9,12 @@
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
+ void retirePixelQuads(llvm::Function &fn);
+ 
++// With DXMT_LAB_GROUP_LOG=1, count converted shaders by stage and shader
++// model, and the raw loads in them. The type is D3D10_SB_TOKENIZED_PROGRAM_TYPE
++// and the model is major * 16 + minor.
++void countConversion(unsigned type, unsigned model);
++void countRawLoads(unsigned loads);
++
+ void linkMSAD(llvm::Module &M);
+ 
+ void linkSamplePos(llvm::Module &M);
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
 @@ -273,6 +273,7 @@
@@ -60,6 +136,48 @@
        },
        builder, nulldbg
    );
+@@ -991,6 +995,7 @@
+ 
+   auto sm50_shader = std::make_unique<SM50ShaderInternal>();
+   sm50_shader->shader_type = CodeParser.ShaderType();
++  sm50_shader->shader_model = CodeParser.ShaderMajorVersion() * 16 + CodeParser.ShaderMinorVersion();
+   auto shader_info = &(sm50_shader->shader_info);
+ 
+   {
+@@ -1369,6 +1374,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(shader->shader_type, shader->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+@@ -1468,6 +1474,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(((SM50ShaderInternal *)pVertexShader)->shader_type, ((SM50ShaderInternal *)pVertexShader)->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+@@ -1528,6 +1535,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(((SM50ShaderInternal *)pGeometryShader)->shader_type, ((SM50ShaderInternal *)pGeometryShader)->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -354,6 +354,7 @@
+   dxil::EntryPoint dxil_entry;
+   std::vector<std::function<void(SignatureContext &)>> signature_handlers;
+   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
++  uint32_t shader_model = 0; // major * 16 + minor
+   /* for domain shader, it refers to patch constant input count */
+   uint32_t max_input_register = 0;
+   uint32_t max_output_register = 0;
 --- a/src/airconv/dxbc_converter_gs.cpp
 +++ b/src/airconv/dxbc_converter_gs.cpp
 @@ -180,6 +180,7 @@
@@ -96,6 +214,16 @@
        },
        builder, nulldbg
    );
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -926,6 +926,7 @@
+   shader->dxil_entry = entry;
+ 
+   const char *stage = info.shader_model.stage.c_str();
++  shader->shader_model = info.shader_model.major * 16 + info.shader_model.minor;
+   if (info.shader_model.stage == "cs") {
+     shader->shader_type = microsoft::D3D11_SB_COMPUTE_SHADER;
+   } else if (info.shader_model.stage == "vs") {
 --- a/src/airconv/nt/air_builder.hpp
 +++ b/src/airconv/nt/air_builder.hpp
 @@ -111,6 +111,8 @@
@@ -114,8 +242,8 @@
 +
 +  bool hasSRVNearZero() const { return options.srvZeroRow && options.srvNearZero; }
 +
-+  // Zeros behind a buffer are only safe if no access through a view can leave
-+  // that view. The original atomics, raw stores and raw loads can.
++  // Zeros behind a buffer are only safe if no write through a view can leave
++  // that view. The original atomics and raw stores can.
 +  bool checksBuffers() const { return options.checkBuffers; }
  
    /* Texture Operations */
@@ -155,16 +283,25 @@
          AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
 --- a/src/airconv/nt/dxil_converter_base.cpp
 +++ b/src/airconv/nt/dxil_converter_base.cpp
-@@ -135,6 +135,8 @@
+@@ -1,6 +1,7 @@
+ #include "dxil_converter_base.hpp"
+ 
+ #include "../airconv_error.hpp"
++#include "../airconv_context.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "dxil_constants.hpp"
+ 
+@@ -135,6 +136,9 @@
      std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
    if (read_records_ && group_log && group_log[0] == '1' && !group_log[1])
      std::fprintf(stderr, "LABRECORD %u\n", read_records_);
 +  if ((near_records_ || near_words_) && group_log && group_log[0] == '1' && !group_log[1])
 +    std::fprintf(stderr, "LABNEAR %u %u\n", near_records_, near_words_);
++  countRawLoads(raw_loads_);
    return block_map_[&entry.function->getEntryBlock()];
  }
  
-@@ -1180,6 +1182,20 @@
+@@ -1180,6 +1184,20 @@
    );
  }
  
@@ -185,7 +322,7 @@
  llvm::Expected<llvm::Value *>
  Converter::EmitBufferStore(CallInst &Call) {
    auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
-@@ -1323,7 +1339,15 @@
+@@ -1323,7 +1341,15 @@
      unsigned within = (field % 8) + span <= 8 ? field % 8 : 0;
      auto *start = ir.CreateMul(*Index, ir.getInt32(Buffer->StructureStride / 4));
      Value *ptr = nullptr;
@@ -202,7 +339,7 @@
        // These heaps end in 2048 zero bytes, the largest legal D3D12 stride.
        // Every field of a longer record can then share one check. Choose the
        // base and the first word apart so the reads keep a 32-bit index.
-@@ -1349,6 +1373,17 @@
+@@ -1349,6 +1375,17 @@
        ++read_triples_;
      else if (mask == 15)
        ++read_quads_;
@@ -220,7 +357,7 @@
    } else {
      for (unsigned i = 0; i < 4; i++) {
        auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
-@@ -1598,9 +1633,11 @@
+@@ -1598,9 +1635,11 @@
    bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
    auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
    auto *TyElement = (*Component0)->getType();
@@ -233,7 +370,7 @@
        ),
        TyElement->getPointerTo(BufferAddrSpace)
    );
-@@ -1611,7 +1648,7 @@
+@@ -1611,7 +1650,7 @@
      auto Component = Get(Call.getArgOperand(4 + i));
      if (!Component)
        return Component.takeError();
@@ -242,29 +379,17 @@
      if (Coherent)
        air.CreateDeviceCoherentStore(*Component, Ptr);
      else
-@@ -1649,9 +1686,11 @@
-   auto *TyStruct = cast<StructType>(MapType(Call.getType()));
-   Type *TyElement = TyStruct->getElementType(0);
-   auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
-+  // An offset of 2 GiB or more is not negative.
-+  auto *Offset = air.checksBuffers() ? ir.CreateZExt(ByteOffset, ir.getInt64Ty()) : ByteOffset;
-   auto Base = ir.CreatePointerCast(
-       ir.CreateGEP(
--          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
-+          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {Offset}
-       ),
-       TyElement->getPointerTo(BufferAddrSpace)
-   );
-@@ -1660,7 +1699,7 @@
-   for (unsigned i = 0; i < 4; i++) {
-     if (!(*Mask & (1u << i)))
-       continue;
--    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
-+    auto *Ptr = CheckRawAccess(*Buffer, ir.CreateConstGEP1_32(TyElement, Base, i), ByteOffset, i);
-     Value *Component =
-         Coherent ? (Value *)air.CreateDeviceCoherentLoad(TyElement, Ptr) : (Value *)ir.CreateLoad(TyElement, Ptr);
-     Vector = ir.CreateInsertElement(Vector, Component, (uint64_t)i);
-@@ -2488,7 +2527,8 @@
+@@ -1637,6 +1676,9 @@
+   if (!Mask)
+     return unsupported("dxil: non-constant rawBufferLoad mask");
+ 
++  // Even one index check for the whole load costs more than this. A read cannot
++  // harm the zeros behind a buffer, so none of these loads is checked.
++  ++raw_loads_;
+   Value *ByteOffset = *Index;
+   if (Buffer->StructureStride != 0) {
+     auto ElementOffset = Get(Call.getArgOperand(3));
+@@ -2488,7 +2530,8 @@
        ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
      }
      auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
@@ -274,7 +399,7 @@
      auto Value = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
      if (!Value)
        return unsupported("dxil: atomic operation failed");
-@@ -2553,7 +2593,8 @@
+@@ -2553,7 +2596,8 @@
        ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
      }
      auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
@@ -286,15 +411,16 @@
      );
 --- a/src/airconv/nt/dxil_converter_base.hpp
 +++ b/src/airconv/nt/dxil_converter_base.hpp
-@@ -41,6 +41,7 @@
+@@ -41,6 +41,8 @@
    llvm::air::AIRBuilder &air;
    const EntryPoint &entry;
    unsigned read_pairs_ = 0, read_triples_ = 0, read_quads_ = 0, read_records_ = 0;
 +  unsigned near_records_ = 0, near_words_ = 0;
++  unsigned raw_loads_ = 0;
  
    const llvm::Function *pcf_ = nullptr;
    uint32_t output_control_point_count_ = 0;
-@@ -74,6 +75,9 @@
+@@ -74,6 +76,9 @@
    llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
    llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
    llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);

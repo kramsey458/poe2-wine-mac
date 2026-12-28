@@ -874,10 +874,12 @@ class Record(Case):
     def test_renderer_remarks_come_from_this_launch_only(self):
         log = self.p.logs / "Game.log"
         log.write_text("\nLABRUN Passes-a-1.bin x=1\nLABSTORE verify lookups=1 checked=0\nother\nLABSTORE verify lookups=9 checked=0\n"
-                       "LABSTALLS on\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
+                       "LABSTALLS on\nLABNEAR 3 0\nLABCONVERT shaders ps 6.0=1 raw loads=0\n"
+                       "LABCONVERT shaders ps 6.0=1 6.5=2 cs 6.5=1 raw loads=9\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
                        "LABSTORE mismatch in stage, store disabled\nnot LABSTORE bad\n\nLABRUN Passes-a-3.bin x=1\n")
         said = lambda name: [x.removeprefix("Renderer: ") for x in session.remarks(log, name)[1:]]
-        self.assertEqual(said("Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on"])
+        self.assertEqual(said("Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on",
+                          "LABCONVERT shaders ps 6.0=1 6.5=2 cs 6.5=1 raw loads=9"])
         self.assertEqual(said("Passes-a-2.bin"),
                          ["LABSTORE verify lookups=7 checked=7 mismatches=1", "LABSTORE mismatch in stage, store disabled"])
         self.assertEqual(said("Passes-a-3.bin") + said("Passes-a-4.bin"), [])

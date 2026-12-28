@@ -58,6 +58,9 @@ FIXTURES = {
     "forward": ("native/forward.hlsl", "FORWARD_RS", []),
     "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
     "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
+    # Shader model 6.2 reads records with raw loads, which no option may change.
+    "overlap-raw": ("native/ember.hlsl", "EMBER_RS", []),
+    "forward-raw": ("native/forward.hlsl", "FORWARD_RS", []),
 }
 
 
@@ -145,7 +148,8 @@ def main():
     DXMT["apply_series"](source, from_source=True)
     for name in names:
         file, root, flags = FIXTURES[name]
-        for target, entry, ext in (("ps_6_0", "ps", "bin"), ("rootsig_1_1", root, "sig")):
+        model = "ps_6_2" if name.endswith("-raw") else "ps_6_0"
+        for target, entry, ext in ((model, "ps", "bin"), ("rootsig_1_1", root, "sig")):
             subprocess.run([dxc, "-T", target, "-E", entry, "-O3", *flags, HERE / file,
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env, args.object_cache)
@@ -162,12 +166,15 @@ def main():
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
         shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
         scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
-        near = name.startswith("near")
-        require(len(shared) == int(name == "rows" or scene or whole) and all(shared),
+        near, raw = name.startswith("near"), name.endswith("-raw")
+        made = re.findall(r"^LABCONVERT shaders ps 6\.(\d)=\d+ raw loads=(\d+)$", run.stdout, re.MULTILINE)
+        require(len(made) == 1 and made[0][0] == ("2" if raw else "0") and (made[0][1] != "0") == raw,
+                f"{name} unexpected conversion counts")
+        require(len(shared) == int(name == "rows" or (scene and not raw) or whole) and all(shared),
                 f"{name} unexpected record reads")
         # Whole records, then loads that must check every word themselves.
         zeros = [tuple(map(int, n)) for n in re.findall(r"^LABNEAR (\d+) (\d+)$", run.stdout, re.MULTILINE)]
-        require(len(zeros) == (2 if name == "rows" else int(scene or near)) and all(n[0] for n in zeros)
+        require(len(zeros) == (2 if name == "rows" else int(scene and not raw or near)) and all(n[0] for n in zeros)
                 and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
                 f"{name} unexpected near-zero reads")
         if name in ("rows", "short") or scene or whole or near:

@@ -323,10 +323,14 @@ static int verifyOverlap(NSString *name, bool timed) {
       SM50_SHADER_FLAG_SRV_ZERO_ROW | SM50_SHADER_FLAG_PIXEL_LOOPS | SM50_SHADER_FLAG_QUAD_EXIT;
   constexpr int arms = 3;
   constexpr const char *labels[] = {"groups", "records", "near"};
+  NSData *groups = nil, *records = nil, *near = nil;
   const id<MTLRenderPipelineState> p[arms] = {
-      scene.state(translate(name, common, false)),
-      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_RECORD_ROW, false)),
-      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_NEAR_ZERO, false))};
+      scene.state(translate(name, common, false, &groups)),
+      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_RECORD_ROW, false, &records)),
+      scene.state(translate(name, common | SM50_SHADER_FLAG_SRV_NEAR_ZERO, false, &near))};
+  // Shader model 6.2 reads records with raw loads, which must stay as they are.
+  const bool same = [groups isEqualToData:records] && [groups isEqualToData:near];
+  check(same == [name hasSuffix:@"-raw"], "record reads changed in the wrong shader model");
   constexpr const char *shapes[] = {"full", "sprites", "small", "specks"};
   const bool forward = [name hasPrefix:@"forward"];
   uint64_t checked = 0, bad = 0;

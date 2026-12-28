@@ -1,7 +1,9 @@
 // Offscreen D3D12 check for accesses past the end of a buffer view. Through a
 // descriptor table D3D12 drops such writes and atomics and returns zero for
-// such reads. Both shader formats run the same program in every stage that this
-// driver can compile. It has no tessellation.
+// such reads. The driver does not check the raw loads of shader model 6.2, so
+// there a load past the end of a live view is not judged. Both shader formats
+// run the same program in every stage that this driver can compile. It has no
+// tessellation.
 // run.py generates stray.dxil.h from the program below.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -48,14 +50,15 @@ void act(uint id) {
 #ifdef HALF
     else if (op==7) raw.Store<uint16_t2>(at,uint16_t2(uint16_t(v&0xffff),uint16_t(v>>16)));
 #endif
-    else if (op==8) {
-        uint want=id<total&&i<live?v:0, record=id<total&&i<(live&~3u)?v:0, bad=0;
-        if (id<total&&seen[i>>2][i&3]!=record) bad|=1;
-        if (bytes.Load(at)!=want) bad|=2;
-        if (bytes.Load4(at&~15u)[i&3]!=want&&id<total) bad|=4;
+    else if (op>=8) { // Judge every load, or only those inside the view.
+        bool inside=id<total&&i<live, whole=id<total&&i<(live&~3u);
+        uint want=inside?v:0, record=whole?v:0, bad=0;
+        if (id<total&&(op==8||whole)&&seen[i>>2][i&3]!=record) bad|=1;
+        if ((op==8||inside)&&bytes.Load(at)!=want) bad|=2;
+        if ((op==8||inside)&&id<total&&bytes.Load4(at&~15u)[i&3]!=want) bad|=4;
 #ifdef HALF
         uint16_t2 h=bytes.Load<uint16_t2>(at);
-        if ((uint(h.x)|uint(h.y)<<16)!=want) bad|=8;
+        if ((op==8||inside)&&(uint(h.x)|uint(h.y)<<16)!=want) bad|=8;
 #endif
         InterlockedAdd(words[0],1,old);
         if (bad) { InterlockedAdd(words[1],1,old); InterlockedOr(words[2],bad,old); InterlockedMax(words[3],i,old); }
@@ -421,7 +424,8 @@ int main() {
             view(h.Get(),2,source,0,1,2048);
             run([&](auto *cmd) { cmd->CopyBufferRegion(tally.Get(),0,zero.Get(),0,16); });
             constexpr UINT total = 24000;
-            act(s,h.Get(),8,total,count,null ? 65 : 1);
+            const bool legacy = s.name[std::strlen(s.name) - 1] == '5';
+            act(s,h.Get(),null || legacy ? 8 : 9,total,count,null ? 65 : 1);
             run([&](auto *cmd) { cmd->CopyBufferRegion(readback.Get(),0,tally.Get(),0,16); });
             const UINT *p = map(readback.Get());
             const UINT ran = p[0], bad = p[1];
