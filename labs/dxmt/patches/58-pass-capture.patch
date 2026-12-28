@@ -1,0 +1,1105 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -24,11 +24,31 @@
+ #include <array>
+ #include "util_env.hpp"
+ #include "util_svector.hpp"
++#include "log/log.hpp"
++#include <atomic>
+ #include <cstdint>
+ #include <vector>
+ 
+ namespace dxmt {
+ 
++// Discards and aliasing barriers reach no Metal command, so the pass recorder
++// cannot see them. Count them here while it runs. Every 60 presents get a row.
++struct HintCounts {
++  std::atomic<uint64_t> presents{0}, discards{0}, aliases{0};
++
++  static HintCounts *active() {
++    static constinit HintCounts counts;
++    static const bool on = !env::getEnvVar("DXMT_LAB_PASSES").empty();
++    return on ? &counts : nullptr;
++  }
++  void present() {
++    const uint64_t n = presents.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n % 60) return;
++    Logger::info(str::format("LABHINTS presents=", n, " discards=", discards.load(std::memory_order_relaxed),
++                             " aliases=", aliases.load(std::memory_order_relaxed)));
++  }
++};
++
+ // Reuse only the most recent known buffer fence. A hash narrows
+ // membership checks, but only an exact match rejects an input. Running
+ // out of room or lacking an identity retains the ordinary wait.
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1547,6 +1547,11 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE ResourceBarrier(UINT Count, const D3D12_RESOURCE_BARRIER *barriers) {
++    if (auto *hints = HintCounts::active()) {
++      unsigned aliases = 0;
++      for (UINT i = 0; i < Count; ++i) aliases += barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
++      if (aliases) hints->aliases.fetch_add(aliases, std::memory_order_relaxed);
++    }
+     if (Count && allocator_ && TileEdges::track()) {
+       auto *prev = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+       // A non-render operation naturally separates the two streams.
+@@ -2008,6 +2013,7 @@ public:
+   };
+ 
+   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
++    if (auto *hints = HintCounts::active()) hints->discards.fetch_add(1, std::memory_order_relaxed);
+     // do nothing for now
+   };
+ 
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -971,6 +971,7 @@ public:
+   HRESULT
+   Present(Presenter *presenter, ID3D12Resource *backbuffer, const std::shared_ptr<FrameSignal> &signal, double after,
+           const PresentLead::Sample *sample) {
++    if (auto *hints = HintCounts::active()) hints->present();
+     using DirectCall = decltype(&MTLCommandBuffer_tryPresentDirectV1);
+     DirectCall try_direct = nullptr;
+     if (sample && sample->direct_requested) {
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -103,10 +103,12 @@ _NSAutoreleasePool_alloc_init(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static void p_begin(id<MTLCommandBuffer> cmd);
+ static NTSTATUS
+ _MTLCommandQueue_commandBuffer(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+   params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
++  p_begin((id<MTLCommandBuffer>)params->ret);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -585,8 +587,840 @@ static struct h_stamp h_stamp_get(uintptr_t cookie, uint64_t ticket) {
+   return (struct h_stamp){0};
+ }
+ // End submission stamps
++
++// Begin pass capture
++// Optional bounded recorder for complete frames. DXMT_LAB_PASSES names a new
++// local file and needs DXMT_LAB_HITCHES, which assigns the present ticket.
++// Numbers only: sizes, formats, counts, shader hashes and times.
++//
++// Every pass gets stage timestamps. A slow frame is known only after its GPU
++// and display times arrive, so the choice of frames is made afterwards and
++// never holds one back. Encoding threads fill fixed storage. One utility
++// worker resolves, selects and appends. Running out of storage skips the
++// recording of a frame and counts it. Nothing here waits.
++#include <fcntl.h>
++#include <sys/uio.h>
++#include <time.h>
++enum { P_FRAMES = 64, P_STORES = 16, P_ROWS = 1024, P_PSOS = 4096, P_BUFFERS = 128, P_COPIES = 256, P_PENDING = 256,
++       P_QUEUES = 8, P_TAGS = 1 << 16, P_LATE = 32, P_STUCK = 48 };
++enum { P_RENDER, P_COMPUTE, P_BLIT };
++enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
++       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024 };
++enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16 };
++enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
++
++// On-disk layout, little endian, no implicit padding. passes.py reads it.
++struct p_file {
++  char magic[8];
++  uint32_t version, head, buffer, row, pso, copy, every, slow_us, block, reserved;
++  uint64_t limit, opened, wall;             // opened and wall (Unix seconds) name the same moment
++};
++struct p_head {
++  uint32_t magic, bytes;
++  uint64_t ticket, begin, request, shown;
++  uint64_t first, last, busy, others;       // GPU union of the presenting queue, then of all other queues
++  uint64_t encode, commit, vertices, lost;  // CPU wall inside command buffers, last commit, totals, frames never written
++  uint32_t passes[3], draws, indirect, dispatches, instances;
++  uint32_t buffers, rows, psos, missed_rows, missed_psos, untimed, flags;
++  uint32_t copies, missed_copies, waits, early; // early waits were encoded before anyone promised the value
++};
++struct p_buffer { uint64_t begin, commit, start, end; uint32_t queue, status; };
++struct p_row {
++  uint8_t kind, queue, buffer, colors;
++  uint16_t width, height;
++  uint8_t samples, layers, flags, placed;   // placed: color slots whose texture lives in a heap
++  uint32_t load, store;                     // 2 and 3 bits a slot. Slots 0-7 color, 8 depth, 9 stencil
++  uint16_t formats[10];
++  uint32_t draws, indirect, switches, blended, depth_writes, instances;
++  uint64_t vertices;                        // vertices, compute threads or copied buffer bytes
++  uint32_t shaders, pipelines;              // order independent hash and count of distinct pipelines
++  uint64_t times[4];                        // vertex start, end, fragment start, end. Compute and blit use 2, 3
++};
++struct p_pso { uint16_t row, state; uint32_t shader, pipeline, draws, instances, vertices; };
++// Copies with a render target on either side. Format 0 is a buffer.
++struct p_copy { uint16_t row, width, height, source, target; uint8_t flags, level; uint32_t count; uint64_t pixels; };
++_Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && sizeof(struct p_buffer) == 40 &&
++               sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24, "Capture layout");
++
++// The counts live here, not in the frame. A pass can stay open on another
++// thread until its frame is given up and the slot serves a new one. It keeps
++// this store then, and such a store is never handed out again.
++struct p_store {
++  id<MTLCounterSampleBuffer> samples;
++  _Atomic(uint32_t) row_count, pso_count, copy_count;
++  // One more than the previous entry of the same pass, or 0. A pass is encoded
++  // by one thread, so that thread alone reads and writes its entries.
++  uint16_t prior_pso[P_PSOS], prior_copy[P_COPIES];
++  struct p_row rows[P_ROWS];
++  struct p_pso psos[P_PSOS];
++  struct p_copy copies[P_COPIES];
++};
++struct p_frame {
++  struct p_head head;
++  struct p_store *store;
++  uint32_t open, buffer_count, queue;
++  bool closed, answered;
++  struct p_buffer buffers[P_BUFFERS];
++};
++struct p_pending { uintptr_t cmd; struct p_frame *frame; uint32_t buffer, queue; };
++struct p_live {
++  uintptr_t cmd;
++  struct p_store *store;
++  uint32_t buffer, queue;
++  obj_handle_t encoder, pipeline;
++  struct p_row *row;
++  struct p_pso *pso;
++  uint32_t last_pso, last_copy, state;
++  bool depth;
++};
++// Handle to numbers. Written at creation. A reused address is overwritten.
++struct p_tag { _Atomic(uint64_t) key, a, b; };
++
++static struct { uint32_t every, slow_us, limit_mb, block; } p_rule = {7, 20000, 1024, 0};
++static const char *p_path;
++static bool p_ready;
++static os_unfair_lock p_lock = OS_UNFAIR_LOCK_INIT, p_tag_lock = OS_UNFAIR_LOCK_INIT;
++static struct p_frame *p_frames, *p_open;
++static struct p_store *p_free[P_STORES];
++static unsigned p_store_count, p_free_count, p_pending_count, p_queue_count;
++static struct p_pending p_pendings[P_PENDING];
++static struct { uintptr_t queue; bool polled; } p_queues[P_QUEUES];
++static struct p_tag *p_tags;
++static uint64_t p_tail, p_next, p_lost; // [tail, next) are allocated frames. The newest can still be open
++static bool p_draining, p_halted;
++static _Atomic(uint32_t) p_waits, p_early; // since the last present
++static _Thread_local struct p_live p_now;
++static dispatch_queue_t p_worker;
++
++static bool p_on(void) {
++  static dispatch_once_t once;
++  static bool enabled;
++  dispatch_once(&once, ^{
++    const char *path = getenv("DXMT_LAB_PASSES"), *rule = getenv("DXMT_LAB_PASSES_RULE");
++    if (!path || path[0] != '/') return;
++    unsigned v[4] = {p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block};
++    if (rule && (sscanf(rule, "%u,%u,%u,%u", v, v + 1, v + 2, v + 3) != 4 || !v[0] || v[0] > 100000 ||
++                 v[1] < 1000 || !v[2] || v[2] > 4096 || v[3] > 100000)) {
++      fprintf(stderr, "\nLABPASSES off reason=rule\n");
++      return;
++    }
++    if (!h_on()) {
++      fprintf(stderr, "\nLABPASSES off reason=hitches\n");
++      return;
++    }
++    p_rule.every = v[0]; p_rule.slow_us = v[1]; p_rule.limit_mb = v[2]; p_rule.block = v[3];
++    p_path = path;
++    enabled = true;
++  });
++  return enabled;
++}
++static uint64_t p_clock(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static uint64_t p_ns(double t) { return t > 0 && t < 1e9 ? (uint64_t)(t * 1e9 + .5) : 0; }
++
++static uint64_t p_mix(uint64_t h) {
++  h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
++  h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
++  return h ^ h >> 33;
++}
++static uint64_t p_hash(uint64_t h, const void *data, size_t size) {
++  const uint8_t *p = data;
++  for (; size >= 8; size -= 8, p += 8) {
++    uint64_t w;
++    memcpy(&w, p, 8);
++    h = (h ^ w) * 0x9e3779b97f4a7c15ull;
++    h ^= h >> 29;
++  }
++  uint64_t w = size;
++  memcpy(&w, p, size);
++  return p_mix(h ^ w);
++}
++static void p_set(obj_handle_t handle, uint64_t a, uint64_t b) {
++  if (!handle || !p_tags) return;
++  os_unfair_lock_lock(&p_tag_lock);
++  for (unsigned n = 0, i = p_mix(handle); n < 64; ++n, ++i) {
++    struct p_tag *t = &p_tags[i % P_TAGS];
++    const uint64_t key = atomic_load_explicit(&t->key, memory_order_relaxed);
++    if (key && key != handle) continue;
++    t->a = a;
++    t->b = b;
++    atomic_store_explicit(&t->key, handle, memory_order_release);
++    break;
++  }
++  os_unfair_lock_unlock(&p_tag_lock);
++}
++static struct p_tag *p_get(obj_handle_t handle) {
++  if (handle && p_tags)
++    for (unsigned n = 0, i = p_mix(handle); n < 64; ++n, ++i) {
++      struct p_tag *t = &p_tags[i % P_TAGS];
++      const uint64_t key = atomic_load_explicit(&t->key, memory_order_acquire);
++      if (key == handle) return t;
++      if (!key) break;
++    }
++  return NULL;
++}
++// Pipelines can be made before the first command buffer.
++static bool p_tagging(void) {
++  if (!p_on()) return false;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{ p_tags = calloc(P_TAGS, sizeof(*p_tags)); });
++  return p_tags != NULL;
++}
++// The value each event was last told to reach, by any queue or thread.
++static void p_signal(obj_handle_t event, uint64_t value) {
++  if (p_tagging()) p_set(event, value, 0);
++}
++static void p_wait(obj_handle_t event, uint64_t value) {
++  if (!p_tagging()) return;
++  const struct p_tag *t = p_get(event);
++  atomic_fetch_add_explicit(&p_waits, 1, memory_order_relaxed);
++  if (t && t->a < value) atomic_fetch_add_explicit(&p_early, 1, memory_order_relaxed);
++}
++static void p_library(obj_handle_t library, const void *data, size_t size, dispatch_data_t blob) {
++  __block uint64_t h = 0;
++  if (blob)
++    dispatch_data_apply(blob, ^bool(dispatch_data_t region, size_t offset, const void *bytes, size_t length) {
++      (void)region; (void)offset;
++      h = p_hash(h, bytes, length);
++      return true;
++    });
++  else h = p_hash(0, data, size);
++  p_set(library, h, h);
++}
++static void p_function(obj_handle_t function, obj_handle_t library, const char *name) {
++  const struct p_tag *l = p_get(library);
++  const uint64_t code = l ? l->a : 0;
++  uint64_t id = (uint32_t)p_hash(code, name, strlen(name));
++  // Pixel entry points already carry the digest used by earlier traces.
++  if (strlen(name) == 15 && !strncmp(name, "ps_main", 7)) id = strtoul(name + 7, NULL, 16);
++  p_set(function, id, code);
++}
++static void p_pipeline(obj_handle_t pso, const struct WMTColorAttachmentBlendInfo *colors, bool coverage,
++                       unsigned samples, unsigned depth, obj_handle_t vertex, obj_handle_t fragment) {
++  const struct p_tag *v = p_get(vertex), *f = p_get(fragment);
++  uint64_t h = p_mix((v ? v->b ^ v->a : 0) + 1) ^ (f ? f->b ^ f->a : 0);
++  uint32_t state = coverage ? 1u << 9 : 0;
++  for (unsigned i = 0; colors && i < 8; ++i) {
++    const struct WMTColorAttachmentBlendInfo *c = &colors[i];
++    if (!c->pixel_format) continue;
++    if (c->write_mask) state |= 1u << 8;
++    if (c->write_mask && c->blending_enabled) state |= 1u << i;
++    const uint32_t part[9] = {i, (uint32_t)c->pixel_format, c->write_mask, c->blending_enabled,
++                              c->blending_enabled ? (uint32_t)c->rgb_blend_operation << 8 | c->alpha_blend_operation : 0,
++                              c->blending_enabled ? c->src_rgb_blend_factor : 0, c->blending_enabled ? c->dst_rgb_blend_factor : 0,
++                              c->blending_enabled ? c->src_alpha_blend_factor : 0, c->blending_enabled ? c->dst_alpha_blend_factor : 0};
++    h = p_hash(h, part, sizeof(part));
++  }
++  const uint32_t tail[3] = {samples, depth, state};
++  h = p_hash(h, tail, sizeof(tail));
++  p_set(pso, (uint64_t)state << 32 | (uint32_t)(f ? f->a : 0), (uint32_t)h);
++}
++
++static void p_setup(id<MTLDevice> device) {
++  p_frames = calloc(P_FRAMES, sizeof(*p_frames));
++  id<MTLCounterSet> set = nil;
++  for (id<MTLCounterSet> s in device.counterSets)
++    if ([s.name isEqualToString:MTLCommonCounterSetTimestamp]) set = s;
++  if (p_tagging() && p_frames && set && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
++    MTLCounterSampleBufferDescriptor *d = [[MTLCounterSampleBufferDescriptor alloc] init];
++    d.counterSet = set;
++    d.sampleCount = 4 * P_ROWS;
++    d.storageMode = MTLStorageModeShared;
++    for (unsigned i = 0; i < P_STORES; ++i) {
++      struct p_store *s = malloc(sizeof(*s));
++      if (!s) break;
++      memset(s, 0, sizeof(*s)); // Touch the pages now, not while encoding.
++      if (!(s->samples = [device newCounterSampleBufferWithDescriptor:d error:nil])) { free(s); break; }
++      p_free[p_free_count++] = s;
++    }
++    [d release];
++  }
++  p_worker = dispatch_queue_create("dxmt.pass-capture",
++      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++  p_ready = (p_store_count = p_free_count) && p_worker; // The count is for the log. Only p_free_count changes later.
++  if (!p_ready) fprintf(stderr, "\nLABPASSES off reason=storage\n");
++}
++
++static void p_drain(void *);
++static bool p_complete(const struct p_frame *f) {
++  return f->closed && ((!f->open && f->answered) || p_next - p_tail > P_LATE + (f->open ? P_STUCK - P_LATE : 0));
++}
++static bool p_kick_locked(void) {
++  if (p_draining || p_tail == p_next || !p_complete(&p_frames[p_tail % P_FRAMES])) return false;
++  return p_draining = true;
++}
++static void p_post(bool kick) {
++  if (kick) dispatch_async_f(p_worker, NULL, p_drain);
++}
++static void p_open_locked(void) {
++  if (p_open || p_halted) return;
++  if (p_next - p_tail >= P_FRAMES) return;
++  struct p_frame *f = &p_frames[p_next % P_FRAMES];
++  f->head = (struct p_head){0};
++  f->open = f->buffer_count = f->queue = 0;
++  f->closed = f->answered = false;
++  f->store = NULL;
++  // Optional ABBA blocks measure the recorder against itself in place.
++  const uint64_t phase = p_rule.block ? p_next / p_rule.block % 4 : 0;
++  if (phase == 1 || phase == 2) f->head.flags = P_PAUSED;
++  else if (p_free_count) f->store = p_free[--p_free_count];
++  else f->head.flags = P_NO_STORE;
++  if (f->store) {
++    atomic_store_explicit(&f->store->row_count, 0, memory_order_relaxed);
++    atomic_store_explicit(&f->store->pso_count, 0, memory_order_relaxed);
++    atomic_store_explicit(&f->store->copy_count, 0, memory_order_relaxed);
++  }
++  ++p_next;
++  p_open = f;
++}
++
++static unsigned p_queue_locked(uintptr_t queue) {
++  unsigned q = 0;
++  while (q < p_queue_count && p_queues[q].queue != queue) ++q;
++  return q;
++}
++static void p_begin(id<MTLCommandBuffer> cmd) {
++  if (!p_on() || !cmd) return;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{ p_setup(cmd.device); });
++  if (!p_ready) return;
++  const uintptr_t queue = (uintptr_t)cmd.commandQueue;
++  const uint64_t now = p_clock();
++  p_now = (struct p_live){0};
++  os_unfair_lock_lock(&p_lock);
++  p_open_locked();
++  struct p_frame *f = p_open;
++  const unsigned q = p_queue_locked(queue);
++  if (q == p_queue_count && q < P_QUEUES) p_queues[p_queue_count++].queue = queue;
++  if (f && (q == P_QUEUES || p_pending_count == P_PENDING || f->buffer_count == P_BUFFERS)) {
++    f->head.flags |= P_OVERFLOW | P_NO_BUFFER;
++  } else if (f) {
++    const unsigned i = f->buffer_count++;
++    f->buffers[i] = (struct p_buffer){.begin = now, .queue = q};
++    if (!i) f->head.begin = now;
++    ++f->open;
++    p_pendings[p_pending_count++] = (struct p_pending){(uintptr_t)cmd, f, i, q};
++    p_now = (struct p_live){.cmd = (uintptr_t)cmd, .store = f->store, .buffer = i, .queue = q};
++  }
++  os_unfair_lock_unlock(&p_lock);
++}
++static struct p_pending *p_find_locked(uintptr_t cmd) {
++  for (unsigned i = p_pending_count; i--;)
++    if (p_pendings[i].cmd == cmd) return &p_pendings[i];
++  return NULL;
++}
++// Another command buffer may have been made on this thread in between.
++static bool p_resume(uintptr_t cmd) {
++  if (p_now.cmd == cmd) return p_now.store != NULL;
++  p_now = (struct p_live){.cmd = cmd};
++  os_unfair_lock_lock(&p_lock);
++  const struct p_pending *p = p_find_locked(cmd);
++  if (p) p_now = (struct p_live){.cmd = cmd, .store = p->frame->store, .buffer = p->buffer, .queue = p->queue};
++  os_unfair_lock_unlock(&p_lock);
++  return p_now.store != NULL;
++}
++static void p_done(id<MTLCommandBuffer> cmd, uint64_t status, bool polled) {
++  if (!p_on() || !p_ready || status < MTLCommandBufferStatusCompleted) return;
++  const bool good = status == MTLCommandBufferStatusCompleted;
++  const uint64_t start = good ? p_ns(cmd.GPUStartTime) : 0, end = good ? p_ns(cmd.GPUEndTime) : 0;
++  const uintptr_t queue = polled ? (uintptr_t)cmd.commandQueue : 0;
++  os_unfair_lock_lock(&p_lock);
++  for (unsigned q = 0; polled && q < p_queue_count; ++q)
++    if (p_queues[q].queue == queue) p_queues[q].polled = true;
++  struct p_pending *p = p_find_locked((uintptr_t)cmd);
++  if (p) {
++    struct p_buffer *b = &p->frame->buffers[p->buffer];
++    b->start = start;
++    b->end = end;
++    b->status = (uint32_t)status;
++    if (!good) p->frame->head.flags |= P_GPU_ERROR;
++    --p->frame->open;
++    *p = p_pendings[--p_pending_count];
++  }
++  const bool kick = p && p_kick_locked();
++  os_unfair_lock_unlock(&p_lock);
++  p_post(kick);
++}
++static void p_commit(id<MTLCommandBuffer> cmd) {
++  if (!p_on() || !p_ready) return;
++  const uint64_t now = p_clock();
++  bool ask = false;
++  os_unfair_lock_lock(&p_lock);
++  struct p_pending *p = p_find_locked((uintptr_t)cmd);
++  if (p) {
++    p->frame->buffers[p->buffer].commit = now;
++    ask = !p_queues[p->queue].polled;
++  }
++  os_unfair_lock_unlock(&p_lock);
++  // The renderer already reads the status of its own submissions in order.
++  // Other queues need a callback. Nobody waits for those buffers.
++  if (ask) [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) { p_done(done, done.status, false); }];
++  if (p_now.cmd == (uintptr_t)cmd) p_now = (struct p_live){0};
++}
++static void p_present(id<MTLCommandBuffer> cmd, uint64_t ticket) {
++  if (!p_on() || !p_ready) return;
++  const uint64_t now = p_clock();
++  const uintptr_t queue = (uintptr_t)cmd.commandQueue;
++  os_unfair_lock_lock(&p_lock);
++  const struct p_pending *p = p_find_locked((uintptr_t)cmd);
++  // A frame with too many command buffers still ends here.
++  if (p_open && (!p || p->frame == p_open)) {
++    p_open->head.ticket = ticket;
++    p_open->head.request = now;
++    p_open->head.waits = atomic_exchange_explicit(&p_waits, 0, memory_order_relaxed);
++    p_open->head.early = atomic_exchange_explicit(&p_early, 0, memory_order_relaxed);
++    p_open->queue = p ? p->queue : p_queue_locked(queue);
++    p_open->closed = true;
++    p_open = NULL;
++  } else {
++    ++p_lost;
++  }
++  p_open_locked();
++  const bool kick = p_kick_locked();
++  os_unfair_lock_unlock(&p_lock);
++  p_post(kick);
++}
++static void p_shown(uint64_t ticket, double shown) {
++  if (!p_on() || !p_ready) return;
++  os_unfair_lock_lock(&p_lock);
++  for (uint64_t i = p_tail; i < p_next; ++i) {
++    struct p_frame *f = &p_frames[i % P_FRAMES];
++    if (!f->closed || f->head.ticket != ticket) continue;
++    f->answered = true;
++    if (!(f->head.shown = p_ns(shown))) f->head.flags |= P_DROPPED;
++    break;
++  }
++  const bool kick = p_kick_locked();
++  os_unfair_lock_unlock(&p_lock);
++  p_post(kick);
++}
++// A second presenting layer or queue ends the ticket sequence.
++static void p_halt(void) {
++  if (!p_on() || !p_ready) return;
++  os_unfair_lock_lock(&p_lock);
++  p_halted = true;
++  os_unfair_lock_unlock(&p_lock);
++}
++
++static struct p_row *p_row(id<MTLCommandBuffer> cmd, unsigned kind, unsigned *sample) {
++  if (!p_on() || !p_ready || !p_resume((uintptr_t)cmd)) return NULL;
++  struct p_live *t = &p_now;
++  struct p_store *s = t->store;
++  t->row = NULL;
++  t->pso = NULL;
++  t->encoder = t->pipeline = 0;
++  t->depth = false;
++  t->last_pso = t->last_copy = t->state = 0;
++  const uint32_t i = atomic_fetch_add_explicit(&s->row_count, 1, memory_order_relaxed);
++  if (i >= P_ROWS) return NULL;
++  *sample = 4 * i;
++  t->row = &s->rows[i];
++  *t->row = (struct p_row){.kind = kind, .queue = t->queue, .buffer = t->buffer};
++  return t->row;
++}
++static bool p_placed(id<MTLTexture> t) {
++  for (id<MTLTexture> parent; (parent = t.parentTexture);) t = parent;
++  return t.heap != nil;
++}
++static void p_slot(struct p_row *r, unsigned slot, obj_handle_t texture, unsigned level, unsigned load, unsigned store) {
++  id<MTLTexture> t = (id<MTLTexture>)texture;
++  if (!t) return;
++  r->formats[slot] = (uint16_t)t.pixelFormat;
++  r->load |= (load & 3) << 2 * slot;
++  r->store |= (store & 7) << 3 * slot;
++  if (slot < 8) ++r->colors;
++  if (p_placed(t)) {
++    if (slot < 8) r->placed |= 1u << slot;
++    else r->flags |= P_ROW_DEPTH_PLACED;
++  }
++  if (r->samples) return;
++  r->samples = t.sampleCount;
++  const NSUInteger w = t.width >> level, h = t.height >> level;
++  r->width = w ? w : 1;
++  r->height = h ? h : 1;
++}
++static void p_render(id<MTLCommandBuffer> cmd, MTLRenderPassDescriptor *d, const struct WMTRenderPassInfo *info) {
++  unsigned s;
++  struct p_row *r = p_row(cmd, P_RENDER, &s);
++  if (!r) return;
++  for (unsigned i = 0; i < 8; ++i) {
++    p_slot(r, i, info->colors[i].texture, info->colors[i].level, info->colors[i].load_action, info->colors[i].store_action);
++    if (info->colors[i].resolve_texture) r->flags |= P_ROW_RESOLVE;
++  }
++  p_slot(r, 8, info->depth.texture, info->depth.level, info->depth.load_action, info->depth.store_action);
++  p_slot(r, 9, info->stencil.texture, info->stencil.level, info->stencil.load_action, info->stencil.store_action);
++  if (info->render_target_width) r->width = info->render_target_width;
++  if (info->render_target_height) r->height = info->render_target_height;
++  if (!r->samples) r->samples = info->default_raster_sample_count;
++  r->layers = info->render_target_array_length;
++  if (info->visibility_buffer) r->flags |= P_ROW_VISIBILITY;
++  if (info->tile_width) r->flags |= P_ROW_SMALL_TILES;
++  MTLRenderPassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
++  a.sampleBuffer = p_now.store->samples;
++  a.startOfVertexSampleIndex = s;
++  a.endOfVertexSampleIndex = s + 1;
++  a.startOfFragmentSampleIndex = s + 2;
++  a.endOfFragmentSampleIndex = s + 3;
++}
++// Same encoders as the plain calls, plus two timestamps. NULL falls back.
++static id<MTLComputeCommandEncoder> p_compute(id<MTLCommandBuffer> cmd, bool concurrent) {
++  unsigned s;
++  struct p_row *r = p_row(cmd, P_COMPUTE, &s);
++  if (!r) return nil;
++  if (concurrent) r->flags |= P_ROW_CONCURRENT;
++  MTLComputePassDescriptor *d = [[MTLComputePassDescriptor alloc] init];
++  d.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
++  MTLComputePassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
++  a.sampleBuffer = p_now.store->samples;
++  a.startOfEncoderSampleIndex = s + 2;
++  a.endOfEncoderSampleIndex = s + 3;
++  id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoderWithDescriptor:d];
++  [d release];
++  return encoder;
++}
++static id<MTLBlitCommandEncoder> p_blit(id<MTLCommandBuffer> cmd) {
++  unsigned s;
++  if (!p_row(cmd, P_BLIT, &s)) return nil;
++  MTLBlitPassDescriptor *d = [[MTLBlitPassDescriptor alloc] init];
++  MTLBlitPassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
++  a.sampleBuffer = p_now.store->samples;
++  a.startOfEncoderSampleIndex = s + 2;
++  a.endOfEncoderSampleIndex = s + 3;
++  id<MTLBlitCommandEncoder> encoder = [cmd blitCommandEncoderWithDescriptor:d];
++  [d release];
++  return encoder;
++}
++static void p_bind(obj_handle_t encoder) {
++  if (p_on() && p_now.row) p_now.encoder = encoder;
++}
++
++static void p_use(struct p_live *t, obj_handle_t handle) {
++  if (handle == t->pipeline) return;
++  t->pipeline = handle;
++  ++t->row->switches;
++  t->pso = NULL;
++  const struct p_tag *tag = p_get(handle);
++  const uint32_t shader = tag ? (uint32_t)tag->a : 0, pipeline = tag ? (uint32_t)tag->b : 0;
++  t->state = tag ? (uint32_t)(tag->a >> 32) : 0;
++  struct p_store *s = t->store;
++  for (uint32_t n = t->last_pso; n; n = s->prior_pso[n - 1]) {
++    struct p_pso *p = &s->psos[n - 1];
++    if (p->pipeline == pipeline && p->shader == shader) { t->pso = p; return; }
++  }
++  ++t->row->pipelines;
++  t->row->shaders += (uint32_t)p_mix(shader + 1ull);
++  const uint32_t i = atomic_fetch_add_explicit(&s->pso_count, 1, memory_order_relaxed);
++  if (i >= P_PSOS) return;
++  s->prior_pso[i] = t->last_pso;
++  t->last_pso = i + 1;
++  t->pso = &s->psos[i];
++  *t->pso = (struct p_pso){.row = t->row - s->rows, .state = t->state, .shader = shader, .pipeline = pipeline};
++}
++static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsigned indirect) {
++  struct p_row *r = t->row;
++  r->draws += indirect ? indirect : 1;
++  r->indirect += indirect;
++  r->instances += instances;
++  r->vertices += vertices;
++  if (t->state & 0xff) r->blended += indirect ? indirect : 1;
++  if (t->depth) r->depth_writes += indirect ? indirect : 1;
++  if (!t->pso) return;
++  t->pso->draws += indirect ? indirect : 1;
++  t->pso->instances += instances;
++  const uint64_t v = t->pso->vertices + vertices;
++  t->pso->vertices = v < UINT32_MAX ? v : UINT32_MAX;
++}
++// A second walk over the same commands keeps the encoding loop untouched.
++static void p_walk_render(obj_handle_t encoder, const struct wmtcmd_base *next) {
++  struct p_live *t = &p_now;
++  if (!p_on() || !t->row || t->encoder != encoder) return;
++#define P_CASE(name, type) case name: { const struct type *c = (const struct type *)next;
++  for (; next; next = next->next.ptr) {
++    switch ((enum WMTRenderCommandType)next->type) {
++    default: break;
++    P_CASE(WMTRenderCommandSetPSO, wmtcmd_render_setpso) p_use(t, c->pso); break; }
++    P_CASE(WMTRenderCommandSetDSSO, wmtcmd_render_setdsso)
++      const struct p_tag *d = p_get(c->dsso); t->depth = d && d->a; break; }
++    P_CASE(WMTRenderCommandSetDepthStencilState, wmtcmd_render_setdepthstencilstate)
++      const struct p_tag *d = p_get(c->depth_stencil_state); t->depth = d && d->a; break; }
++    P_CASE(WMTRenderCommandDraw, wmtcmd_render_draw)
++      p_draw(t, c->vertex_count * c->instance_count, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDrawIndexed, wmtcmd_render_draw_indexed)
++      p_draw(t, c->index_count * c->instance_count, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDXMTGeometryDraw, wmtcmd_render_dxmt_geometry_draw)
++      p_draw(t, (uint64_t)c->warp_count * c->vertex_per_warp * c->instance_count, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDXMTGeometryDrawIndexed, wmtcmd_render_dxmt_geometry_draw_indexed)
++      p_draw(t, (uint64_t)c->warp_count * c->vertex_per_warp * c->instance_count, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDXMTTessellationMeshDraw, wmtcmd_render_dxmt_tessellation_mesh_draw)
++      p_draw(t, 0, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDXMTTessellationMeshDrawIndexed, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed)
++      p_draw(t, 0, c->instance_count, 0); break; }
++    case WMTRenderCommandDrawMeshThreadgroups: p_draw(t, 0, 0, 0); break;
++    // Counts live in GPU memory. Never read them back here.
++    case WMTRenderCommandDrawIndirect:
++    case WMTRenderCommandDrawIndexedIndirect:
++    case WMTRenderCommandDrawMeshThreadgroupsIndirect:
++    case WMTRenderCommandDXMTGeometryDrawIndirect:
++    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
++    case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
++    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: p_draw(t, 0, 0, 1); break;
++    P_CASE(WMTRenderCommandExecuteCommandsInBuffer, wmtcmd_render_executecommands)
++      if (c->length) p_draw(t, 0, 0, c->length); break; }
++    }
++  }
++}
++static void p_walk_compute(obj_handle_t encoder, const struct wmtcmd_base *next) {
++  struct p_live *t = &p_now;
++  if (!p_on() || !t->row || t->encoder != encoder) return;
++  uint64_t group = 0;
++  for (; next; next = next->next.ptr) {
++    switch ((enum WMTComputeCommandType)next->type) {
++    default: break;
++    P_CASE(WMTComputeCommandSetPSO, wmtcmd_compute_setpso)
++      p_use(t, c->pso);
++      group = c->threadgroup_size.width * c->threadgroup_size.height * c->threadgroup_size.depth; break; }
++    P_CASE(WMTComputeCommandDispatch, wmtcmd_compute_dispatch)
++      p_draw(t, c->size.width * c->size.height * c->size.depth * group, 0, 0); break; }
++    P_CASE(WMTComputeCommandDispatchThreads, wmtcmd_compute_dispatch)
++      p_draw(t, c->size.width * c->size.height * c->size.depth, 0, 0); break; }
++    case WMTComputeCommandDispatchIndirect: p_draw(t, 0, 0, 1); break;
++    P_CASE(WMTComputeCommandExecuteCommandsInBuffer, wmtcmd_compute_executecommands)
++      if (c->length) p_draw(t, 0, 0, c->length); break; }
++    }
++  }
++}
++// Size 0 stands for the whole texture. Streamed textures are not targets.
++static void p_copy(struct p_live *t, obj_handle_t source, unsigned from, obj_handle_t target, unsigned to,
++                   uint64_t width, uint64_t height, uint64_t depth) {
++  const id<MTLTexture> side[2] = {(id<MTLTexture>)source, (id<MTLTexture>)target};
++  struct p_copy c = {.level = target ? to : from, .flags = P_COPY_WHOLE, .count = 1};
++  for (unsigned i = 0; i < 2; ++i)
++    if (side[i] && side[i].usage & MTLTextureUsageRenderTarget) c.flags |= P_COPY_SOURCE << i;
++  if (!(c.flags & (P_COPY_SOURCE | P_COPY_TARGET))) return;
++  if (!width) {
++    width = side[0].width;
++    height = side[0].height;
++    depth = side[0].depth * side[0].arrayLength;
++  }
++  for (unsigned i = 0; i < 2; ++i) {
++    if (!(c.flags & P_COPY_SOURCE << i)) continue;
++    const unsigned level = i ? to : from;
++    if (width < side[i].width >> level || height < side[i].height >> level) c.flags &= ~P_COPY_WHOLE;
++    if (p_placed(side[i])) c.flags |= P_COPY_SOURCE_PLACED << i;
++  }
++  struct p_store *s = t->store;
++  c.row = t->row - s->rows;
++  c.width = width;
++  c.height = height;
++  c.source = side[0] ? side[0].pixelFormat : 0;
++  c.target = side[1] ? side[1].pixelFormat : 0;
++  c.pixels = width * height * depth;
++  for (uint32_t n = t->last_copy; n; n = s->prior_copy[n - 1]) {
++    struct p_copy *p = &s->copies[n - 1];
++    if (memcmp(p, &c, offsetof(struct p_copy, count))) continue;
++    ++p->count;
++    p->pixels += c.pixels;
++    return;
++  }
++  const uint32_t i = atomic_fetch_add_explicit(&s->copy_count, 1, memory_order_relaxed);
++  if (i >= P_COPIES) return;
++  s->prior_copy[i] = t->last_copy;
++  t->last_copy = i + 1;
++  s->copies[i] = c;
++}
++static void p_walk_blit(obj_handle_t encoder, const struct wmtcmd_base *next) {
++  struct p_live *t = &p_now;
++  if (!p_on() || !t->row || t->encoder != encoder) return;
++  for (; next; next = next->next.ptr) {
++    switch ((enum WMTBlitCommandType)next->type) {
++    case WMTBlitCommandNop:
++    case WMTBlitCommandWaitForFence:
++    case WMTBlitCommandUpdateFence: break;
++    P_CASE(WMTBlitCommandCopyFromBufferToBuffer, wmtcmd_blit_copy_from_buffer_to_buffer)
++      ++t->row->draws; t->row->vertices += c->copy_length; break; }
++    P_CASE(WMTBlitCommandCopyFromBufferToTexture, wmtcmd_blit_copy_from_buffer_to_texture)
++      ++t->row->draws; p_copy(t, 0, 0, c->dst, c->level, c->size.width, c->size.height, c->size.depth); break; }
++    P_CASE(WMTBlitCommandCopyFromBufferToTextureWithBlitOption, wmtcmd_blit_copy_from_buffer_to_texture_withblitoption)
++      ++t->row->draws; p_copy(t, 0, 0, c->dst, c->level, c->size.width, c->size.height, c->size.depth); break; }
++    P_CASE(WMTBlitCommandCopyFromTextureToBuffer, wmtcmd_blit_copy_from_texture_to_buffer)
++      ++t->row->draws; p_copy(t, c->src, c->level, 0, 0, c->size.width, c->size.height, c->size.depth); break; }
++    P_CASE(WMTBlitCommandCopyFromTextureToBufferWithBlitOption, wmtcmd_blit_copy_from_texture_to_buffer_withblitoption)
++      ++t->row->draws; p_copy(t, c->src, c->level, 0, 0, c->size.width, c->size.height, c->size.depth); break; }
++    P_CASE(WMTBlitCommandCopyFromTextureToTexture, wmtcmd_blit_copy_from_texture_to_texture)
++      ++t->row->draws; p_copy(t, c->src, c->src_level, c->dst, c->dst_level, c->src_size.width, c->src_size.height,
++                              c->src_size.depth); break; }
++    P_CASE(WMTBlitCommandCopyTexture, wmtcmd_blit_copy_texture)
++      ++t->row->draws; p_copy(t, c->src, 0, c->dst, 0, 0, 0, 0); break; }
++    default: ++t->row->draws; break;
++    }
++  }
++}
++#undef P_CASE
++
++// Worker only from here on.
++static int p_fd = -1;
++static uint64_t p_written, p_prior_shown, p_prior_request;
++static bool p_failed;
++// The interval log has no limit of its own. Return it to sparse rows.
++static void p_quiet(void) {
++  os_unfair_lock_lock(&h_lock);
++  h_all_rows = false;
++  os_unfair_lock_unlock(&h_lock);
++}
++static bool p_append(const struct iovec *v, int count) {
++  if (p_failed) {
++    p_quiet();
++    return false;
++  }
++  if (p_fd < 0) {
++    // The launcher may hand over to a second process with the same settings.
++    char name[1024];
++    for (unsigned i = 0; p_fd < 0 && i < 10; ++i) {
++      const int n = i ? snprintf(name, sizeof(name), "%s.%u", p_path, i) : snprintf(name, sizeof(name), "%s", p_path);
++      if (n <= 0 || n >= (int)sizeof(name)) break;
++      p_fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
++      if (p_fd < 0 && errno != EEXIST) break;
++    }
++    struct p_file file = {.magic = {'L', 'A', 'B', 'P', 'A', 'S', 'S', '2'}, .version = 1,
++                          .head = sizeof(struct p_head), .buffer = sizeof(struct p_buffer), .row = sizeof(struct p_row),
++                          .pso = sizeof(struct p_pso), .copy = sizeof(struct p_copy), .every = p_rule.every, .slow_us = p_rule.slow_us,
++                          .block = p_rule.block, .limit = (uint64_t)p_rule.limit_mb << 20, .opened = p_clock(),
++                          .wall = (uint64_t)time(NULL)};
++    if (p_fd < 0 || write(p_fd, &file, sizeof(file)) != sizeof(file)) {
++      p_failed = true;
++      fprintf(stderr, "\nLABPASSES off reason=file\n");
++      return false;
++    }
++    p_written = sizeof(file);
++    fprintf(stderr, "\nLABPASSES on every=%u slowUs=%u limitMB=%u block=%u stores=%u\n",
++            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count);
++  }
++  size_t size = 0;
++  for (int i = 0; i < count; ++i) size += v[i].iov_len;
++  if (writev(p_fd, v, count) != (ssize_t)size) {
++    p_failed = true; // The reader stops at an incomplete frame.
++    fprintf(stderr, "\nLABPASSES stopped reason=write\n");
++    return false;
++  }
++  p_written += size;
++  return true;
++}
++static bool p_write(struct p_frame *f, uint64_t lost) {
++  static struct WMTTimeRange main_[P_BUFFERS], rest[P_BUFFERS];
++  struct p_head *h = &f->head;
++  struct p_store *s = f->store;
++  unsigned mains = 0, rests = 0;
++  for (unsigned i = 0; i < f->buffer_count; ++i) {
++    const struct p_buffer *b = &f->buffers[i];
++    const bool own = b->queue == f->queue;
++    if (own && b->commit > b->begin) h->encode += b->commit - b->begin;
++    if (own && b->commit > h->commit) h->commit = b->commit;
++    if (own && b->end > h->last) h->last = b->end; // the presenting buffer may be empty
++    if (b->end <= b->start || !b->start) continue;
++    if (own && (!h->first || b->start < h->first)) h->first = b->start;
++    wmt_add_time(own ? main_ : rest, own ? &mains : &rests, P_BUFFERS, b->start, b->end, own ? &h->busy : &h->others);
++  }
++  const uint32_t made = s ? atomic_load_explicit(&s->row_count, memory_order_acquire) : 0,
++                 psos = s ? atomic_load(&s->pso_count) : 0, copies = s ? atomic_load(&s->copy_count) : 0;
++  const uint32_t rows = made < P_ROWS ? made : P_ROWS;
++  h->missed_rows = made - rows;
++  h->missed_psos = psos > P_PSOS ? psos - P_PSOS : 0;
++  h->missed_copies = copies > P_COPIES ? copies - P_COPIES : 0;
++  if (h->missed_rows || h->missed_psos || h->missed_copies) h->flags |= P_OVERFLOW;
++  for (unsigned i = 0; i < rows; ++i) {
++    const struct p_row *r = &s->rows[i];
++    ++h->passes[r->kind];
++    if (r->kind == P_COMPUTE) h->dispatches += r->draws;
++    if (r->kind != P_RENDER) continue;
++    h->draws += r->draws;
++    h->indirect += r->indirect;
++    h->instances += r->instances;
++    h->vertices += r->vertices;
++  }
++  const uint64_t slow = p_rule.slow_us * 1000ull;
++  if (h->busy >= slow || (p_prior_shown && h->shown > p_prior_shown && h->shown - p_prior_shown >= slow) ||
++      (p_prior_request && h->request - p_prior_request >= slow)) h->flags |= P_SLOW;
++  p_prior_request = h->request;
++  if (h->shown) p_prior_shown = h->shown;
++  const uint64_t limit = (uint64_t)p_rule.limit_mb << 20;
++  bool keep = rows && (h->flags & P_SLOW || h->ticket % p_rule.every == 0);
++  if (keep && p_written >= limit) {
++    keep = false;
++    h->flags |= P_LIMIT;
++  }
++  // Frame headers continue for a while after the detail budget is gone.
++  if (p_written >= limit + (32u << 20)) {
++    p_quiet();
++    return false;
++  }
++  if (keep) {
++    // Stale samples from an earlier frame precede this frame's submissions.
++    NSData *data = [s->samples resolveCounterRange:NSMakeRange(0, 4 * rows)];
++    const MTLCounterResultTimestamp *t = data.length == 4 * rows * sizeof(*t) ? data.bytes : NULL;
++    for (unsigned i = 0; i < rows; ++i) {
++      struct p_row *r = &s->rows[i];
++      const struct p_buffer *b = &f->buffers[r->buffer];
++      bool good = t != NULL;
++      for (unsigned k = r->kind == P_RENDER ? 0 : 2; t && k < 4; ++k) {
++        const uint64_t v = t[4 * i + k].timestamp;
++        if (v == MTLCounterErrorValue || v < b->begin || v > b->end + 1000000) { good = false; continue; }
++        r->times[k] = v;
++      }
++      if (!good) ++h->untimed;
++    }
++    h->flags |= P_KEPT;
++    h->buffers = f->buffer_count;
++    h->rows = rows;
++    h->psos = psos - h->missed_psos;
++    h->copies = copies - h->missed_copies;
++  }
++  h->magic = 0x46534150; // PASF
++  h->lost = lost;
++  const struct iovec v[5] = {{h, sizeof(*h)}, {f->buffers, h->buffers * sizeof(struct p_buffer)},
++                             {keep ? s->rows : NULL, h->rows * sizeof(struct p_row)},
++                             {keep ? s->psos : NULL, h->psos * sizeof(struct p_pso)},
++                             {keep ? s->copies : NULL, h->copies * sizeof(struct p_copy)}};
++  h->bytes = (uint32_t)(v[0].iov_len + v[1].iov_len + v[2].iov_len + v[3].iov_len + v[4].iov_len);
++  return p_append(v, keep ? 5 : 1);
++}
++static void p_drain(void *unused) {
++  (void)unused;
++  for (unsigned n = 0; n < P_FRAMES; ++n) {
++    os_unfair_lock_lock(&p_lock);
++    struct p_frame *f = &p_frames[p_tail % P_FRAMES];
++    if (p_tail == p_next || !p_complete(f)) {
++      p_draining = false;
++      os_unfair_lock_unlock(&p_lock);
++      return;
++    }
++    if (!f->answered) f->head.flags |= P_NO_DISPLAY;
++    const bool stuck = f->open;
++    if (stuck) {
++      f->head.flags |= P_UNFINISHED;
++      for (unsigned i = p_pending_count; i--;)
++        if (p_pendings[i].frame == f) p_pendings[i] = p_pendings[--p_pending_count];
++      f->open = 0;
++    }
++    const uint64_t lost = p_lost;
++    os_unfair_lock_unlock(&p_lock);
++    bool written;
++    @autoreleasepool { written = p_write(f, lost); }
++    os_unfair_lock_lock(&p_lock);
++    p_lost += !written;
++    // A command buffer that never finished can still write to its storage.
++    if (f->store && !stuck) p_free[p_free_count++] = f->store;
++    f->store = NULL;
++    f->closed = false;
++    ++p_tail;
++    p_open_locked();
++    os_unfair_lock_unlock(&p_lock);
++  }
++  p_post(true); // Yield, then continue.
++}
++// End pass capture
++
+ static char h_layer_key, h_queue_key, h_buffer_key;
+ static void h_commit(id<MTLCommandBuffer> cmd) {
++  p_commit(cmd);
+   if (!h_stamp_active() || !objc_getAssociatedObject(cmd.commandQueue, &h_queue_key)) {
+     [cmd commit];
+     return;
+@@ -620,9 +1454,14 @@ static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
+   }
+   os_unfair_lock_unlock(&h_lock);
+   if (warn) fprintf(stderr,"\nLABHITCH ambiguous=1\n");
++  if (warn) p_halt();
+   if (!i) return;
++  p_present(cmd, i);
+   objc_setAssociatedObject(cmd,&h_buffer_key,@(i),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+-  [drawable addPresentedHandler:^(id<MTLDrawable> result) { h_shown(i,result.presentedTime); }];
++  [drawable addPresentedHandler:^(id<MTLDrawable> result) {
++    h_shown(i,result.presentedTime);
++    p_shown(i,result.presentedTime);
++  }];
+ }
+ static void h_status(id<MTLCommandBuffer> cmd, uint64_t status) {
+   if (status < MTLCommandBufferStatusCompleted || !h_on() ||
+@@ -639,6 +1478,7 @@ _MTLCommandBuffer_status(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+   params->ret = [(id<MTLCommandBuffer>)params->handle status];
+   h_status((id<MTLCommandBuffer>)params->handle, params->ret);
++  p_done((id<MTLCommandBuffer>)params->handle, params->ret, true);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -646,6 +1486,7 @@ static NTSTATUS
+ _MTLDevice_newSharedEvent(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+   params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newSharedEvent];
++  p_signal(params->ret, 0);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -660,6 +1501,7 @@ static NTSTATUS
+ _MTLCommandBuffer_encodeSignalEvent(void *obj) {
+   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
+   [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
++  p_signal(params->arg0, params->arg1);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -753,6 +1595,7 @@ _MTLDevice_newDepthStencilState(void *obj) {
+   }
+ 
+   params->ret = (obj_handle_t)[device newDepthStencilStateWithDescriptor:desc];
++  if (p_tagging()) p_set(params->ret, info->depth_write_enabled, 0);
+   [desc release];
+   return STATUS_SUCCESS;
+ }
+@@ -864,6 +1707,7 @@ _MTLDevice_newLibrary(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   NSError *err = NULL;
+   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
++  if (p_tagging()) p_library(params->ret_library, NULL, 0, (dispatch_data_t)params->data);
+   params->ret_error = (obj_handle_t)[err retain];
+   return STATUS_SUCCESS;
+ }
+@@ -875,6 +1719,7 @@ _MTLLibrary_newFunction(void *obj) {
+   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+   params->ret = (obj_handle_t)[library newFunctionWithName:name];
++  if (p_tagging()) p_function(params->ret, params->handle, (const char *)params->arg);
+   [name release];
+   return STATUS_SUCCESS;
+ }
+@@ -915,6 +1760,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+   params->ret_pso =
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
++  if (p_tagging()) p_pipeline(params->ret_pso, NULL, false, 0, 0, 0, info->compute_function);
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+@@ -927,15 +1773,21 @@ _MTLDevice_newComputePipelineState(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
++  id<MTLBlitCommandEncoder> timed = p_on() ? p_blit(cmdbuf) : nil;
++  params->ret = (obj_handle_t)(timed ?: [cmdbuf blitCommandEncoder]);
++  p_bind(params->ret);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
+-      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
++  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
++  id<MTLComputeCommandEncoder> timed = p_on() ? p_compute(cmdbuf, params->arg) : nil;
++  params->ret = (obj_handle_t)(timed ?: [cmdbuf
++      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial]);
++  p_bind(params->ret);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1026,7 +1878,9 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+     descriptor.tileHeight = info->tile_height;
+   }
+ 
++  if (p_on()) p_render((id<MTLCommandBuffer>)params->handle, descriptor, info);
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
++  p_bind(params->ret);
+ 
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -1135,6 +1989,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                               options:options
+                                                                                            reflection:nil
+                                                                                                 error:&err];
++  if (p_tagging())
++    p_pipeline(params->ret_pso, info->colors, info->alpha_to_coverage_enabled, info->raster_sample_count,
++               info->depth_pixel_format, info->vertex_function, info->fragment_function);
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -1207,6 +2064,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+                                                                                                   options:options
+                                                                                                reflection:nil
+                                                                                                     error:&err];
++  if (p_tagging())
++    p_pipeline(params->ret_pso, info->colors, info->alpha_to_coverage_enabled, info->raster_sample_count,
++               info->depth_pixel_format, info->mesh_function, info->fragment_function);
+   params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+@@ -1352,6 +2212,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+ 
+     next = next->next.ptr;
+   }
++  p_walk_blit(params->encoder, params->cmd_head.ptr);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1443,6 +2304,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+ 
+     next = next->next.ptr;
+   }
++  p_walk_compute(params->encoder, params->cmd_head.ptr);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1795,6 +2657,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     }
+     next = next->next.ptr;
+   }
++  p_walk_render(params->encoder, params->cmd_head.ptr);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3152,6 +4015,7 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
+     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
+ 
+   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
++  if (p_tagging()) p_function(params->ret, params->library, (const char *)params->name.ptr);
+   params->ret_error = (obj_handle_t)[err retain];
+   [name release];
+   [values release];
+@@ -3227,6 +4091,7 @@ static NTSTATUS
+ _MTLCommandBuffer_encodeWaitForEvent(void *obj) {
+   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
+   [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
++  p_wait(params->arg0, params->arg1);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3234,6 +4099,7 @@ static NTSTATUS
+ _MTLSharedEvent_signalValue(void *obj) {
+   struct unixcall_generic_obj_uint64_noret *params = obj;
+   [(id<MTLSharedEvent>)params->handle setSignaledValue:params->arg];
++  p_signal(params->handle, params->arg);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3877,6 +4743,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+   MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
+   options.languageVersion = MTLLanguageVersion3_1;
+   params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
++  if (p_tagging()) p_library(params->ret_library, params->source.ptr, params->length, nil);
+   params->ret_error = (obj_handle_t)[err retain];
+   [source release];
+   [options release];

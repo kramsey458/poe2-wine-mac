@@ -62,6 +62,29 @@ python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURC
 
 To try translating new stages concurrently, pass `--shaders parallel`. To reuse exact matches and try pairing eligible misses, choose `--shaders reuse-parallel`. These options can make an already parallel workload slower. The default is `--shaders off`. Only the selected game receives the requested flags. Preparation and the three required build probes keep their existing defaults. [Run the optional tests](RUN.md#graphics-pipeline-reuse).
 
+## Early frame handoff
+
+If companion tools or other windows sit above the game, try `--early-handoff` with **check** and **play**. It works on both display modes and with any timing choice. Pair it with `--timing responsive` on grid 76 to limit how far the CPU gets ahead. Omit the flag to return to normal. [Why this matters under Rosetta](README.md#early-frame-handoff).
+
+## Stages kept between launches
+
+For a source build that includes patch 59, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
+
+After the second session exits normally, find the last `LABSTORE verify` line in the local log. Use `reuse` only if `hits` is close to `lookups`, `checked` is close to `hits`, and `mismatches` is 0. A few checks alone prove little, because shaders repeat within one session. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
+
+A mismatch removes the wrong entry and turns the store off for that renderer build. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
+
+Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translation would come from the store, so the comparison would prove nothing.
+
+| Count | Meaning |
+| --- | --- |
+| `lookups`, `hits` | Stages requested, and those found in the store |
+| `stored`, `unwritten` | New entries, and entries that could not be saved |
+| `checked`, `mismatches` | Stored stages that matched a fresh conversion, and those that did not |
+| `bad` | Damaged entries that were removed and converted again |
+
+Outside this launcher, set `DXMT_LAB_STAGE_STORE` to `verify` or `reuse` on the DX12 process. `DXMT_LAB_STAGE_STORE_PATH` selects an absolute folder that only your account can write to. `DXMT_LAB_STAGE_STORE_MB` sets the size limit from 16 to 4096.
+
 ## Optional file read experiment
 
 With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).
@@ -110,6 +133,10 @@ Since 0.24.0 the optional `LABFEED` line and its immediately following display r
 The split covers only the observed queue. It cannot establish that the GPU was idle. The recorder uses 64 fixed slots and drops the split on overflow or out-of-order reads. Missing, discarded or incomplete frames can still have a basic interval without this split. JSON reports the total inside calls as `inside` plus `tail` because an earlier call may have returned after its GPU work ended.
 
 With `--lag-change`, a positive change means the picture waited longer after GPU completion than the previous visible frame did. Both endpoints come from the same interval, even when the log skips ordinary frames. The reader omits this comparison when it cannot trust the sequence. Physical input delay requires a separate measurement.
+
+## Which passes grow in combat
+
+Add `--passes` to one `play` command to record every frame interval and a sample of GPU pass costs in the profile's `Logs` folder. It lasts for that launch only. [Record freezes and what a fight costs](Capture.md) explains the report.
 
 ## Offline checks
 

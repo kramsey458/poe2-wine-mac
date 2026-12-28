@@ -2,9 +2,11 @@
 """Offline synthetic lifecycle checks. No real app, driver, game, display or subprocess."""
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -102,6 +104,40 @@ class Recipe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, ready_batches=1)
 
+    def test_early_handoff_is_opt_in_and_game_only(self):
+        key = "CA_DISABLE_PRESENT_ON_FINISH"
+        with patch.dict(os.environ, {key: "1"}):  # An inherited value must not turn it on.
+            for grid in (False, True):
+                for timing in ("standard", "responsive", "smooth") if grid else ("standard",):
+                    base = play.environment(Path("trial"), "tester", grid, game=True, timing=timing)
+                    self.assertNotIn(key, base)
+                    trial = play.environment(Path("trial"), "tester", grid, game=True, timing=timing,
+                                             early_handoff=True)
+                    self.assertEqual(trial.pop(key), "1")
+                    self.assertEqual(trial, base)
+                self.assertNotIn(key, play.environment(Path("trial"), "tester", grid))
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, early_handoff=True)
+                with self.assertRaises(ValueError):
+                    play.environment(Path("trial"), "tester", grid, game=True, early_handoff="1")
+
+    def test_recorded_options_hold_switches_only(self):
+        path = Path("/Users/tester/secret/Logs/Passes-1.bin")
+        make = lambda **kw: play.options(play.environment(Path("/Users/tester/secret"), "tester", True, game=True, passes=path, **kw))
+        plain, trial = make().split(), make(early_handoff=True).split()
+        self.assertEqual(set(trial) - set(plain), {"CA_DISABLE_PRESENT_ON_FINISH=1"})
+        self.assertLess(set(plain), set(trial))
+        for item in ("DXMT_LAB_BUFFER_GROUPS=1", "DXMT_LAB_HITCHES=all", "POE_WINE_PIXEL_GRID=76/47"):
+            self.assertIn(item, plain)
+        self.assertNotRegex(" ".join(trial), "tester|secret|DXMT_LAB_PASSES")
+        modes = [("standard", "responsive", "smooth"), play.SHADERS, play.FILTERS, play.TEXTURES]
+        for timing, shaders, image, textures in itertools.product(*modes):  # No menu choice may block a recording.
+            line = make(timing=timing, shaders=shaders, image_filter=image, textures=textures, read_tickets=True, ready_batches=True)
+            self.assertRegex(line, r"^[\w./= -]+$")  # What passes.py accepts.
+        for value in ("a b", "a\nLABRUN", "/Users/tester/a/long/path", ""):
+            with self.assertRaises(ValueError):
+                play.options({"DXMT_LAB_X": value})
+
     def test_hitches_are_opt_in_and_game_only(self):
         key = "DXMT_LAB_HITCHES"
         with patch.dict(os.environ, {key: "all"}):
@@ -115,6 +151,20 @@ class Recipe(unittest.TestCase):
                     play.environment(Path("trial"), "tester", grid, hitches=True)
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, hitches="all")
+
+    def test_pass_capture_is_opt_in_and_shares_every_ticket(self):
+        keys, path = ("DXMT_LAB_HITCHES", "DXMT_LAB_PASSES", "DXMT_LAB_STALLS"), Path("/trial/Logs/Passes-1.bin")
+        with patch.dict(os.environ, dict.fromkeys((*keys, "DXMT_LAB_PASSES_RULE"), "1")):
+            for grid in (True, False):
+                base = play.environment(Path("trial"), "tester", grid, game=True)
+                self.assertFalse({*keys, "DXMT_LAB_PASSES_RULE"} & base.keys())
+                for hitches in (True, False):
+                    traced = play.environment(Path("trial"), "tester", grid, game=True, hitches=hitches, passes=path)
+                    self.assertEqual([traced.pop(k) for k in keys], ["all", str(path), "/trial/Logs/Stalls-1.bin"])
+                    self.assertEqual(traced, base)
+                for options in (dict(passes=path), dict(game=True, passes=True), dict(game=True, passes=Path("near"))):
+                    with self.assertRaises(ValueError):
+                        play.environment(Path("trial"), "tester", grid, **options)
 
     def test_shader_reuse_must_be_enabled_for_the_game_explicitly(self):
         key = "DXMT_LAB_STAGE_CACHE"
@@ -163,6 +213,48 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 play.environment(Path("trial"), "tester", True, game=True, textures="parallel")
 
+    def test_stage_store_is_explicit_private_and_game_only(self):
+        names = ("DXMT_LAB_STAGE_STORE", "DXMT_LAB_STAGE_STORE_PATH", "DXMT_LAB_STAGE_STORE_MB")
+        with patch.dict(os.environ, {k: "reuse" for k in names}):
+            for scaled in (False, True):
+                base = play.environment(Path("trial"), "tester", scaled, game=True)
+                for name in names:
+                    self.assertNotIn(name, base)
+                self.assertEqual(play.environment(Path("trial"), "tester", scaled, game=True, stage_store="off"), base)
+                for mode in ("reuse", "verify"):
+                    env = play.environment(Path("trial"), "tester", scaled, game=True, stage_store=mode)
+                    self.assertEqual(env.pop(names[0]), mode)
+                    self.assertEqual(env.pop(names[1]), "trial/Home/Shaders/stages")
+                    self.assertEqual(env, base)
+                    with self.assertRaises(ValueError):
+                        play.environment(Path("trial"), "tester", scaled, stage_store=mode)
+            with self.assertRaises(ValueError):
+                play.environment(Path("trial"), "tester", True, game=True, stage_store="1")
+
+    def test_the_launch_line_takes_every_feature_without_a_path(self):
+        root, path = Path("/trial"), Path("/trial/Logs/Passes-1.bin")
+        for passes in (None, path):
+            for store in play.STORES:
+                env = play.environment(root, "tester", True, game=True, passes=passes, stage_store=store)
+                line = play.options(env)
+                self.assertNotIn("/trial", line)
+                self.assertEqual("DXMT_LAB_STAGE_STORE=" in line, store != "off")
+                self.assertEqual("DXMT_LAB_PASSES" in env, bool(passes))
+
+    def test_a_distrusted_stage_store_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print") as shown:
+            root = Path(tmp)
+            play.distrusted(root)
+            stages = root / "Home/Shaders/stages"
+            stages.mkdir(parents=True)
+            (stages / ("0" * 64)).touch()
+            play.distrusted(root)
+            shown.assert_not_called()
+            (stages / ("distrust-" + "0" * 32)).touch()
+            play.distrusted(root)
+            shown.assert_called_once()
+            self.assertIn("Home/Shaders/stages", shown.call_args[0][0])
+
     def test_stable_filter_is_only_for_scaled_gameplay(self):
         name = "DXMT_LAB_STABLE"
         with patch.dict(os.environ, {name: "1"}):
@@ -192,8 +284,9 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch", "53-record-reads.patch",
-                         "57-near-zero-reads.patch"} <= names)
+                          "52-heap-payloads.patch", "53-record-reads.patch", "57-near-zero-reads.patch",
+                          "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
+                          "61-stall-causes.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):
@@ -284,6 +377,8 @@ class Lifecycle(unittest.TestCase):
                          "1" if game and getattr(self.args, "ready_batches", False) else None)
         self.assertEqual(env.get("POE_WINE_READ_TICKETS"),
                          "1" if game and getattr(self.args, "read_tickets", False) else None)
+        self.assertEqual(env.get("CA_DISABLE_PRESENT_ON_FINISH"),
+                         "1" if game and getattr(self.args, "early_handoff", False) else None)
         grid_game = game and self.args.grid_76
         self.assertEqual(env.get("POE_WINE_TWO"), "1" if grid_game else None)
         self.assertEqual(env.get("DXMT_LAB_DISTRIBUTE"), "wide" if grid_game else None)
@@ -356,11 +451,65 @@ class Lifecycle(unittest.TestCase):
         self.assemble()
         self.args.read_tickets = True
         self.args.ready_batches = True
+        self.args.early_handoff = True
         self.args.grid_76 = False
         play.prepare(self.args, ACCOUNT)
         self.args.action = "play"
         play.launch(self.args, ACCOUNT)
         self.assertIn("play", self.events)
+
+    def test_pass_capture_lasts_for_one_launch(self):
+        self.assemble()
+        play.prepare(self.args, ACCOUNT)
+        seen = []
+
+        def environment(*args, **kw):
+            seen.append(kw["passes"])
+            return original(*args, **kw)
+        original, out = play.environment, io.StringIO()
+        with patch.object(play, "environment", environment), contextlib.redirect_stdout(out):
+            self.args.passes = True
+            play.launch(self.args, ACCOUNT)
+            self.assertIn("Pass capture on. No launch.", out.getvalue())
+            self.assertNotIn("play", self.events)
+            self.args.action = "play"
+            play.launch(self.args, ACCOUNT)
+            self.args.passes = False
+            play.launch(self.args, ACCOUNT)
+        log = (self.args.profile / "Logs/Game.log").read_text()
+        run = re.findall(r"^LABRUN (\S+) (.*)$", log, re.M)
+        self.assertEqual([name for name, _ in run], [seen[1].name])  # Neither the check nor the plain launch.
+        self.assertTrue(run[0][1].startswith(f"driver={self.args.source_sha256[:12]} "))
+        self.assertIn("Recorded with " + run[0][1] + "\n", out.getvalue())
+        self.assertNotIn(str(self.args.profile), run[0][1])
+        self.assertEqual(self.events.count("play"), 2)
+        self.assertIn("was not written", out.getvalue())
+        for path in seen[:2]:
+            self.assertEqual(path.parent, self.args.profile / "Logs")
+            self.assertRegex(path.name, r"^Passes-\d{8}-\d{6}\.bin$")
+            self.assertFalse(path.exists())
+        self.assertIsNone(seen[2])
+        self.args.passes = True
+        idle, out = play.wait_idle, io.StringIO()
+
+        def wait(root, env, timeout):
+            if timeout is None:  # The patcher and the game have both closed.
+                for end in ("", ".1"):
+                    Path(str(seen[-1]) + end).write_bytes(b"x")
+            return idle(root, env, timeout)
+        with patch.object(play, "environment", environment), patch.object(play, "wait_idle", wait), \
+                patch.object(play.time, "strftime", return_value="Passes-2.bin"), contextlib.redirect_stdout(out):
+            play.launch(self.args, ACCOUNT)
+        self.assertEqual([s.rsplit("/", 1)[-1] for s in out.getvalue().splitlines() if s.startswith("Pass capture /")],
+                         ["Passes-2.bin", "Passes-2.bin.1"])
+        with patch.object(play.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 30)):
+            with self.assertRaisesRegex(ValueError, "4 GiB"):
+                play.launch(self.args, ACCOUNT)
+        with patch.object(play.time, "strftime", return_value="Passes-1.bin"):
+            write(self.args.profile / "Logs/Passes-1.bin", "older capture")
+            with self.assertRaisesRegex(ValueError, "Wait"):
+                play.launch(self.args, ACCOUNT)
+        self.assertEqual(self.events.count("play"), 3)
 
     def test_clean_and_grid(self):
         self.assemble()

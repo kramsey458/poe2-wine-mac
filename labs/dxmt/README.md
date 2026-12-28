@@ -43,6 +43,24 @@ A direct draw that stays on the same Metal buffer can now update just the offset
 
 A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-payloads.patch) avoids initializing a full CPU record for each empty slot. This helps programs that reserve large tables before they fill them. See the [offscreen timings and tradeoffs](../../docs/Performance.md#allocating-large-descriptor-heaps).
 
+## Converted shaders across launches
+
+Every DX12 shader is first converted to Apple's intermediate form, then compiled for the GPU. macOS keeps the second result on disk. DXMT used to repeat the first step in every process, for every shader, on the thread that asked for the pipeline. [Patch 59](patches/59-stage-store.patch) and the [store header](stage_store.h) can keep converted vertex, pixel, compute and geometry stages in a private folder. It’s experimental and off by default. [Turn it on](Play.md#stages-kept-between-launches) or [run the checks](RUN.md#stage-store).
+
+This shortens pipeline creation for shaders this Mac has already converted with the same build. It does nothing for a shader seen for the first time, and it does not shorten Apple's own compile when that cache is empty. It never delays or skips a draw.
+
+Each lookup reads and checks one file on the thread that asked for the pipeline. In a simulation with 12,000 entries of 10 KB, a lookup took 0.05 ms on average and at most 0.8 ms on one thread. With eight threads reading at once the average was 0.08 ms and the longest 5.7 ms. A file that is no longer in memory takes about 1 ms. Writing, eviction and timestamps run in the background.
+
+A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. If verification ever finds a wrong entry, it removes the entry and leaves a marker that keeps the store off for that bridge build until you delete the folder. The folder is limited to 512 MiB and drops the least recently used entries first.
+
+The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Metal functions for vertex and pixel stages within one run. Both can be on.
+
+## Finding what slows a fight down
+
+[Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a session](Capture.md) from a throwaway copy of the installed DXMT Preview.
+
+[Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
@@ -111,6 +129,40 @@ On one M5 Pro, an instrumented DX12 test scene alternating steady motion with CP
 The comparison used 2,460 submissions at 2432 × 1368 reconstructed to 3008 × 1692. Each mode appeared twice in a mirrored sequence of four variants. The first 35 frames of each 300-frame block and a partial final block were excluded. No frames dropped in the scored blocks. The test scene requested two drawable slots explicitly. The game uses the existing Wine display policy.
 
 The optional path requires DX12 grid 76, an unsynchronized two-drawable Metal layer, an ordinary full-frame present with zero sync interval, and no waitable swap chain. A missing bridge or ineligible layer leaves ordinary input pacing in place. Only an accepted timed submission can use the adaptive wait. The first success logs `LABDIRECT active` once per swap chain. Neither option changes render quality.
+
+## Early frame handoff
+
+macOS handles frames from Rosetta programs differently. Unless the window has the display to itself, Core Animation waits for each frame's GPU work to end before giving it to the window compositor. The compositor also needs the GPU, so it can wait behind the game's next frame. Finished frames then arrive late and in clumps. Arm programs hand the frame over early and let the compositor wait on the GPU instead.
+
+`play.py --early-handoff` sets `CA_DISABLE_PRESENT_ON_FINISH=1` for the game only. It changes no pixels, adds no frames and does not touch the renderer. The setting is off by default. Core Animation reads it while AppKit starts, before DXMT loads, so changing it needs a relaunch. The variable is undocumented. A macOS release that drops it gives the original behavior.
+
+[The standalone check](tests/handoff.mm) shows the difference without Wine. It opens a small panel for about seven seconds and needs an awake, unlocked display.
+
+```sh
+/usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -fobjc-arc labs/dxmt/tests/handoff.mm \
+  -framework AppKit -framework Metal -framework QuartzCore -o handoff
+./handoff
+CA_DISABLE_PRESENT_ON_FINISH=1 ./handoff
+```
+
+On one M5 Pro, that check recorded **56 of 1,080 intervals over 20 ms without the setting and 6 with it**. An Arm build recorded 0 of 540. No GPU interval exceeded 20 ms in any of them, so the delay came from the handoff.
+
+We repeated it through Wine and DXMT with a DX12 motion scene, a two-drawable queue and Responsive timing. Each mode ran twice in a mirrored order.
+
+| Scene | Mode | Intervals over 20 ms | Over 25 ms | Mean state age, each run |
+| --- | --- | --- | --- | --- |
+| About 10 ms of GPU work with stalls | Responsive | 54 of 1,060 | 17 | 30.0 and 24.4 ms |
+| | Smooth | 11 of 1,060 | 0 | 33.5 and 32.8 ms |
+| | Responsive with early handoff | **8 of 1,060** | **0** | **23.3 and 22.7 ms** |
+| About 15 ms of GPU work | Responsive | 103 of 1,060 | 39 | 38.0 and 35.2 ms |
+| | Smooth | 4 of 1,060 | 0 | 42.5 and 40.4 ms |
+| | Responsive with early handoff | **5 of 1,060** | **0** | 39.2 and 38.5 ms |
+
+Late frames used to hold the CPU back by accident. Removing them can add state age when GPU work exceeds the range Responsive covers, about 2 ms in the heavier scene. With Standard timing it added about 2.5 ms in the lighter scene. Smooth was older in both.
+
+These scenes ran in a small window. We also ran a Rosetta test program without Wine in a window covering the display. With nothing above it, macOS showed frames directly and recorded no late intervals in 528, with or without the setting. A small overlay on top brought back 7 late intervals in 528 without the setting and none with it. We have no gameplay result.
+
+The setting helps only when the presented image depends on that frame's own rendering, as DXMT's does. An early version of the check broke that link and got worse, because the GPU finished frames out of order.
 
 ## Update graphics in place in 0.18.0
 

@@ -1,0 +1,177 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2331,14 +2331,15 @@
+ 
+   return STATUS_SUCCESS;
+ }
++
++#include "stage_store.h"
+ 
+ static NTSTATUS
+ thunk_SM50Initialize(void *args) {
+   H_TIMER(H_AIR);
+   struct sm50_initialize_params *params = args;
+ 
+-  params->ret =
+-      SM50Initialize(params->bytecode, params->bytecode_size, params->shader, params->reflection, params->error);
++  params->ret = ss_initialize(params);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2347,7 +2348,7 @@
+ thunk_SM50Destroy(void *args) {
+   struct sm50_destroy_params *params = args;
+ 
+-  SM50Destroy(params->shader);
++  ss_destroy(params->shader);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2436,19 +2437,55 @@
+   H_TIMER(H_AIR);
+   struct sm50_compile_params *params = args;
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data = params->args;
++  struct ss_ticket stage;
++  bool searched = false;
+ #if defined(__x86_64__) && !defined(DXMT_NATIVE)
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type = SM50_SHADER_ARGUMENT_TYPE_MAX;
+   if (data)
+     memcpy(&type, (const char *)data + offsetof(struct SM50_SHADER_COMPILATION_ARGUMENT_DATA, type), sizeof(type));
+   if (type == SM50_SHADER_TRANSLATE_PAIR_V1) {
+-    bool paired = translate_pair(params, (struct SM50_SHADER_TRANSLATE_PAIR_DATA *)data);
+-    report_pair(paired);
+-    if (paired)
+-      return STATUS_SUCCESS;
++    struct SM50_SHADER_TRANSLATE_PAIR_DATA *pair = (void *)data;
+     data = data->next;
++    if (pair->size == sizeof(*pair) && !pair->handled) {
++      // An unhandled pixel stage comes back as an ordinary request.
++      if (ss_find(&stage, SS_STAGE, params->shader, NULL, data, params->func_name, params->bitcode, params->error)) {
++        params->ret = 0;
++        return STATUS_SUCCESS;
++      }
++      struct ss_ticket pixel;
++      if (ss_find(&pixel, SS_STAGE, pair->pixel, NULL, pair->args, pair->name, pair->code, pair->error)) {
++        pair->result = 0;
++        pair->handled = 1;
++      } else {
++        struct sm50_compile_params vertex = *params;
++        struct SM50_SHADER_TRANSLATE_PAIR_DATA request = *pair;
++        vertex.shader = ss_real(params->shader);
++        request.pixel = ss_real(pair->pixel);
++        bool paired = translate_pair(&vertex, &request);
++        report_pair(paired);
++        pair->handled = request.handled;
++        pair->result = request.result;
++        if (pair->handled)
++          ss_finish(&pixel, pair->result, pair->code);
++        else
++          ss_cancel(&pixel);
++        if (paired) {
++          params->ret = vertex.ret;
++          ss_finish(&stage, params->ret, params->bitcode);
++          return STATUS_SUCCESS;
++        }
++      }
++      searched = true;
++    }
+   }
+ #endif
+-  params->ret = SM50Compile(params->shader, data, params->func_name, params->bitcode, params->error);
++  if (!searched && ss_find(&stage, SS_STAGE, params->shader, NULL, data, params->func_name, params->bitcode, params->error)) {
++    params->ret = 0;
++    return STATUS_SUCCESS;
++  }
++  sm50_shader_t shader = ss_real(params->shader);
++  params->ret = shader ? SM50Compile(shader, data, params->func_name, params->bitcode, params->error) : 1;
++  ss_finish(&stage, params->ret, params->bitcode);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2456,7 +2493,7 @@
+ thunk_SM50GetCompiledBitcode(void *args) {
+   struct sm50_get_compiled_bitcode_params *params = args;
+ 
+-  SM50GetCompiledBitcode(params->bitcode, params->data_out);
++  ss_bitcode(params->bitcode, params->data_out);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2465,7 +2502,7 @@
+ thunk_SM50DestroyBitcode(void *args) {
+   struct sm50_destroy_bitcode_params *params = args;
+ 
+-  SM50DestroyBitcode(params->bitcode);
++  ss_destroy_bitcode(params->bitcode);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2494,7 +2531,7 @@
+   struct sm50_compile_tessellation_pipeline_hull_params *params = args;
+ 
+   params->ret = SM50CompileTessellationPipelineHull(
+-      params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
++      ss_real(params->vertex), ss_real(params->hull), params->hull_args, params->func_name, params->bitcode, params->error
+   );
+ 
+   return STATUS_SUCCESS;
+@@ -2506,7 +2543,7 @@
+   struct sm50_compile_tessellation_pipeline_domain_params *params = args;
+ 
+   params->ret = SM50CompileTessellationPipelineDomain(
+-      params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
++      ss_real(params->hull), ss_real(params->domain), params->domain_args, params->func_name, params->bitcode, params->error
+   );
+ 
+   return STATUS_SUCCESS;
+@@ -2517,9 +2554,17 @@
+   H_TIMER(H_AIR);
+   struct sm50_compile_geometry_pipeline_vertex_params *params = args;
+ 
+-  params->ret = SM50CompileGeometryPipelineVertex(
+-      params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
++  struct ss_ticket stage;
++  if (ss_find(&stage, SS_GEOMETRY_VERTEX, params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode,
++              params->error)) {
++    params->ret = 0;
++    return STATUS_SUCCESS;
++  }
++  sm50_shader_t vertex = ss_real(params->vertex), geometry = ss_real(params->geometry);
++  params->ret = !vertex || !geometry ? 1 : SM50CompileGeometryPipelineVertex(
++      vertex, geometry, params->vertex_args, params->func_name, params->bitcode, params->error
+   );
++  ss_finish(&stage, params->ret, params->bitcode);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2529,9 +2574,17 @@
+   H_TIMER(H_AIR);
+   struct sm50_compile_geometry_pipeline_geometry_params *params = args;
+ 
+-  params->ret = SM50CompileGeometryPipelineGeometry(
+-      params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
++  struct ss_ticket stage;
++  if (ss_find(&stage, SS_GEOMETRY, params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode,
++              params->error)) {
++    params->ret = 0;
++    return STATUS_SUCCESS;
++  }
++  sm50_shader_t vertex = ss_real(params->vertex), geometry = ss_real(params->geometry);
++  params->ret = !vertex || !geometry ? 1 : SM50CompileGeometryPipelineGeometry(
++      vertex, geometry, params->geometry_args, params->func_name, params->bitcode, params->error
+   );
++  ss_finish(&stage, params->ret, params->bitcode);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2553,7 +2606,9 @@
+ static NTSTATUS
+ thunk_SM50GetArgumentsInfo(void *args) {
+   struct sm50_get_arguments_info_params *params = args;
+-  SM50GetArgumentsInfo(params->shader, params->constant_buffers, params->arguments);
++  sm50_shader_t shader = ss_real(params->shader);
++  if (shader)
++    SM50GetArgumentsInfo(shader, params->constant_buffers, params->arguments);
+   return STATUS_SUCCESS;
+ }
+ 

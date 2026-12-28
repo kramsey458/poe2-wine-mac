@@ -27,7 +27,7 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-NEAR_CASES = {"near": 0, "near-committed": 1, "near-placed": 2, "near-written": 3}
+NEAR_CASES = {"near": 0, "near-committed": 1, "near-placed": 2, "near-written": 3, "near-store": 0}
 DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", "stray", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
@@ -1031,6 +1031,34 @@ def run_textures(work, identity, env, exe):
             f"4096 queries off/reuse median us={off:.2f}/{reuse:.2f}")
 
 
+def run_near_store(work, identity, env, exe):
+    """Give three sets of options one folder of converted shaders. None may be served a shader of another."""
+    verdict = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
+    # What the translator logs for each set, and only when it runs.
+    arms = {"groups": ((), []), "records": (("RECORDS",), ["LABRECORD 27"]), "near": (("NEAR_ZERO",), ["LABNEAR 27 2"])}
+    stages = 0
+    for step, mode in (("first", "reuse"), ("again", "reuse"), ("compare", "verify")):
+        for arm, (options, marks) in arms.items():
+            check_prefix(work, identity, env)
+            opts = dict(env, DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH=str(work / "Stages"),
+                        **{"DXMT_LAB_" + name: "1" for name in ("BUFFER_GROUPS", "GROUP_LOG", *options)})
+            log = work / f"near-store-{step}-{arm}.out"
+            command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+            text = log.read_text(errors="replace")
+            require(text.splitlines().count(verdict) == 1, f"Wrong pixels in {log}")
+            rows = re.findall(r"(?m)^LABSTORE " + mode + r" lookups=(\d+) hits=(\d+) stored=(\d+) checked=(\d+) "
+                              r"bad=0 mismatches=0 unwritten=0\r?$", text)
+            require(len(rows) == text.count("LABSTORE") == 1, f"Missing or bad store report in {log}")
+            lookups, hits, stored, checked = map(int, rows[0])
+            found = re.findall(r"(?m)^(LAB(?:RECORD|NEAR) .*?)\r?$", text)
+            require(found == ([] if step == "again" else marks), f"Shaders of other options in {log}")
+            require(lookups and (hits, bool(stored), checked) == {
+                "first": (0, True, 0), "again": (lookups, False, 0), "compare": (lookups, False, lookups)}[step],
+                f"Unexpected store use in {log}: {rows[0]}")
+            stages += lookups if step == "first" else 0
+    return f"PASS near-store options={len(arms)} stages={stages} runs={3 * len(arms)}"
+
+
 def run_dss(work, identity, env, exe):
     """Interleave runs of one executable. Time only depth state creation."""
     import statistics
@@ -1235,6 +1263,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 continue
             if case == "textures":
                 results[case] = run_textures(work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
+            if case == "near-store":
+                results[case] = run_near_store(work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
             if case == "dss":

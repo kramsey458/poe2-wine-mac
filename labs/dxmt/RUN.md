@@ -108,6 +108,20 @@ After timing, each size gets two GPU checks with the last slot of the large heap
 
 For CPU checks under AddressSanitizer and UndefinedBehaviorSanitizer, run `python3 -IB labs/dxmt/tests/check52.py /path/to/patched/src` from the repository root. It extracts the heap and clear methods and supplies synthetic Metal resources. It checks adjacent writes, copied descriptors, grouped reads, both clear methods and failures during allocation or view lookup.
 
+## Stage store
+
+The portable check needs a Mac and Xcode's command line tools. It has no GPU, Wine or game dependency. Pass the patched source directory from a [local build](Play.md#build-and-prove-the-local-combination) that includes patch 59.
+
+```sh
+python3 -IB labs/dxmt/tests/check59.py grid-launch/driver/experiment/src --full-disk
+```
+
+It compiles the patched bridge functions against a mock converter that writes every input it receives into its output. A key that misses an input therefore returns visibly wrong output. The cases change one input at a time, including every shader option in the source's header, and cover a second converter build, every damaged byte and truncation of an entry, links in place of files, concurrent and killed writers, the size limit, timestamps that arrive after an entry was removed or replaced, a wrong entry with a valid checksum, a marker that cannot be written, folders that cannot be used, and a handle whose shader memory was already released. On Intel code it also covers the paired conversion of patch 42. `--full-disk` fills a small temporary disk image. The check repeats under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+
+To exercise real shaders, run any offscreen case twice with `DXMT_LAB_STAGE_STORE=reuse` and a private `DXMT_LAB_STAGE_STORE_PATH`, then once with `verify`. Use a new executable name for a fresh system cache. Otherwise an earlier run can make the first result look fast.
+
+Two grid cases count log lines that only a conversion prints. Give `groups` an empty store folder each time. Run `paired-pipelines` with the store off, because it repeats shaders within one run and those come from the store.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.
@@ -225,6 +239,13 @@ nonzero memory around them. The case also writes a little too much into two
 mapped buffers and requires a logged refusal of a 16 GiB buffer. Wine's HLSL
 compiler has no atomics on raw buffers, so shader model 5 uses structured ones.
 
+`--case near-store` needs patch 59. It runs the `near` program with grouped
+reads, with `DXMT_LAB_RECORDS` and with `DXMT_LAB_NEAR_ZERO`, and gives all
+three one folder of converted shaders. In the first round no set may find a
+shader of another. In the second every shader comes from the store. In the
+third each one is converted again and compared. The pixels are checked in
+all nine runs.
+
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18
@@ -335,3 +356,72 @@ For the CPU test run `python3 -IB labs/dxmt/tests/check50.py /path/to/patched/sr
 For a CPU measurement with real Metal texture handles on an Apple silicon Mac, run `python3 -IB labs/dxmt/tests/check47.py /path/to/patched/src` from the repository root. The default is the x86-64 process used by this Wine build. Add `--arch arm64` for the native control. The check compares both sides of the patch on fresh Metal descriptors. It binds depth and stencil, varies the color mask, and deliberately changes one native default to exercise the fallback.
 
 Each timing measures descriptor creation, population and release. It excludes command encoding and GPU execution. The output shows the original and revised medians in nanoseconds across 12 paired runs, with each pair in alternating order. For Windows-side output checks use the source-built Wine probes above with `--case clears --case tiles --case color-copy --case lead-heaps --case lead-overlap`.
+
+## Pass recorder
+
+With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src` on an Apple silicon Mac. It calls the patched Metal bridge directly with an invented scene of 125 passes and compares every recorded number with what the scene asked for. It also covers lost display callbacks, full storage, a stopped writer, a command buffer that never runs, a pass that is still open when its frame's storage is reused, four threads that encode at once and a killed process. Add `--arch arm64` for the native control, `--sanitize address` or `--sanitize thread` to run the same checks under a sanitizer, `--measure 6` for the cost of recording, or `--calls` for the cost of single recorder calls. `--measure` opens a small window that takes no input.
+
+`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. [Record freezes and what a fight costs](Capture.md) explains how to use it.
+
+`session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, a game that dies while it starts, a restarted Mac, failed clones and links that lead elsewhere. It starts no Wine and opens no window. One test compares the copy's settings with the launcher's own source. It is skipped unless `KESTREL_SOURCE` names a git checkout of the launcher with its release tags. A copied list is always compared.
+
+### What the recorder keeps
+
+Every displayed frame gets a short record with its GPU time, encode time, display time and totals. Pass details are kept for one frame in seven and for every frame that takes 20 ms or more of GPU time, or that follows the previous one by 20 ms or more. The choice happens after the frame is finished, so it never holds one back. Averages use only the one-in-seven sample. Slow frames would bias them.
+
+Storage is fixed and allocated at launch. A background worker writes finished frames. If it falls behind, frames are skipped and counted, and the game keeps running. A frame with details takes about 21 KB, and a recording stops adding them at 1 GiB. After a crash, the file still holds everything up to the last second or so.
+
+Set `DXMT_LAB_PASSES` to the absolute path of a new file and `DXMT_LAB_HITCHES=all` to use the recorder outside the launchers. `DXMT_LAB_PASSES_RULE="7,20000,1024,0"` sets the sample rate, the slow frame limit in microseconds, the size limit in MiB, and an optional block length. A block length pauses the recorder in alternating groups of frames so that the reader can compare it against itself in the same scene.
+
+### Cost and limits
+
+Measured on an M5 Pro with an invented scene of 125 passes and 1,744 draws, through the real Metal bridge. The recorder alternated between off and on inside one process. The table shows the median change across cycles, then the lowest and highest cycle.
+
+| Per frame | Off | Change, unpaced (6 cycles, 996 frames each) | Change, paced to the display (5 cycles, 830 frames each) |
+| --- | --- | --- | --- |
+| GPU time | 7.9 ms | −0.03 ms (−0.15 to +0.03) | +0.04 ms (−0.05 to +0.12) |
+| Encoding | 1.2 to 1.3 ms | +0.08 ms (+0.06 to +0.10) | +0.07 ms (+0.05 to +0.12) |
+| CPU time of the whole process | 4.3 ms | +0.27 ms (+0.19 to +0.38) | +0.15 ms (+0.10 to +0.50) |
+| Display interval, median, p95 and p99 | equal | equal | 8.33 ms in both |
+
+A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limited by the GPU at about 16.9 ms a frame. Four launches with recording took 0.02 ms longer per frame than four launches without. **These are fixture results. The cost inside the game has not been measured.**
+
+- Metal reports times only at the edges of a stage on this GPU. A single draw cannot be timed, so **per draw** is an average over a pass.
+- When two stages run at the same moment, the reader gives each half of that moment. Row totals therefore match the GPU time. How a shared moment is divided is an assumption.
+- Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
+- The numbers describe the presenting queue. Work on other queues has its own total.
+
+## Freeze causes
+
+`python3 -IB labs/dxmt/tests/check61_wine.py` causes 29 known situations in a DX12 window, such as a pipeline on the presenting thread, a pipeline another thread needs first, a burst nobody waits for, a wait for a busy worker through the game's own event, a sleep, a full submission queue and a slow GPU frame. `check` compares each with the side and cause that `freezes.py` names. Two of them have a launch of their own: steady game work with some extra GPU work, and more threads than the recorder has room for. `bench` measures the cost against no recording and against frame intervals alone. `python3 -IB labs/dxmt/tests/check61.py /path/to/patched/src` runs the scenes of the pass recorder's test with both recorders on. Seven more threads make nested calls, and one of them stays in a single call from the first frame to the last. It also covers a stopped writer, the size limit, a killed process and the default path, and takes the same `--arch` and `--sanitize` options. The reader has its own CPU-only tests in `python3 -IB labs/dxmt/StallCheck.py`. See [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
+
+### How a cause is named
+
+A gap is compared with the usual frames around it. Only what **grew** counts: the time of the presenting thread, the GPU and the display. Work that is there in every frame never names a gap. A cause needs at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
+
+Many games present from a pool of job threads, so another thread can present every frame. The reader then follows the frame on the thread that presented it and compares it with usual frames of any presenting thread. What that thread did before its first call for the frame can have been another job. The gap says so, and time the game spent computing there counts as **undecided** if another renderer call ended just then.
+
+A display shows a frame only at a refresh, so a steady 16.7 ms frame can take 25.0 ms on screen. Gaps with less than 12.5 ms extra are left out if the frame itself was late for less than half of it. The line **LEFT OUT** counts them, and `--lines` still lists them with `rounding=1`.
+
+The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. They follow from the cause, whichever thread it was on. The word before the cause says how strong the evidence is.
+
+| Word | Meaning |
+| --- | --- |
+| **same_thread** | The presenting thread was inside that renderer call. The frame had to wait. |
+| **via_list**, **via_pipeline** | The frame used a command list or pipeline from another thread, and the pause ended within 1 ms of it. The cause is what that thread did meanwhile. It can be the game's own code. |
+| **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
+| **gpu_wait** | GPU work ended the pause, and the GPU was busy for the time named. |
+| **outside** | The presenting thread made no renderer call and nothing points at one. The game computed, waited or loaded. |
+| **undecided** | The presenting thread waited, and the record cannot tell for what. **ended_with** names renderer work on another thread that ended with the pause, **busy_in** work that ended earlier in it. The game may have waited for either. **still_in** names work that went on after the pause. The game cannot have waited for its result, but both may have competed for the processor. **gpu_busy_ms** means that the GPU was busy throughout, so the game may have polled or slept until it was done. If the thread waited more than once for different reasons, the hint holds for **hint_share** of that time. **not_recorded** means that notes or threads are missing. |
+| **gpu**, **display** | The present was on time. The GPU or the display took longer than before. |
+| **none** | Nothing recorded covers half of the gap. |
+
+Work on another thread without such a link is listed as an **overlap**. It ran at the same time, and nothing shows that the frame waited for it. Undecided time can still be the renderer's fault: the game's own locks and events are not recorded.
+
+Lines that start with **NOT RECORDED** say what the file cannot show: dropped notes, threads past the 512 the recorder has room for, presents without times, gaps presented by another thread than before, a reached size limit or a Mac that slept. Read them before the table.
+
+**Late pictures** counts the gaps in which the GPU ended on time and the picture still appeared late. **Pipelines built in the background** appears when threads that do not present spent more than a second building pipelines. It lists how many each thread built, how long they took and in which step, how many used the same shaders again, and how frames compare by the number of threads that were building. It also counts how often a late frame waited until one of these pipelines was ready. Frames can be slower next to such work because the scene differs, so the comparison alone names no cause.
+
+The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
+
+Outside the launchers, set `DXMT_LAB_STALLS` to the absolute path of a new file and `DXMT_LAB_HITCHES=all`.

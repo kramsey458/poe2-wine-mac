@@ -11,15 +11,19 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
 TEXTURES = ("off", "verify", "reuse")
+STORES = ("off", "verify", "reuse")
+PATHS = ("DXMT_LAB_PASSES", "DXMT_LAB_STALLS", "DXMT_LAB_STAGE_STORE_PATH")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
@@ -48,7 +52,8 @@ def bind(root):
 
 def recipe():
     files = [HERE / name for name in ("run.py", "report.py", "build.py", "llvm.py",
-                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp")]
+                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp",
+                                      "stage_store.h")]
     # The draw probe includes the pattern and shader headers. The dxil case
     # extracts HLSL from filter-dxil.cpp and compiles it with the pinned DXC.
     fixtures = [probe.SOURCES[case] for case in CASES] + ["pattern.h", "shaders.h"]
@@ -204,7 +209,11 @@ def display_ok():
 
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
-                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False):
+                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
+                passes=None, early_handoff=False, stage_store="off"):
+    require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
+            "Pass capture requires a game launch and a local file.")
+    require(isinstance(early_handoff, bool) and (game or not early_handoff), "Early handoff requires a game launch.")
     require(isinstance(ready_batches, bool) and (game or not ready_batches),
             "Completion batches require a game launch.")
     require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
@@ -212,6 +221,7 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
     require(textures in TEXTURES and (game or textures == "off"), "Invalid texture mode or context.")
+    require(stage_store in STORES and (game or stage_store == "off"), "Invalid stage store mode or context.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -237,12 +247,23 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_PARALLEL_STAGES"] = "1"
         if textures != "off":
             env.update(DXMT_LAB_LAYOUT=textures, DXMT_LAB_MIP_TRACKERS=textures)
+        if early_handoff:
+            # QuartzCore reads this while AppKit starts, before winemetal loads. A
+            # translated process otherwise gives the compositor each frame only after
+            # its GPU work ends, unless the window has the display to itself.
+            env["CA_DISABLE_PRESENT_ON_FINISH"] = "1"
+        if stage_store != "off":
+            env.update(DXMT_LAB_STAGE_STORE=stage_store, DXMT_LAB_STAGE_STORE_PATH=str(home / "Shaders/stages"))
         if ready_batches:
             env["POE_WINE_READY_BATCHES"] = "1"
         if read_tickets:
             env["POE_WINE_READ_TICKETS"] = "1"
         if hitches:
             env["DXMT_LAB_HITCHES"] = "1"
+        if passes:
+            # Every displayed frame and its passes share one present ticket.
+            env.update(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES=str(passes),
+                       DXMT_LAB_STALLS=str(stall_file(passes)))
         if scaled:
             # The two-slot queue and renderer options have been exercised together
             # only on this display grid. Keep profile setup and normal Retina separate.
@@ -259,6 +280,13 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
     if scaled:
         env.update(POE_WINE_PIXEL_GRID="76/47", DXMT_LAB_EDGE="1")
     return env
+
+
+def options(env):
+    """Every experiment switch of one launch, names and values only. Paths stay out."""
+    names = sorted(k for k in env if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and k not in PATHS)
+    require(all(re.fullmatch(r"[\w./-]{1,16}", env[k]) for k in names), "Unexpected option value.")
+    return " ".join(f"{k}={env[k]}" for k in names)
 
 
 def directory(path):
@@ -290,6 +318,13 @@ def profile_files(root, data, account, ready):
     if ready:
         probe.regular(prefix / "system.reg")
     return drive
+
+
+def distrusted(root):
+    # The renderer leaves this marker after a stored stage disagreed with a fresh conversion.
+    if any((root / "Home/Shaders/stages").glob("distrust-*")):
+        print("The stage store held a wrong entry and stays off for that renderer build. "
+              "Delete Home/Shaders/stages in this profile to start again.")
 
 
 def wait_idle(root, env, timeout):
@@ -360,6 +395,20 @@ def locked(root):
         yield
 
 
+def capture_file(root):
+    # A new name for each launch. The recorder refuses to replace a file.
+    logs = directory(root / "Logs")
+    require(shutil.disk_usage(logs).free >= 4 << 30, "Free at least 4 GiB for a pass capture.")
+    path = logs / time.strftime("Passes-%Y%m%d-%H%M%S.bin")
+    require(not os.path.lexists(path), "Wait a second before recording again.")
+    return path
+
+
+def stall_file(passes):
+    """What each long gap waited for, next to the passes of the same launch."""
+    return passes.with_name("Stalls-" + passes.name.removeprefix("Passes-"))
+
+
 def launch(args, account):
     root = probe.local(args.profile)
     with locked(root):
@@ -377,21 +426,29 @@ def launch(args, account):
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
         textures = getattr(args, "textures", "off")
+        stage_store = getattr(args, "stage_store", "off")
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
+        early_handoff = getattr(args, "early_handoff", False)
+        passes = capture_file(root) if getattr(args, "passes", False) else None
         require(not ready_batches or data["wine"]["tree"] == receipt.LAB_GRID_TREE,
                 "Completion batches require a new grid Wine build and a separate profile.")
         require(not read_tickets or data["wine"]["tree"] in receipt.TICKET_TREES,
                 "Read tickets require a new grid Wine build and a separate profile.")
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
-                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches)
+                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
+                          passes=passes, early_handoff=early_handoff, stage_store=stage_store)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
-                  f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
+                  f"Shader mode {shaders}. Stage store {stage_store}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
-                  f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. No launch.")
+                  f"Early handoff {'on' if early_handoff else 'off'}. "
+                  f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. "
+                  f"Pass capture {'on' if passes else 'off'}. No launch.")
+            if stage_store != "off":
+                distrusted(root)
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -401,9 +458,24 @@ def launch(args, account):
             info = os.fstat(fd)
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
                     "Unsafe log file.")
+            if passes:
+                # The log keeps every launch. This line ties one of them to its capture.
+                run = f"driver={args.source_sha256[:12]} {options(env)}"
+                output.write(f"\nLABRUN {passes.name} {run}\n".encode("ascii"))
+                output.flush()
             child = subprocess.run([env["WINELOADER"], exe], cwd=game, env=env,
                                    stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait_idle(root, env, None)  # Include a patcher handoff under this prefix.
+        if passes:
+            # The patcher and the game each write a file if both opened the renderer.
+            files = sorted(p for p in passes.parent.glob(passes.name + "*") if p.is_file())
+            for path in files or ["was not written. See Logs/Game.log."]:
+                print("Pass capture", path)
+            for path in sorted(p for p in passes.parent.glob(stall_file(passes).name + "*") if p.is_file()):
+                print("Stall record", path)
+            print("Recorded with", run, flush=True)
+        if stage_store != "off":
+            distrusted(root)
         require(child.returncode == 0, "Client exited with an error. Inspect the private Logs/Game.log.")
 
 
@@ -421,14 +493,20 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--stage-store", choices=STORES, default="off",
+                           help="Keep converted shader stages across launches")
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
+            p.add_argument("--early-handoff", action="store_true",
+                           help="Give macOS each frame before its GPU work ends, for games under other windows")
             p.add_argument("--ready-batches", action="store_true",
                            help="Collect queued completion packets together on the new grid engine")
             p.add_argument("--read-tickets", action="store_true",
                            help="Skip empty read notifications on the new grid engine")
             p.add_argument("--hitches", action="store_true",
                            help="Record sparse frame timing counters in the private game log")
+            p.add_argument("--passes", action="store_true",
+                           help="Record every frame interval, sampled GPU pass costs and the cause of long gaps for this launch")
             p.add_argument("--filter", dest="image_filter", choices=FILTERS, default="original",
                            help="Optional grid 76 picture filter")
             p.add_argument("--shaders", choices=SHADERS, default="off",
