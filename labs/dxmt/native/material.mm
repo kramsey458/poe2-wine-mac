@@ -17,7 +17,7 @@ static id<MTLFunction> vertex;
 static id<MTLTexture> outRT[2], samples[3];
 static id<MTLBuffer> coeff, rows, params, srvs[2], samps; // The second table is for near zeros.
 static id<MTLSamplerState> linearRepeat;
-static const MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
+static MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
 struct Record {
   uint64_t ptr, len, third, fourth;
 };
@@ -115,7 +115,8 @@ static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSD
     *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   printf("strategy %s, %llu bytes\n",
-         flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO    ? "near"
+         flags & SM50_SHADER_FLAG_ZERO_ALPHA       ? "zero alpha"
+         : flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO  ? "near"
          : flags & SM50_SHADER_FLAG_SRV_RECORD_ROW ? "records"
          : flags & SM50_SHADER_FLAG_QUAD_EXIT    ? "quads"
          : flags & SM50_SHADER_FLAG_PIXEL_LOOPS  ? "expanded"
@@ -300,6 +301,7 @@ static double median(std::vector<double> &v) {
 #include "edges.hpp"
 #include "rows.hpp"
 #include "overlap.hpp"
+#include "faded.hpp"
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, nullptr);
@@ -315,6 +317,8 @@ int main(int argc, char **argv) {
       return verifyRows(name);
     if ([name hasPrefix:@"overlap"] || [name hasPrefix:@"forward"])
       return verifyOverlap(name, argc == 3);
+    if ([name hasPrefix:@"faded"])
+      return verifyFaded(name, argc == 3);
     if ([name isEqualToString:@"short"]) {
       // No record here is longer than 32 bytes, so nothing may change. The
       // new flag must also do nothing unless grouped reads are enabled.

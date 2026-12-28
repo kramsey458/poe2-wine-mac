@@ -58,6 +58,15 @@ FIXTURES = {
     "forward": ("native/forward.hlsl", "FORWARD_RS", []),
     "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
     "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
+    "faded": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1"]),
+    "faded-strict": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-Gis"]),
+    # Shaders that zero alpha must leave alone.
+    "faded-solid": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DSOLID=1"]),
+    "faded-late": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DLATE=1"]),
+    "faded-depth": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DDEEP=1"]),
+    "faded-early": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DEARLY=1"]),
+    "faded-wave": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DWAVE=1"]),
+    "faded-write": ("native/ember.hlsl", "EMBER_WRITE_RS", ["-DFADED=1", "-DWRITES=1"]),
     # Shader model 6.2 reads records with raw loads, which no option may change.
     "overlap-raw": ("native/ember.hlsl", "EMBER_RS", []),
     "forward-raw": ("native/forward.hlsl", "FORWARD_RS", []),
@@ -167,6 +176,11 @@ def main():
         shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
         scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
         near, raw = name.startswith("near"), name.endswith("-raw")
+        tests = re.findall(r"^LABZERO (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        require(tests == ([("1", "1")] if name in ("faded", "faded-strict") else []), f"{name} unexpected zero alpha")
+        if name.startswith("faded"):
+            require(sites[::2] == sites[1::2], f"{name} unexpected quad exits")
+            continue
         made = re.findall(r"^LABCONVERT shaders ps 6\.(\d)=\d+ raw loads=(\d+)$", run.stdout, re.MULTILINE)
         require(len(made) == 1 and made[0][0] == ("2" if raw else "0") and (made[0][1] != "0") == raw,
                 f"{name} unexpected conversion counts")

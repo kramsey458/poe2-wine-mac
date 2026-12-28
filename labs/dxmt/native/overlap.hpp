@@ -233,7 +233,14 @@ struct Overlap {
     hits = [gpu newBufferWithLength:8 options:MTLResourceStorageModeShared];
   }
 
-  id<MTLRenderPipelineState> state(id<MTLFunction> fn) {
+  // For the faded fixture: alpha below this becomes zero, and so many loop
+  // turns come before the test.
+  float fade = 0;
+  uint32_t octaves = 0;
+
+  // The source color is multiplied by its alpha here or in the shader. It can
+  // add to the target or cover it.
+  id<MTLRenderPipelineState> state(id<MTLFunction> fn, bool straight = false, bool adds = false) {
     auto d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = sprite;
     d.fragmentFunction = fn;
@@ -244,8 +251,10 @@ struct Overlap {
       auto c = d.colorAttachments[i];
       c.pixelFormat = formats[i];
       c.blendingEnabled = YES;
-      c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = MTLBlendFactorOne;
-      c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+      c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+      c.sourceRGBBlendFactor = straight ? MTLBlendFactorSourceAlpha : MTLBlendFactorOne;
+      c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor =
+          adds ? MTLBlendFactorOne : MTLBlendFactorOneMinusSourceAlpha;
     }
     NSError *e = nil;
     auto p = [gpu newRenderPipelineStateWithDescriptor:d error:&e];
@@ -254,13 +263,14 @@ struct Overlap {
   }
 
   // Milliseconds of one command buffer. Optionally count surviving samples.
-  double draw(id<MTLRenderPipelineState> p, int mode, int layers, float cutoff, uint64_t *kept = nullptr, bool near = false) {
+  double draw(id<MTLRenderPipelineState> p, int mode, int layers, float cutoff, uint64_t *kept = nullptr, bool near = false,
+              bool load = false) {
     @autoreleasepool {
       auto pass = [MTLRenderPassDescriptor new];
       for (int i = 0; i < 2; i++) {
         auto c = pass.colorAttachments[i];
         c.texture = color[i];
-        c.loadAction = MTLLoadActionClear;
+        c.loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
         c.storeAction = MTLStoreActionStore;
         c.clearColor = MTLClearColorMake(.1, .12, .15, 0);
       }
@@ -279,7 +289,9 @@ struct Overlap {
       for (id<MTLResource> r in inputs)
         all.push_back(r);
       [e useResources:all.data() count:all.size() usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-      const Root root{{cutoff, 2.f, .02f, 1.5f}, {16, 0, 0, 0}, table[near].gpuAddress, samplers.gpuAddress, view.gpuAddress};
+      uint32_t bits;
+      memcpy(&bits, &fade, 4);
+      const Root root{{cutoff, 2.f, .02f, 1.5f}, {16, bits, octaves, 0}, table[near].gpuAddress, samplers.gpuAddress, view.gpuAddress};
       [e setFragmentBytes:&root length:sizeof root atIndex:0];
       [e setVertexBuffer:quads[mode] offset:0 atIndex:0];
       for (int l = 0; l < layers; l++)

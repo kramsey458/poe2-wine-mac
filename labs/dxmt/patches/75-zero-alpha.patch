@@ -1,0 +1,207 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -25,6 +25,7 @@
+ #include "llvm/Analysis/AssumptionCache.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/ValueTracking.h"
++#include "llvm/Analysis/VectorUtils.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
+@@ -425,6 +426,92 @@ retirePixelQuads(Function &fn) {
+     std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
+ }
+ 
++// The pipeline promises that a pixel changes nothing when all its alphas are
++// zero. Many effects test alpha for a discard but let zero through, and then
++// compute light for it. Let that test catch zero too. There is no new branch,
++// so the code of all other pixels stays as it was.
++void
++discardZeroAlpha(Function &fn) {
++  if (fn.isDeclaration() || fn.hasOptNone() || !ordinaryColorOutputs(fn))
++    return;
++  ReturnInst *ret = nullptr;
++  SmallVector<BranchInst *, 8> tests;
++  for (auto &bb : fn)
++    for (auto &i : bb) {
++      if (auto *r = dyn_cast<ReturnInst>(&i)) {
++        if (ret)
++          return;
++        ret = r;
++      } else if (auto *s = dyn_cast<StoreInst>(&i)) {
++        if (!s->isSimple() || !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
++          return;
++      } else if (auto *call = dyn_cast<CallInst>(&i)) {
++        auto *callee = call->getCalledFunction();
++        if (!callee)
++          return;
++        auto name = callee->getName();
++        if (name == "air.discard_fragment") {
++          auto *pred = bb.getSinglePredecessor();
++          auto *test = pred ? dyn_cast<BranchInst>(pred->getTerminator()) : nullptr;
++          if (test && test->isConditional() && test->getSuccessor(0) != test->getSuccessor(1))
++            tests.push_back(test);
++          continue;
++        }
++        // Nothing may see that a pixel left early, so no writes and no
++        // operations across other pixels than gradients.
++        const bool derivative = name.startswith("air.dfdx.") || name.startswith("air.dfdy.") ||
++                                name.startswith("air.sample_") || name.startswith("air.gather");
++        if (!callee->isDeclaration() || (!derivative && (!call->onlyReadsMemory() || call->isConvergent())) ||
++            name.contains("quad") || name.contains("simd") || name.contains("wave"))
++          return;
++      } else if (i.mayWriteToMemory() || i.isAtomic() || isa<CallBase>(i)) {
++        return;
++      }
++    }
++  auto *results = ret && ret->getReturnValue() ? dyn_cast<StructType>(ret->getReturnValue()->getType()) : nullptr;
++  if (!results || tests.empty())
++    return;
++  SmallVector<Value *, 4> alphas;
++  for (unsigned i = 0; i < results->getNumElements(); ++i) {
++    auto *type = dyn_cast<FixedVectorType>(results->getElementType(i));
++    auto *color = type && type->getNumElements() == 4 && type->getElementType()->isFloatTy()
++                      ? FindInsertedValue(ret->getReturnValue(), {i}) : nullptr;
++    auto *alpha = color ? findScalarElement(color, 3) : nullptr;
++    if (!alpha || !alpha->getType()->isFloatTy() || isa<Constant>(alpha))
++      return;
++    if (!is_contained(alphas, alpha))
++      alphas.push_back(alpha);
++  }
++  // The first test that knows every alpha.
++  DominatorTree tree(fn);
++  BranchInst *first = nullptr;
++  for (auto *test : tests)
++    if (all_of(alphas, [&](Value *a) { return tree.dominates(a, test); }) && (!first || tree.dominates(test, first)))
++      first = test;
++  if (!first)
++    return;
++  auto drops = [](BasicBlock *bb) {
++    return any_of(*bb, [](Instruction &i) {
++      auto *call = dyn_cast<CallInst>(&i);
++      return call && call->getCalledFunction()->getName() == "air.discard_fragment";
++    });
++  };
++  const bool taken = drops(first->getSuccessor(0));
++  if (taken == drops(first->getSuccessor(1)))
++    return;
++  // Ordinary comparisons, so a NaN never counts as zero.
++  IRBuilder<> b(first);
++  Value *zero = nullptr;
++  for (auto *alpha : alphas) {
++    auto *test = b.CreateFCmpOEQ(alpha, ConstantFP::get(alpha->getType(), 0));
++    zero = zero ? b.CreateAnd(zero, test) : test;
++  }
++  auto *old = first->getCondition();
++  first->setCondition(taken ? b.CreateOr(old, zero) : b.CreateAnd(old, b.CreateNot(zero)));
++  if (std::getenv("DXMT_LAB_GROUP_LOG"))
++    std::fprintf(stderr, "LABZERO %zu %zu\n", alphas.size(), tests.size());
++}
++
+ // Taken when a conversion succeeds. A shader that the stage store already has
+ // is not converted in reuse mode and does not count. Verify mode converts all.
+ static std::atomic<unsigned> converted[6][256], converted_total, raw_loads;
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -8,6 +8,7 @@ void initializeModule(llvm::Module &M);
+ 
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
+ void retirePixelQuads(llvm::Function &fn);
++void discardZeroAlpha(llvm::Function &fn);
+ 
+ // With DXMT_LAB_GROUP_LOG=1, count converted shaders by stage and shader
+ // model, and the raw loads in them. The type is D3D10_SB_TOKENIZED_PROGRAM_TYPE
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -274,6 +274,7 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
++  SM50_SHADER_FLAG_ZERO_ALPHA = 1 << 7,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1355,6 +1355,9 @@ AIRCONV_API int SM50Compile(
+                      shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER &&
+                      args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common);
+   runOptimizationPasses(*pModule, pixel && (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS));
++  if (pixel && (common->flags & SM50_SHADER_FLAG_ZERO_ALPHA))
++    if (auto *entry = pModule->getFunction(FunctionName))
++      discardZeroAlpha(*entry);
+   if (pixel && (common->flags & SM50_SHADER_FLAG_SRV_ZERO_ROW) &&
+       (common->flags & SM50_SHADER_FLAG_QUAD_EXIT))
+     if (auto *entry = pModule->getFunction(FunctionName))
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -2108,6 +2108,13 @@ public:
+     switch (Type) {
+     case D3D12_QUERY_TYPE_OCCLUSION:
+     case D3D12_QUERY_TYPE_BINARY_OCCLUSION: {
++      static const bool told = [] {
++        const bool zero_alpha = env::getEnvVar("DXMT_LAB_ZERO_ALPHA") == "1";
++        if (zero_alpha)
++          WARN("Occlusion queries miss pixels that DXMT_LAB_ZERO_ALPHA discards");
++        return zero_alpha;
++      }();
++      (void)told;
+       if (!occlusion_query_state_.Begin(
+               static_cast<MTLD3D12QueryHeap *>(pHeap), Index, vro_state_.getNextReadOffset()
+           )) {
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -46,6 +46,43 @@ ShaderCachePtr MakeShaderCache() {
+ }
+ #endif
+ 
++// True if a pixel whose alphas are all zero has no effect, so that a shader
++// may discard it. The source of every target must be multiplied by its own
++// alpha, the target must stay whole, and depth and stencil must not change.
++static bool
++labZeroAlpha(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
++  const auto &ds = desc.DepthStencilState;
++  if (ds.DepthEnable && ds.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
++    return false;
++  if (ds.StencilEnable && ds.StencilWriteMask)
++    for (auto *face : {&ds.FrontFace, &ds.BackFace})
++      if (face->StencilFailOp != D3D12_STENCIL_OP_KEEP || face->StencilDepthFailOp != D3D12_STENCIL_OP_KEEP ||
++          face->StencilPassOp != D3D12_STENCIL_OP_KEEP)
++        return false;
++  if (desc.SampleDesc.Count != 1 || desc.BlendState.AlphaToCoverageEnable)
++    return false;
++  auto whole = [](D3D12_BLEND f) { return f == D3D12_BLEND_ONE || f == D3D12_BLEND_INV_SRC_ALPHA; };
++  bool any = false;
++  for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
++    const auto &rt = desc.BlendState.RenderTarget[desc.BlendState.IndependentBlendEnable ? i : 0];
++    if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN || !rt.RenderTargetWriteMask)
++      continue;
++    any = true;
++    if (!rt.BlendEnable || rt.LogicOpEnable)
++      return false;
++    if (rt.RenderTargetWriteMask & 7 &&
++        (rt.BlendOp != D3D12_BLEND_OP_ADD || rt.SrcBlend != D3D12_BLEND_SRC_ALPHA || !whole(rt.DestBlend)))
++      return false;
++    // The source alpha is zero, whatever finite factor it gets.
++    const bool finite = rt.SrcBlendAlpha == D3D12_BLEND_ZERO || rt.SrcBlendAlpha == D3D12_BLEND_ONE ||
++                        rt.SrcBlendAlpha == D3D12_BLEND_SRC_ALPHA || rt.SrcBlendAlpha == D3D12_BLEND_INV_SRC_ALPHA;
++    if (rt.RenderTargetWriteMask & 8 && desc.RTVFormats[i] != DXGI_FORMAT_R11G11B10_FLOAT &&
++        (rt.BlendOpAlpha != D3D12_BLEND_OP_ADD || !finite || !whole(rt.DestBlendAlpha)))
++      return false;
++  }
++  return any;
++}
++
+ static SM50_SHADER_FLAG
+ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device metal) {
+   static const bool expand = env::getEnvVar("DXMT_LAB_PIXEL_LOOPS") == "1";
+@@ -724,6 +761,9 @@ public:
+       data_ps.sample_mask = pDesc->SampleMask;
+       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+       auto pixel_common = common;
++      static const bool zero_alpha = env::getEnvVar("DXMT_LAB_ZERO_ALPHA") == "1";
++      if (zero_alpha && !dual_source_blending && labZeroAlpha(*pDesc))
++        pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | SM50_SHADER_FLAG_ZERO_ALPHA);
+       data_ps.next = &pixel_common;
+ 
+       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));

@@ -73,6 +73,22 @@ Set `DXMT_LAB_EFFECT_TILES=1`. `abba` takes turns between both tile sizes in hal
 
 In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster by about a sixth and passes at reduced size by a tenth to a third. A large pass with little to shade got slower, by up to a tenth of a millisecond. The effect in a real fight has not been measured.
 
+## Effects that have faded out
+
+*Pending review. Not in a released build.*
+
+The edge of a sprite is transparent. Many effect shaders compute alpha, discard the pixel if alpha is below a limit, and then compute light. With a limit of zero, a pixel without any alpha passes. It gets all the light, and blending then multiplies the result by zero.
+
+Set `DXMT_LAB_ZERO_ALPHA=1` in a source build with [patch 75](patches/75-zero-alpha.patch). The existing test then also catches an alpha of exactly zero, and Metal stops the pixel there. There is no new branch. The option is off by default and applies to a pipeline only if such a pixel cannot change anything:
+
+- Every written target blends with source alpha times color, added to the target or covering it by that alpha.
+- Depth and stencil are not written, and there is one sample per pixel.
+- The DXIL shader has a discard after its alpha is known. It writes no depth and no memory, does not force early tests and compares no other pixels except for gradients.
+
+[The fixtures](RUN.md#effects-that-have-faded-out) found no different color word in normal or strict math. If no pixel had faded, the time changed by less than half a percent. With about a quarter of the pixels faded, large sprites took 13 % less time, and with two thirds 42 %. How many pixels of a real fight have faded out is not known.
+
+Two results can differ. An occlusion query around such draws counts fewer samples, and the log warns about that once. A color of infinity or NaN times an alpha of zero is a NaN, which the target no longer receives.
+
 ## Compressed HDR targets
 
 *Pending review. Not in a released build.*

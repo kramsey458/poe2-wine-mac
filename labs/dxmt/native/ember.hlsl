@@ -31,15 +31,46 @@ struct In {
     float4 world : TEXCOORD1;   // xyz, frame blend
     nointerpolation uint id : TEXCOORD2;
 };
-struct Out { float4 hdr : SV_Target0; float4 aux : SV_Target1; };
+struct Out {
+    float4 hdr : SV_Target0;
+    float4 aux : SV_Target1;
+#ifdef DEEP
+    float depth : SV_Depth;
+#endif
+};
+#ifdef WRITES
+#define EMBER_WRITE_RS EMBER_RS ",UAV(u0,visibility=SHADER_VISIBILITY_PIXEL)"
+RWStructuredBuffer<uint> tally : register(u0);
+[RootSignature(EMBER_WRITE_RS)]
+#else
 [RootSignature(EMBER_RS)]
+#endif
+#ifdef EARLY
+[earlydepthstencil]
+#endif
 Out ps(In i) {
     float2 warp = noiseMap.Sample(wrap, i.uv.xy * 1.7f + tune.zz * i.world.w).xy - .5f;
     warp += (noiseMap.Sample(wrap, i.uv.yx * 3.1f - tune.zz).zw - .5f) * .5f;
     float2 uvA = i.uv.xy + warp * tune.z, uvB = i.uv.zw + warp * tune.z;
     float4 a = flipbook.Sample(wrap, uvA), b = flipbook.Sample(wrap, uvB);
     float4 base = lerp(a, b, i.world.w) * i.tint;
+#ifdef FADED
+    // Fade out below a changing threshold, behind a loop. Many pixels end at
+    // exactly zero, and the usual test lets them through.
+    float wave = 0;
+    [loop] for (uint o = 0; o < sel.z; ++o)
+        wave += noiseMap.SampleLevel(wrap, i.uv.xy * (o + 1.3f), 3).x * .02f;
+    base.a = saturate((base.a - asfloat(sel.y) - wave) * 1.6f);
+#ifdef SOLID
+    base.a = 1;
+#endif
+#ifdef WRITES
+    InterlockedAdd(tally[0], 1);
+#endif
+    clip(base.a + .001f - tune.x);
+#else
     if (base.a < tune.x) discard;
+#endif
     float zbuf = sceneDepth.Load(int3(i.pos.xy, 0));
     float scene = screen.w / max(zbuf - screen.z, 1e-4f), self = screen.w / max(i.pos.z - screen.z, 1e-4f);
     float soft = saturate((scene - self) * tune.y);
@@ -72,11 +103,32 @@ Out ps(In i) {
 #else
     float3 lit = ambient.rgb + sun.rgb;
 #endif
+#ifdef FADED
+    float alpha = base.a;
+#ifdef LATE
+    alpha *= soft;
+#else
+    lit *= .5f + .5f * soft;
+#endif
+#ifdef WAVE
+    lit *= WaveActiveCountBits(true);
+#endif
+#else
     float alpha = base.a * soft;
     if (alpha < tune.x * .25f) discard;
+#endif
     float dist = length(i.world.xyz);
     float haze = 1 - exp(-dist * fog.w);
     float3 c = base.rgb * lit + glow * tune.w;
+#ifdef FADED
+    Out f;
+    f.hdr = float4(lerp(c, fog.rgb, haze), alpha);
+    f.aux = float4(abs(warp), heat, alpha);
+#ifdef DEEP
+    f.depth = i.pos.z;
+#endif
+    return f;
+#endif
     c = lerp(c, fog.rgb, haze) * alpha;
     Out o;
     o.hdr = float4(c, alpha);
