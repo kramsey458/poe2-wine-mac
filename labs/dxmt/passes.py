@@ -566,7 +566,12 @@ def gaps(capture, known=None, count=20):
                             cause=(known or {}).get(h.ticket)))
         prior = (h.ticket, h.shown, h.request) if h.shown else None
     out.sort(key=lambda g: -g["interval_ms"])
-    return dict(total=len(out), explained=sum(g["cause"] is not None for g in out), longest=out[:count])
+    return dict(total=len(out), explained=named(out), longest=out[:count])
+
+
+def named(late):
+    """How many long gaps have one cause. A line that only says that nothing explains it does not count."""
+    return sum(bool(g["cause"]) and not g["cause"].startswith(("unexplained", "several")) for g in late)
 
 
 def crowding(frames):

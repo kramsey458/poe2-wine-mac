@@ -101,19 +101,24 @@ python3 -IB labs/dxmt/freezes.py "/path/to/Logs/Stalls-….bin" --fight 60-150 -
 
 The ranges are seconds from the first frame. Without them the reader guesses fights from GPU load and scene changes from loading, and says so. The pass report above also shows the cause next to each long gap.
 
-A gap is followed along the thread that presents, from one present to the next. The word before the cause says how strong the evidence is.
+A gap is compared with the usual frames around it. Only what **grew** counts: the time of the presenting thread, the GPU and the display. Work that is there in every frame never names a gap. A cause needs at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
+
+The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. They follow from the cause, whichever thread it was on. The word before the cause says how strong the evidence is.
 
 | Word | Meaning |
 | --- | --- |
 | **same_thread** | The presenting thread was inside that renderer call. The frame had to wait. |
-| **via_list**, **via_pipeline** | The frame used a command list or pipeline that another thread finished after the pause began. |
+| **via_list**, **via_pipeline** | The frame used a command list or pipeline from another thread, and the pause ended within 1 ms of it. The cause is what that thread did meanwhile. It can be the game's own code. |
 | **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
-| **gpu_wait** | The presenting thread slept until GPU work finished. |
-| **outside** | The presenting thread made no renderer call. The game computed, waited, loaded or filled fresh memory. A renderer patch cannot shorten this, with one possible exception. **ended_with** means that another thread finished renderer work just as the game woke up. The game may have waited for that thread. Its own locks are not recorded, so this is a hint and not a cause. |
-| **gpu**, **display** | The present was on time. The GPU or the display took longer. |
-| **none:unexplained** | The record does not explain it. |
+| **gpu_wait** | GPU work ended the pause, and the GPU was busy for the time named. |
+| **outside** | The presenting thread made no renderer call and nothing points at one. The game computed, waited or loaded. |
+| **undecided** | The presenting thread waited, and the record cannot tell for what. **ended_with** or **busy_in** names renderer work that another thread did meanwhile. **not_recorded** means that notes or threads are missing. |
+| **gpu**, **display** | The present was on time. The GPU or the display took longer than before. |
+| **none** | Nothing recorded covers half of the gap. |
 
-Work on another thread without such a link is listed as **overlap only**. It is never called a cause. A cause is named only if it covers at least half of the extra time, and whatever is left is printed as unexplained.
+Work on another thread without such a link is listed as an **overlap**. It ran at the same time, and nothing shows that the frame waited for it. Undecided time can still be the renderer's fault: the game's own locks and events are not recorded.
+
+Lines that start with **NOT RECORDED** say what the file cannot show: dropped notes, threads past the 512 the recorder has room for, presents without times, a changed presenting thread, a reached size limit or a Mac that slept. Read them before the table.
 
 The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
 
