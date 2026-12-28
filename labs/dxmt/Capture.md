@@ -91,6 +91,34 @@ Two fights are never the same, so a difference in total GPU time between recordi
 
 To return to the driver you had before `refresh`, run `./DXMT.command restore`, then start the game from the checkout that matches that driver. Recordings stay in the profile's `Logs` folder until you delete them.
 
+## Name the cause of a freeze
+
+The same recording names what every gap over 25 ms waited for. [Patch 61](patches/61-stall-causes.patch) writes a second small file next to the first, printed as **Stall record**.
+
+```sh
+python3 -IB labs/dxmt/freezes.py "/path/to/Logs/Stalls-….bin" --fight 60-150 --scene 10-20,200-215
+```
+
+The ranges are seconds from the first frame. Without them the reader guesses fights from GPU load and scene changes from loading, and says so. The pass report above also shows the cause next to each long gap.
+
+A gap is followed along the thread that presents, from one present to the next. The word before the cause says how strong the evidence is.
+
+| Word | Meaning |
+| --- | --- |
+| **same_thread** | The presenting thread was inside that renderer call. The frame had to wait. |
+| **via_list**, **via_pipeline** | The frame used a command list or pipeline that another thread finished after the pause began. |
+| **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
+| **gpu_wait** | The presenting thread slept until GPU work finished. |
+| **outside** | The presenting thread made no renderer call. The game computed, waited, loaded or filled fresh memory. A renderer patch cannot shorten this. |
+| **gpu**, **display** | The present was on time. The GPU or the display took longer. |
+| **none:unexplained** | The record does not explain it. |
+
+Work on another thread without such a link is listed as **overlap only**. It is never called a cause. A cause is named only if it covers at least half of the extra time, and whatever is left is printed as unexplained.
+
+The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
+
+Outside the launcher, set `DXMT_LAB_STALLS` to the absolute path of a new file and `DXMT_LAB_HITCHES=all`.
+
 ## Optional: early frame handoff
 
 `./DXMT.command capture --early-handoff` changes when macOS receives each finished frame. When another window sits on top of the game under Rosetta, macOS can hold finished frames first, and this avoids the wait. Compare **GPU end to display** with a recording made without it. A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. Waiting for the display's next refresh and **Smooth** timing raise these numbers too, so a high value in one recording proves nothing alone.
@@ -132,7 +160,7 @@ A frame with details takes about 21 KB. Ten minutes at 60 FPS fits in the limit 
 
 ## Check the recorder
 
-These checks use invented scenes and need no game. The first is CPU only. The others use the GPU, and the last two need a new folder for a private Wine prefix.
+These checks use invented scenes and need no game. The first is CPU only. The recorder checks use the GPU, and the `_wine` ones need a new folder for a private Wine prefix.
 
 ```sh
 python3 -IB labs/dxmt/PassCheck.py
@@ -141,4 +169,8 @@ python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src --measure 6
 python3 -IB labs/dxmt/tests/check58_wine.py setup /path/to/new-folder \
   --engine grid-wine/engine --build /path/to/driver-build
 python3 -IB labs/dxmt/tests/check58_wine.py check /path/to/new-folder
+python3 -IB labs/dxmt/StallCheck.py
+python3 -IB labs/dxmt/tests/check61_wine.py setup /path/to/another-new-folder \
+  --engine grid-wine/engine --build /path/to/driver-build
+python3 -IB labs/dxmt/tests/check61_wine.py check /path/to/another-new-folder
 ```
