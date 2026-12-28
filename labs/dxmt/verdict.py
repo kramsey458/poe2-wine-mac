@@ -19,6 +19,8 @@ import passes as P
 
 BUSIER = 1.3   # Times the GPU time of a quiet second that makes a second part of a fight. freezes.py uses the same.
 BRIDGE, SHORT = 3, 5  # Seconds. Calmer moments up to the first belong to the fight, and shorter bursts are none.
+FROZEN = 10  # Seconds without frames that one freeze may last. They are no calmer moment, so they do not end a fight.
+JOIN, EDGE = 15, 5  # Seconds. Freezes count with the fight in calmer moments up to the first between two parts, and up to the second before and after.
 ENOUGH = 20
 BY_ONE = 1.5   # A pass with one draw on average does the same work in a fight and out of it.
 
@@ -41,9 +43,15 @@ def find(capture):
         raise ValueError("The recording is too short.")
     cost = {s: statistics.median(f.head.busy for f in v) for s, v in table.items()}
     usual = sorted(cost.values())[len(cost) // 4]
+    every = Counter((f.head.request - capture.frames[0].head.request) // 10 ** 9 for f in capture.frames)
+
+    def one(a, b):
+        frozen = sum(every[s] < 5 for s in range(a + 1, b))
+        return frozen <= FROZEN and b - a - 1 - frozen <= BRIDGE
+
     spans = []
     for s in sorted(s for s, v in cost.items() if v >= BUSIER * usual):
-        if spans and s - spans[-1][1] <= BRIDGE + 1:
+        if spans and one(spans[-1][1], s):
             spans[-1][1] = s
         else:
             spans.append([s, s])
@@ -74,6 +82,17 @@ def always_small(frames):
     return small >= .9 * sum(key in s for s in seen)
 
 
+def around(spans):
+    """Where freezes count with the fight. The second of a freeze has few and light frames, so it often looks like the end of the fight."""
+    out = []
+    for a, b in sorted(spans):
+        if out and a - out[-1][1] <= JOIN:
+            out[-1][1] = max(b, out[-1][1])
+        else:
+            out.append([a, b])
+    return [(a - EDGE, b + EDGE) for a, b in out]
+
+
 def freeze_lines(path, capture, spans):
     if not path:
         return ["No gap log belongs to this recording, so the causes of freezes are unknown. Record with --option stalls."]
@@ -83,16 +102,22 @@ def freeze_lines(path, capture, spans):
     if not first:
         return ["The gap log does not match this recording."]
     shift = (recording.by_ticket[first.head.ticket].request - recording.frames[0].request - first.head.request + capture.frames[0].head.request) / 1e9
-    r = freezes.analyse(recording, [(a + shift, b + shift) for a, b in spans] or None)
+    r = freezes.analyse(recording, [(a + shift, b + shift) for a, b in around(spans)] or None)
     place = "fight" if spans else "all"
     rate = (r["rates"] if spans else r).get(place)
     if not rate:
         return ["No display times were recorded in the fight. The game was covered or hidden, so freezes cannot be judged."]
     gaps = sorted((g for g in r["gaps"] if not spans or g.place == "fight"), key=lambda g: -g.ns)
     long_ = [sum(g.ns > k * 10 ** 6 for g in gaps) for k in (25, 50, 100)]
-    out = [f"{rate['minutes']:.1f} minutes, {rate['frames']} frames shown. {long_[0]} came more than 25 ms after the one before, {long_[1]} more than 50 ms, {long_[2]} more than 100 ms."]
+    second = lambda g: (g.cur.request - recording.frames[0].request) / 1e9 - shift
+    beside_it = lambda g: spans and not any(a <= second(g) < b for a, b in spans)
+    out = [f"{rate['minutes']:.1f} minutes{f', with the moments between its parts and {EDGE} seconds around' if spans else ''}, {rate['frames']} frames shown. {long_[0]} came more than 25 ms after the one before, {long_[1]} more than 50 ms, {long_[2]} more than 100 ms."]
+    away = [g for g in r["gaps"] if g not in gaps and g.ns > 50 * 10 ** 6]
+    if away:
+        worst = max(away, key=lambda g: g.ns)
+        away = [f"Far from the fight, {len(away)} more came over 50 ms after the one before, the longest {worst.ns / 1e6:.0f} ms at {recording.clock(worst.cur.request)}. Loading screens count too."]
     if not gaps:
-        return out + ["No freeze in this range."]
+        return out + ["No freeze in this range."] + away
     lost = defaultdict(float)
     for g in gaps:
         for p, ns in g.share:
@@ -101,7 +126,8 @@ def freeze_lines(path, capture, spans):
     whole = sum(lost.values()) or 1
     out.append("The extra time went to: " + ", ".join(f"{k} {v / whole:.0%}" for k, v in sorted(lost.items(), key=lambda x: -x[1])[:4] if v / whole >= .05) + ".")
     for g in gaps[:3]:
-        out.append(f"  {g.ns / 1e6:.0f} ms at {recording.clock(g.cur.request)}: {freezes.MEANING.get(g.cause, g.cause)} ({g.side})")
+        out.append(f"  {g.ns / 1e6:.0f} ms at {recording.clock(g.cur.request)}: {freezes.MEANING.get(g.cause, g.cause)} ({g.side}){', in a calmer moment beside the fight' if beside_it(g) else ''}")
+    out += away
     if r["not_recorded"]:
         out.append("The gap log is not complete. Run freezes.py for what is missing.")
     return out
@@ -114,7 +140,7 @@ def slow_lines(capture, quiet, busy):
     for t in r["targets"][:3]:
         out.append(f"  {t['title']}: {t['ms'][1]:+.1f} ms at p95, {t['ms'][2]:+.1f} at p99" + (f". Mostly {t['passes'][0]}" if t["passes"] else "") + ".")
     for x in [x for x in r["rows"] if x["kind"] in fight.DRAWN and x["growth"][1] >= .05 and x["coverage"][1]][:2]:
-        layers, c = [w["covered"] / w["pixels"] if w["pixels"] else 0 for w in x["work"]], x["coverage"][1]
+        layers, c = [fight.layers(w) for w in x["work"]], x["coverage"][1]
         out.append(f"  Why {x['name']} grew by {x['growth'][1]:.2f} ms at p95: more covered pixels {c['more']:+.2f}, dearer pixels {c['dearer']:+.2f}, "
                    f"GPU speed {c['clock']:+.2f}. It was drawn over {layers[0]:.1f} times in a quiet frame and {layers[2]:.1f} times at p95.")
     if not r["counted"]:

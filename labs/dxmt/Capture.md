@@ -213,7 +213,7 @@ Add `--option pixels` when you record. **Without it, nobody can tell whether eff
 | Longest display intervals | In how many of them the GPU hardly rested since the frame before. macOS shows pictures in steps, so 18 ms of work can appear after 25 ms and still be the reason. If the GPU rested in most of them, or the finished picture waited longer for the display, the GPU is not the reason. Read the long gaps instead. |
 | Growth table | One line per pass. The five columns **passes**, **pixels**, **draws**, **rest** and **clock** add up to its growth at p95. |
 | **rest** | More layers, more covered pixels or a dearer shader. Only the next table can separate these. |
-| Covered pixels | Only with `--option pixels`. A frame can miss its counts if it changes shaders very often. Up to one in five such frames is left out, and the output says how many. **layers** is how often the pass drew over its own area. **ns** is the GPU time for each covered pixel. The growth at p95 is split into **more** covered pixels, **dearer** ones and the clock. Below it, the shaders whose covered pixels rose most. |
+| Covered pixels | Only with `--option pixels`. A frame can miss its counts if it changes shaders very often. Up to one in five such frames is left out, and the output says how many. **layers** is how often one frame drew over the area of the pass. Several passes on the same targets add up. **ns** is the GPU time for each covered pixel. The growth at p95 is split into **more** covered pixels, **dearer** ones and the clock. Below it, the shaders whose covered pixels rose most. |
 | **clock** | How much longer passes with unchanged work took. Heat, power and other programs cause this. |
 | Counts explain … % | Whether a pass follows its draws, instances and vertices from frame to frame. A low value points to layers and covered pixels. |
 | Most likely targets | Up to five, by growth at p95, each with an experiment and how to judge it. |
@@ -226,7 +226,7 @@ Two fights are never the same, so a difference between two recordings is not the
 python3 -IB labs/dxmt/verdict.py ~/PoE2Session/Logs/Passes-….bin
 ```
 
-It finds the fight, lists the freezes and what they waited for, says whether small tiles helped, and names what made the slow frames slow. With `--option pixels` it also says whether a pass grew because it covers more or because its pixels got dearer. If it picks the wrong part, give the seconds with `--fight 70-150`. `--plain FILE` adds a comparison of [compressed color targets](README.md#compressed-hdr-targets) with a recording that did not use them. This prints all numbers for the tiles:
+It finds the fight, lists the freezes in it, in calmer moments between its parts and up to five seconds around it, says what they waited for, says whether small tiles helped, and names what made the slow frames slow. With `--option pixels` it also says whether a pass grew because it covers more or because its pixels got dearer. If it picks the wrong part, give the seconds with `--fight 70-150`. `--plain FILE` adds a comparison of [compressed color targets](README.md#compressed-hdr-targets) with a recording that did not use them. This prints all numbers for the tiles:
 
 ```sh
 python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 70:150

@@ -76,6 +76,11 @@ def tally(frame, names):
     return {k: Side(*v) for k, v in out.items()}
 
 
+def layers(work):
+    """How often one frame draws over the area of these passes. Several passes on the same targets add up."""
+    return work["covered"] * work["passes"] / work["pixels"] if work["pixels"] else 0
+
+
 def mean(picked, names):
     out = defaultdict(lambda: [0.0] * 9)
     for f, weight in picked:
@@ -447,13 +452,13 @@ def show(r, top, say):
             say(f"  {f['name']}: counts of draws, instances and vertices explain {f['r2']:.0%} of its change between frames"
                 + (". The other part is layers and covered pixels." if f["r2"] < .5 and not r["counted"] else "."))
     if r["counted"]:
-        say("\nCovered pixels. layers: how often the area of the pass is drawn over. ns: GPU time for each covered pixel.")
+        say("\nCovered pixels. layers: how often a frame draws over the area, all passes of the line together. ns: GPU time for each covered pixel.")
         say(f"{'layers: quiet':>14} {'p50':>6} {'p95':>6} {'p99':>6} | {'ns: quiet':>10} {'p95':>6} | growth at p95: {'more':>6} {'dearer':>6} {'clock':>6} | pass")
         for x in [x for x in r["rows"] if x["work"][2]["covered"] and abs(x["growth"][1]) >= .02 and x["kind"] in DRAWN][:top]:
-            layers = [w["covered"] / w["pixels"] if w["pixels"] else 0 for w in x["work"]]
+            deep = [layers(w) for w in x["work"]]
             ns = [m * 1e6 / w["covered"] if w["covered"] else 0 for m, w in zip(x["ms"], x["work"])]
             c = x["coverage"][1]
-            say(f"{layers[0]:14.2f} {layers[1]:6.2f} {layers[2]:6.2f} {layers[3]:6.2f} | {ns[0]:10.2f} {ns[2]:6.2f} | {'':14} "
+            say(f"{deep[0]:14.2f} {deep[1]:6.2f} {deep[2]:6.2f} {deep[3]:6.2f} | {ns[0]:10.2f} {ns[2]:6.2f} | {'':14} "
                 + (f"{c['more']:+6.2f} {c['dearer']:+6.2f} {c['clock']:+6.2f}" if c else f"{x['growth'][1]:+6.2f} {'new':>6} {'':6}") + f" | {x['name']}")
         if r["without"]:
             say(f"{r['without']} detailed frames have no counts. They are left out of every table.")
