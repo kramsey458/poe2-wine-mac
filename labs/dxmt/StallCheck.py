@@ -17,6 +17,7 @@ from PassCheck import capture, pack, QUIET
 MS, START, WALL = freezes.MS, 10 ** 12, 1_700_000_000
 K = {name: i for i, name in enumerate(freezes.KINDS)}
 MAIN, WORKER = 1, 2
+US, POOL = 1000, range(21, 27)
 
 
 class Session:
@@ -33,7 +34,7 @@ class Session:
             self.at[t], self.shown[t] = at, at + 15 * MS
         self.end, self.busy = {t: a + 6 * MS for t, a in self.at.items()}, {t: 5000 for t in self.at}
         self.skip, self.thread, self.faults, self.read, self.lost, self.asked = set(), {}, {}, {}, {}, {}
-        self.version, self.limit, self.inside = 2, 1 << 28, {}
+        self.version, self.limit, self.inside, self.pages = 2, 1 << 28, {}, {}
 
     def frame(self, begin):
         return next((t for t, a in self.at.items() if a > begin), len(self.at))
@@ -57,8 +58,15 @@ class Session:
         for k, extra in ((255, 0), (K[kind], int(inside * MS))):
             self.note(freezes.SUM, k, thread, t, begin, end, int(inside * MS) + (self.inside.get((thread, t), 0) if k == 255 else 0), calls, extra=extra)
 
-    def list(self, frame, closed, thread=WORKER, pipeline=0, maker=0):
-        self.note(freezes.LIST, 0, MAIN, frame, closed - MS, closed, pipeline, thread, extra=maker)
+    def list(self, frame, closed, thread=WORKER, pipeline=0, maker=0, by=MAIN, opened=None):
+        self.note(freezes.LIST, 0, by, frame, opened or closed - MS, closed, pipeline, thread, extra=maker)
+
+    def crew(self, frame, wake, before=9, but=()):
+        """A pool sleeps until a moment. Then six threads and the main thread each record a list, and one of the six presents."""
+        for i, t in enumerate(t for t in POOL if t not in but):
+            self.pause(self.at[frame - 1] - before * MS, (wake - self.at[frame - 1]) / MS + before, 2, thread=t)
+            self.list(frame, wake + (300 + 30 * i) * US, t, by=self.thread[frame], opened=wake + 20 * US)
+        self.list(frame, wake + 280 * US, MAIN, by=self.thread[frame], opened=wake + 5 * US)
 
     def fence(self, frame, fired):
         self.note(freezes.ARM, 0, MAIN, frame, self.at[frame - 1] + MS, detail=0x77 + frame, extra=frame)
@@ -71,7 +79,7 @@ class Session:
             self.end[t], self.shown[t] = self.end[t] + int(gpu * MS), self.shown[t] + int((gpu + display) * MS)
 
     def write(self, path, torn=b"", opened=START):
-        faults = read = lost = 0
+        faults = read = lost = pages = 0
         asked, order = 2, list(self.notes)
         for t in self.at:
             if self.plain and t > 1:
@@ -81,12 +89,12 @@ class Session:
                                                                 0, 0, 0, 0, extra)))
         for t in self.at:
             faults, read, lost = faults + self.faults.get(t, 0), read + self.read.get(t, 0), lost + self.lost.get(t, 0)
-            asked = max(asked, self.asked.get(t, 0))
+            asked, pages = max(asked, self.asked.get(t, 0)), pages + self.pages.get(t, 0)
             if t in self.skip:
                 continue
             when, begin = self.shown[t] or self.at[t] + 15 * MS, self.end[t] - self.busy[t] * 1000
             order.append((when, freezes.NOTE.pack(freezes.FRAME, 0, self.thread.get(t, MAIN), t, self.at[t], self.shown[t], self.end[t],
-                                                  self.busy[t], 0, 0, faults, 0, read)))
+                                                  self.busy[t], 0, 0, faults, pages, read)))
             order.append((when, freezes.NOTE.pack(freezes.FRAME_GPU, 0, asked if self.version > 1 else self.thread.get(t, MAIN), t,
                                                   self.at[t] - MS, 0, begin, 0, 0, 1000, 0, lost, min(begin, self.at[t] - MS))))
         path.write_bytes(freezes.FILE.pack(freezes.MAGIC, self.version, freezes.NOTE.size, 1, 4096, 20 * MS, MS, self.limit, opened, WALL) +
@@ -542,9 +550,48 @@ class StallCheck(unittest.TestCase):
         s = Session(late={30: 100})
         for i, kind in enumerate(("api_pipeline", "api_resource", "api_execute")):
             s.call(kind, s.at[29] + (2 + 33 * i) * MS, 33)
-        g, text = self.said(s, "unknown", "none", "several")
+        g, text = self.said(s, "inside DXMT", "none", "several")  # No single call, but all of it in the renderer.
         self.assertIn("cause=several", g.line())
         self.assertIn("no single cause covers half", text)
+
+    # Waits for the memory lock.
+
+    def locked(self, waits, calls=(), pauses=()):
+        s = Session(late={30: 40})
+        for thread, begin, ms, holder in waits:
+            s.call("api_record", s.at[29] + int(begin * MS), ms, thread=thread)
+            s.call("memory_lock", s.at[29] + int(begin * MS), ms, thread=thread, detail=holder, depth=1)
+        for thread, begin, ms in calls:
+            s.call("api_resource", s.at[29] + int(begin * MS), ms, thread=thread)
+            s.call("residency", s.at[29] + int(begin * MS), ms, thread=thread, depth=1)
+        for thread, begin, ms in pauses:
+            s.pause(s.at[29] + int(begin * MS), ms, thread=thread)
+        r = freezes.Recording(s.write(self.path))
+        result, text = freezes.analyse(r), io.StringIO()
+        freezes.report(r, result, out=text)
+        return result, text.getvalue(), [(w["thread"], w["for_frames"], w["holder"], w["holder_call"], round(w["ms"]), round(w["unheld_ms"])) for w in result["locks"]]
+
+    def test_the_memory_lock_and_who_held_it(self):
+        result, text, found = self.locked([(MAIN, 5, 30, 4)], [(4, 3, 32)])
+        self.assertEqual(found, [(MAIN, True, 4, "residency", 30, 0)])
+        self.assertEqual((result["locks"][0]["call"], result["locks"][0]["gap"], round(result["locks"][0]["holder_ms"])), ("api_record", 30, 30))
+        self.assertIn("Waits of 1 ms or more for the memory lock: 1, 30 ms together. 1 were in threads that record or present frames, 30 ms.", text)
+        self.assertIn("In 1 of these (30 ms) another thread registered new memory with macOS meanwhile.", text)
+        self.assertRegex(text, r"30\.0 .* 30 +1  api_record +4  residency +30\.0 +0\.0  30\n")
+        self.assertNotIn("woke up late", text)
+        # The named holder waits itself, for the one that really has it. A loading thread's wait comes after those of the frame.
+        _, _, found = self.locked([(5, 4, 31, 4), (MAIN, 5, 30, 5)], [(4, 3, 32)])
+        self.assertEqual(found, [(MAIN, True, 4, "residency", 30, 0), (5, False, 4, "residency", 31, 0)])
+        # The named holder had already left. Whoever registers memory has the lock.
+        _, _, found = self.locked([(MAIN, 5, 30, 6)], [(4, 4, 31)], [(6, 4, 34)])
+        self.assertEqual(found, [(MAIN, True, 4, "residency", 30, 0)])
+
+    def test_a_late_wake_up_from_the_memory_lock(self):
+        # The only other thread left DXMT 6 ms into the wait. One that compiles cannot have the lock.
+        s = [(MAIN, 5, 30, 6)]
+        _, text, found = self.locked(s, pauses=[(6, 11, 29), (6, -20, 20)])
+        self.assertEqual(found, [(MAIN, True, 0, "", 30, 24)])
+        self.assertIn("For 24 ms no recorded thread can have held the lock, so the waiting thread woke up late.", text)
 
     # What the recorder missed.
 
@@ -583,13 +630,89 @@ class StallCheck(unittest.TestCase):
         s.call("api_pipeline", s.at[29] + 3 * MS, 98.8, thread=WORKER)
         self.said(s, "outside DXMT", "outside", "game_working")
 
-    def test_an_idle_thread_of_the_pool_is_not_the_frame(self):
-        # The thread that presents idled. Another one computed and then recorded a list for this frame.
-        s = self.pool({30: 100})
-        s.pause(s.at[29] - 5 * MS, 107, 1, thread=s.thread[30])
-        s.pause(s.at[29] + 2 * MS, 96, 96, thread=WORKER)
-        s.list(30, s.at[29] + int(98.5 * MS))
-        self.said(s, "outside DXMT", "outside", "game_working", thread=WORKER)
+    def crew(self, late=None):
+        """The main thread prepares each frame. Then a pool of six records it, and any of them presents."""
+        s = Session(late=late)
+        s.thread.update({t: POOL[t * 5 % 6] for t in s.at})
+        return s, s.at[29] + 102 * MS
+
+    def test_a_pool_that_slept_together_says_nothing_about_the_wait(self):
+        # The lists of the pool close just after it woke. Only the main thread was awake before.
+        for spend, name in ((lambda s, a: s.pause(a, 100, 100), ("outside DXMT", "via_pool", "game_working")),
+                            (lambda s, a: s.call("api_pipeline", a, 100), ("inside DXMT", "via_pool", "pipeline")),
+                            (lambda s, a: s.call("api_resource", a, 100), ("inside DXMT", "via_pool", "resource"))):
+            s, wake = self.crew({30: 100})
+            spend(s, s.at[29] + 2 * MS)
+            s.crew(30, wake)
+            self.said(s, *name, thread=MAIN)
+        # The main thread waited as well, but it woke first. A pool thread that got a small job in between did not.
+        s, wake = self.crew({30: 100})
+        s.pause(s.at[29] + 2 * MS, 96, 1)
+        s.pause(s.at[29] + 98 * MS, 4, 3)
+        s.crew(30, wake, but=(22,))
+        s.pause(s.at[29] - 9 * MS, 110.5, 2, thread=22)
+        s.list(30, wake - 100 * US, 22, by=22, opened=wake - 110 * US)
+        g, _ = self.said(s, "outside DXMT", "via_pool", "game_waiting", thread=MAIN)
+        self.assertIn(("game_working", 4), [(p.cause, round(p.ns / MS)) for p in g.pieces])
+
+    def test_a_list_that_closed_after_the_wait_did_not_end_it(self):
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 100)
+        s.call("api_pipeline", s.at[29] + 3 * MS, 99.2, thread=WORKER)
+        s.list(30, s.at[29] + int(102.3 * MS))
+        g, _, _ = self.one(s)
+        self.assertNotIn("via_list", {p.proof for p in g.pieces})
+        # A little earlier, and it can have.
+        s.list(30, s.at[29] + int(101.9 * MS), 3)
+        s.call("api_resource", s.at[29] + 3 * MS, 98.8, thread=3)
+        self.said(s, "inside DXMT", "via_list", "resource", thread=3)
+
+    def test_the_main_thread_of_a_pool_without_a_list_in_this_frame(self):
+        # Its last call ends just before the pool wakes. So does a call of a thread that never records lists.
+        s, wake = self.crew({30: 100})
+        for t in range(2, 61):
+            if t != 30:
+                s.list(t, s.at[t] - MS, MAIN)
+        s.pause(s.at[29] + 2 * MS, 99, 99)
+        s.call("api_descriptors", s.at[29] + 101 * MS, .7)
+        s.call("api_pipeline", s.at[29] + MS, 100.9, thread=WORKER)
+        for t in POOL:
+            s.pause(s.at[29] - 9 * MS, 111, 2, thread=t)
+            s.list(30, wake + 300 * US, t, by=s.thread[30], opened=wake + 20 * US)
+        self.said(s, "outside DXMT", "via_pool", "game_working", thread=MAIN)
+
+    def test_a_pool_thread_that_did_another_job_first(self):
+        # It woke at 60 ms for something else and slept again. The frame was still being prepared.
+        s, wake = self.crew({30: 100})
+        s.pause(s.at[29] + 2 * MS, 100, 100)
+        s.crew(30, wake, but=(s.thread[30],))
+        s.pause(s.at[29] - 9 * MS, 69, 2, thread=s.thread[30])
+        s.pause(s.at[29] + int(60.5 * MS), 41.5, 1, thread=s.thread[30])
+        g, _ = self.said(s, "outside DXMT", "via_pool", "game_working", thread=MAIN)
+        self.assertGreater(g.pieces[0].ns, 95 * MS)
+
+    def test_page_ins_are_a_hint_and_never_a_cause(self):
+        def waited(pages, usual=0, cpu=0):
+            s, wake = self.crew({30: 100})
+            s.pages = {**{t: usual for t in s.at}, 30: pages}
+            s.pause(s.at[29] + 2 * MS, 96, cpu)
+            s.pause(s.at[29] + 98 * MS, 4, 4)
+            s.crew(30, wake)
+            g, _, r = self.one(s)
+            text = io.StringIO()
+            freezes.report(r, freezes.analyse(r), out=text)
+            return g, text.getvalue()
+        g, text = waited(900, 20)
+        self.assertEqual((g.side, g.proof, g.cause, g.paging), ("outside DXMT", "via_pool", "game_waiting", True))
+        self.assertIn("900 page-ins (usually 20)", text)
+        self.assertIn("hint, not a cause: 0.11 ms of waiting for each extra page-in", text)
+        self.assertIn(" pageins=900 usual_pageins=20 hint_page_ms=0.11", g.line())
+        # Too few, too many, as many as usual, or a main thread that computed.
+        for case in (dict(pages=300), dict(pages=5000), dict(pages=900, usual=400), dict(pages=900, cpu=96), dict(pages=60)):
+            g, text = waited(**case)
+            self.assertFalse(g.paging, case)
+            self.assertNotIn("hint, not a cause", text)
+            self.assertNotIn("hint_page_ms", g.line())
 
     def test_cpu_time_of_a_pause_that_began_before_the_frame(self):
         # 30 ms of CPU time in a pause of 130 ms. All of it can lie before the frame, so none of it is certain.

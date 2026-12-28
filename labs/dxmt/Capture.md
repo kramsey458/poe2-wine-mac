@@ -101,9 +101,11 @@ python3 -IB labs/dxmt/freezes.py "/path/to/Logs/Stalls-….bin" --fight 60-150 -
 
 The ranges are seconds from the first frame. Without them the reader guesses fights from GPU load and scene changes from loading, and says so. The pass report above also shows the cause next to each long gap.
 
-A gap is compared with the usual frames around it. Only what **grew** counts: the time of the presenting thread, the GPU and the display. Work that is there in every frame never names a gap. A cause needs at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
+A gap is compared with the usual frames around it. Only what **grew** counts: the time of the presenting thread, the GPU and the display. Work that is there in every frame never names a gap. A cause needs at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads. **Several** can still have a side, such as outside DXMT, if at least half happened there.
 
 Many games present from a pool of job threads, so another thread can present every frame. The reader then follows the frame on the thread that presented it and compares it with usual frames of any presenting thread. What that thread did before its first call for the frame can have been another job. The gap says so, and time the game spent computing there counts as **undecided** if another renderer call ended just then.
+
+The threads of such a pool sleep and wake together. The presenting one then says nothing about the wait, and a list that closed after it woke did not wake it. The reader looks at the threads that prepare frames and were busy with this one, or left the renderer, within 1 ms of the wake. It follows the one that had been awake longest. This rests on timing. The game's own signals are not recorded.
 
 A display shows a frame only at a refresh, so a steady 16.7 ms frame can take 25.0 ms on screen. Gaps with less than 12.5 ms extra are left out if the frame itself was late for less than half of it. The line **LEFT OUT** counts them, and `--lines` still lists them with `rounding=1`.
 
@@ -113,6 +115,7 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 | --- | --- |
 | **same_thread** | The presenting thread was inside that renderer call. The frame had to wait. |
 | **via_list**, **via_pipeline** | The frame used a command list or pipeline from another thread, and the pause ended within 1 ms of it. The cause is what that thread did meanwhile. It can be the game's own code. |
+| **via_pool** | The presenting thread slept with the rest of its job pool. The cause is what **thread** did meanwhile, the one that prepared the frame. |
 | **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
 | **gpu_wait** | GPU work ended the pause, and the GPU was busy for the time named. |
 | **outside** | The presenting thread made no renderer call and nothing points at one. The game computed, waited or loaded. |
@@ -122,9 +125,13 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 
 Work on another thread without such a link is listed as an **overlap**. It ran at the same time, and nothing shows that the frame waited for it. Undecided time can still be the renderer's fault: the game's own locks and events are not recorded.
 
+**Page-ins** are counted for the whole process from one present to the next, and shown next to the usual number. The line **hint, not a cause** appears if the frame waited for most of the gap and the wait comes to 0.08 to 0.16 ms for each extra page-in, as if one thread read page after page from disk. Quick frames can have as many page-ins, and the file does not say which thread they belong to.
+
 Lines that start with **NOT RECORDED** say what the file cannot show: dropped notes, threads past the 512 the recorder has room for, presents without times, gaps presented by another thread than before, a reached size limit or a Mac that slept. Read them before the table.
 
 **Late pictures** counts the gaps in which the GPU ended on time and the picture still appeared late. **Pipelines built in the background** appears when threads that do not present spent more than a second building pipelines. It lists how many each thread built, how long they took and in which step, how many used the same shaders again, and how frames compare by the number of threads that were building. It also counts how often a late frame waited until one of these pipelines was ready. Frames can be slower next to such work because the scene differs, so the comparison alone names no cause.
+
+**Waits of 1 ms or more for the memory lock** lists every recorded wait for the lock around memory registration, also in frames without a long gap. It shows the waiting thread and its renderer call, the thread that held the lock, that thread's innermost call and the time it spent there. **residency** as innermost call means that the holder was handing new memory to macOS. **nobody ms** is time in which no recorded thread can have held the lock, so the waiting thread woke up late. The totals are a lower limit, because short waits are only listed around slow frames.
 
 The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
 
