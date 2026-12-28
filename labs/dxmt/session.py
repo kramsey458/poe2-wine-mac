@@ -100,6 +100,7 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR))
