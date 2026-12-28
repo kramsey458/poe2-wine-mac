@@ -57,7 +57,7 @@ SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 PREFERENCES = ("Library/Preferences/org.poe2-wine-mac.game.plist", "Library/Preferences/org.winehq.wine.plist")
 # What Wine itself keeps running. Any other program of the copy counts as the game, its patcher or a crash report.
 SERVICES = {"wineserver", "services.exe", "explorer.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
-            "conhost.exe", "wineboot.exe"}
+            "lsass.exe", "conhost.exe", "wineboot.exe"}
 # Seconds: how often to look, how long without a game before its Wine session is ended (a patcher restarts the
 # game well within it), and how long that session may take to close. The launcher waits as long.
 LOOK, QUIET, CLOSING = 1, 30, 45
@@ -85,11 +85,13 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The last two need patches 59 and 61.
+# The shader store needs patch 59, and stalls needs patch 61.
+VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
-    "stage-store-verify": dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
+    VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
+    REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
 }
 
@@ -236,6 +238,7 @@ def leftover(p, mark):
     """After Ctrl-C, the copy's Wine services can be all that is left. End those, and refuse anything else."""
     names = alive(p)
     if names and not set(names) - SERVICES and mark["state"] == "ready":
+        folder(p.root / "Prefix")  # A link here would select another prefix's server.
         settle(p, base_environment(p, mark))
     idle()
 
@@ -404,7 +407,8 @@ def carry_settings(raw):
         raise ValueError("Cannot read poe2_production_Config.ini.") from None
     sections, lines = [], []
     for line in text.replace("\r\n", "\n").split("\n"):
-        if line.lstrip().startswith("["):  # Any header ends a section, even one that is not spelled exactly.
+        # Any header ends a section, also a disguised one such as "#[LOGIN]" or one behind an unusual line break.
+        if any("[" in part.partition("=")[0] for part in line.splitlines()):
             lines = []
             sections.append((line, lines))
         elif line:
@@ -672,6 +676,7 @@ def written(p, run):
 def record(p, name, chosen, dry):
     require(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?", name), "Use a short name such as warm-up, idle or fight.")
     require(len(set(chosen)) == len(chosen), "Give each option once.")
+    require(not {VERIFY, REUSE} <= set(chosen), f"Choose {VERIFY} or {REUSE}, not both.")
     mark = ready(p)
     folder(p.source)
     plain(p.lock)
@@ -697,6 +702,9 @@ def record(p, name, chosen, dry):
         for option in chosen:
             print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
         print("Settings", line.partition(" driver=")[2])
+        distrusted = distrust(p)
+        if distrusted:
+            print(distrusted, flush=True)
         if dry:
             print("Dry run. Nothing was started.")
             return
@@ -720,6 +728,8 @@ def record(p, name, chosen, dry):
             print(f"Recorded {path}  ({path.stat().st_size / 1e6:.1f} MB)")
         for line in remarks(log, f"Passes-{run}.bin"):
             print(line)
+        if distrust(p) != distrusted:
+            print(distrust(p))
         for option in chosen:
             for value in OPTIONS[option].values():
                 name = Path(value.replace("{run}", run)).name
@@ -753,7 +763,8 @@ def remarks(log, name):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
         n = {k: int(v) for k, v in re.findall(r" (\w+)=(\d+)", line)}
-        if line.startswith("LABSTORE verify ") and {"lookups", "hits", "checked", "mismatches", "bad"} <= set(n):
+        if line.startswith(("LABSTORE verify ", "LABSTORE reuse ")) and {"lookups", "hits", "checked", "mismatches", "bad"} <= set(n):
+            n["reuse"] = line.startswith("LABSTORE reuse ")
             # Each program counts for itself, such as a patcher and then the game. A smaller count is a new one.
             if counts and n["lookups"] >= counts[-1]["lookups"]:
                 counts.pop()
@@ -766,15 +777,30 @@ def remarks(log, name):
     if any("Not proven" in x for x in told):
         out.append(f"After the second launch, at least {CLOSE:.0%} should be found and compared. Checks alone prove little, "
                    "because shaders repeat within one launch.")
+    if not told and b" DXMT_LAB_STAGE_STORE=" in data.partition(b"\n")[0]:
+        out.append("Shader store: the log has no result, so assume that every shader was converted as usual.")
     return out
+
+
+def distrust(p):
+    """A warning if a check ever found a wrong shader in the copy's store, otherwise nothing."""
+    store = p.root / "Home/Stages"
+    found = [x for x in sorted(os.listdir(store)) if x.startswith("distrust-")] if os.path.lexists(store) and folder(store) else []
+    return (f"WARNING: a check found a wrong shader in the store ({', '.join(found)}). The renderer build it names converts "
+            f"every shader as usual, with {VERIFY} and with {REUSE}. Keep the store and find the cause first.") if found else ""
 
 
 CLOSE = .95
 
 
 def verdict(n):
-    """What one program proved about the kept shaders."""
+    """What one program proved about the kept shaders, or how many of them it used."""
     share = lambda a, b: f"{a}={n[a]}" + (f" ({n[a] / n[b]:.0%})" if n[b] else "")
+    if n["reuse"] and not n["mismatches"]:  # Nothing is compared, so checked and mismatches would say nothing.
+        return (f"lookups={n['lookups']} {share('hits', 'lookups')} bad={n['bad']}. Reused without a check"
+                + (". Good." if n["lookups"] and n["hits"] >= CLOSE * n["lookups"] else
+                   f", but {n['lookups'] - n['hits']} were not in the store and were converted as usual." if n["lookups"] else
+                   ", but no shader was asked for."))
     good = n["lookups"] and n["hits"] >= CLOSE * n["lookups"] and n["checked"] >= CLOSE * n["hits"]
     return (f"lookups={n['lookups']} {share('hits', 'lookups')} {share('checked', 'hits')} mismatches={n['mismatches']} bad={n['bad']}. "
             + ("Do NOT reuse it, because kept shaders were wrong." if n["mismatches"] else "Good." if good else "Not proven yet."))
@@ -794,6 +820,8 @@ def report(p, name, extra):
     print("Reading", path)
     for line in remarks(log, path.name):
         print(line)
+    if distrust(p):
+        print(distrust(p))
     print(flush=True)
     code = subprocess.run([sys.executable, "-IB", HERE / "passes.py", path, "--log", log, *extra]).returncode
     # The analyser of patch 61 lists the longest gaps, what each waited for, and the time it cannot explain.
@@ -831,7 +859,9 @@ def remove(p, dry):
             shots = p.root / name
             for path in sorted(shots.iterdir()) if os.path.lexists(shots) and folder(shots) else ():
                 target = keep / "Screenshots" / path.name
-                known = SHOT.fullmatch(path.name) and plain(path).st_size and target not in [x for _, x in saved]
+                # The disk ignores case, so Shot.png and shot.PNG of the two folders are one name.
+                known = (SHOT.fullmatch(path.name) and plain(path).st_size
+                         and str(target).casefold() not in [str(x).casefold() for _, x in saved])
                 (saved if known else other).append((path, target))
         cache = user_cache() / suffix(mark)
         for _, path in saved:

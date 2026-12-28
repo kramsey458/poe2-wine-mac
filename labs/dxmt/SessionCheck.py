@@ -348,6 +348,15 @@ class Prepare(Case):
                 self.assertIn("use_wasd_to_move: NOT carried over", told)
                 self.assertNotIn(SECRET, told)
 
+    def test_a_disguised_header_ends_the_section(self):
+        for header in ("#[LOGIN]", ";[LOGIN]", "\x00[LOGIN]", "\ufeff[LOGIN]", "\u200b[LOGIN]", "x [LOGIN]", "[LOGIN", "[LOGIN]=1", "#[LOGIN]=a=b",
+                       "x=1\r[LOGIN]", "x=1\v[LOGIN]", "x=1\f#[LOGIN]", "x=1\x85[LOGIN]", "x=1\u2028[LOGIN]", "=\u2029;[LOGIN]"):
+            with self.subTest(ascii(header)):
+                made, told = self.carried(f"[DISPLAY]\nkept=1\nodd=[x]\nkept_too=2\n{header}\nauth=abc123\nsession_id=7\n[SOUND]\nmaster_volume=5\n")
+                self.assertFalse([x for x in made if x.startswith(("auth", "session_id", "x=", "odd"))])
+                self.assertLess({"kept=1", "kept_too=2", "master_volume=5"}, set(made))  # A bracket in a value ends nothing.
+                self.assertNotIn("abc123", told)
+
     def test_bindings_and_volumes_take_only_known_names_and_numbers(self):
         good = ["move_up=0", "use_flask_in_slot1=49", "use_bound_skill9=81 2", "use_gamepad_bound_skill24=0", "chat=13", "weapon_swap=88",
                 "open_atlas_passives_screen=85 2", "generic_league_panel_key=222", "ultimatum_world_desc_visibility=0"]
@@ -602,7 +611,8 @@ class Record(Case):
 
     def test_a_dead_start_is_ended_and_only_in_the_copy(self):
         stuck, stubborn = self.home / "stuck", self.home / "stubborn"
-        services = self.busy("services.exe", "explorer.exe", "wineserver", "winedevice.exe")
+        # What ran beside the real game in the copy.
+        services = self.busy("explorer.exe", "lsass.exe", "plugplay.exe", "rpcss.exe", "services.exe", "svchost.exe", "winedevice.exe", "wineserver")
         elsewhere = self.busy("pathofexile.exe", wine=self.p.engine)  # Another Wine's game is neither waited for nor touched.
         self.programs = lambda: (services if self.tools else []) + elsewhere
         for name, end in ((stuck, ["wineboot.exe -e -s"]), (stubborn, ["wineboot.exe -e -s", "server -k"])):
@@ -654,6 +664,17 @@ class Record(Case):
                 self.refused("Still running", *args, *extra)
                 self.assertTrue(stuck.exists())
             self.programs = ours
+            # A prefix that now leads elsewhere has another server, which must not even be asked.
+            prefix, real, other = self.p.root / "Prefix", self.top / "real", self.top / "elsewhere/Prefix"
+            other.mkdir(parents=True, exist_ok=True)
+            (other.parent / "Logs").mkdir(exist_ok=True)
+            prefix.rename(real)
+            prefix.symlink_to(other)
+            self.refused("Linked, foreign or unexpected: .*/Prefix$", *args)
+            self.assertTrue(stuck.exists())
+            self.assertEqual(os.listdir(other.parent / "Logs"), [])
+            prefix.unlink()
+            real.rename(prefix)
             self.assertIn("Ending them", self.run_tool(*args))
         self.assertFalse(self.p.root.exists())
 
@@ -696,6 +717,7 @@ class Record(Case):
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         self.refused("does not know DXMT_LAB_STALLS", "record", "idle", "--option", "stalls")
+        self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
         self.assertEqual(len(self.tools), 1)
         self.run_tool("remove")
@@ -703,12 +725,40 @@ class Record(Case):
         self.prepare()
         self.assertIn("WARNING: option stalls wrote no file", self.run_tool("record", "none", "--option", "stalls"))
         self.writes += ["Stalls-{run}.bin"]
-        out = self.run_tool("record", "idle", *(x for n in sorted(session.OPTIONS) for x in ("--option", n)))
+        both = [x for n in sorted(session.OPTIONS) for x in ("--option", n)]
+        before = snapshot(self.top)
+        self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
+        self.assertEqual(snapshot(self.top), before)
+        for mode, other in (("verify", "reuse"), ("reuse", "verify")):
+            out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - {"stage-store-" + other}) for x in ("--option", n)))
+            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
+            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
+            self.assertIn(f" DXMT_LAB_STAGE_STORE={mode} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
+            self.assertIn("Shader store: the log has no result, so assume that every shader was converted as usual.", out)
         run = Path(self.env["DXMT_LAB_PASSES"]).name[7:]
         self.assertEqual(self.env["DXMT_LAB_STALLS"], str(self.p.logs / ("Stalls-" + run)))
-        self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
+        self.run_tool("record", "none")
+        self.assertNotIn("DXMT_LAB_STAGE_STORE", self.env)
+
+    def test_a_distrusted_store_is_named_without_its_folder(self):
+        store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
+        def report():
+            with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))):
+                return self.run_tool("report")
+        self.assertNotIn(warning, self.run_tool("record", "idle"))
+        store.mkdir()
+        (store / ("ab" * 32)).write_text("a kept shader")
+        self.assertNotIn(warning, self.run_tool("record", "idle") + report())
+        self.during = lambda: (store / ("distrust-" + "0c" * 16)).write_text("")  # This launch finds it.
+        self.assertEqual(self.run_tool("record", "idle").count(warning), 1)
+        self.during = lambda: None
+        for out in (self.run_tool("record", "idle"), self.run_tool("record", "idle", "--dry-run"), report()):
+            self.assertEqual(out.count(warning), 1)
+            self.assertIn("distrust-" + "0c" * 16, out)
+            self.assertNotIn(str(store), out)
+        self.assertEqual(sorted(os.listdir(store)), ["ab" * 32, "distrust-" + "0c" * 16])
 
     def test_dry_run_starts_nothing(self):
         before = snapshot(self.top)
@@ -839,7 +889,14 @@ class Record(Case):
         out = said(line(16, 16, 15, 0), line(70, 70, 70, 0), line(10, 1, 1, 0), line(12, 1, 1, 1))
         self.assertEqual([x.split("bad=0. ")[-1] for x in out], ["Good.", "Do NOT reuse it, because kept shaders were wrong."])
         self.assertTrue(out[0].startswith("Shader store, program 1 of 2: lookups=70 ") and " 2 of 2: lookups=12 " in out[1])
-        self.assertEqual(said(line(1, 1, 1, 0, mode="reuse")), ["Renderer: " + line(1, 1, 1, 0, mode="reuse").strip()])
+        # Reuse compares nothing, so its result is only how much was found.
+        for row, want in (((9728, 9728, 0, 0), "lookups=9728 hits=9728 (100%) bad=0. Reused without a check. Good."),
+                          ((1000, 940, 0, 0, 2), "lookups=1000 hits=940 (94%) bad=2. Reused without a check, but 60 were not in the store and were converted as usual."),
+                          ((0, 0, 0, 0), "lookups=0 hits=0 bad=0. Reused without a check, but no shader was asked for.")):
+            self.assertEqual(said(line(*row, mode="reuse")), ["Shader store: " + want])
+        out = said(line(16, 1, 0, 0, mode="reuse"), line(70, 70, 0, 0, mode="reuse"), line(10, 10, 0, 0, mode="reuse"))
+        self.assertEqual([x[:36] for x in out], ["Shader store, program 1 of 2: lookup", "Shader store, program 2 of 2: lookup"])
+        self.assertIn("Do NOT reuse", said(line(70, 70, 0, 1, mode="reuse"))[0])
 
     def test_folders_in_the_log_are_not_shown(self):
         log = self.p.logs / "Game.log"
@@ -946,7 +1003,7 @@ class Remove(Case):
         for name, data in (("Home/Documents/My Games/Path of Exile 2/Screenshots/Shot_2027-01-01 12.00 (1).png", "one"),
                            ("Home/Documents/My Games/Path of Exile 2/Screenshots/notes.txt", "text"),
                            (f"Prefix/drive_c/{session.GAME}/Screenshots/second.JPG", "two"),
-                           (f"Prefix/drive_c/{session.GAME}/Screenshots/Shot_2027-01-01 12.00 (1).png", "same name")):
+                           (f"Prefix/drive_c/{session.GAME}/Screenshots/shot_2027-01-01 12.00 (1).PNG", "same name to this disk")):
             path = self.p.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(data)
@@ -958,7 +1015,8 @@ class Remove(Case):
                          {"Shot_2027-01-01 12.00 (1).png": "one", "second.JPG": "two"})
         deleted = [x for x in out.splitlines() if x.startswith("Deletes")]
         self.assertTrue(any(x.endswith("Screenshots/notes.txt") for x in deleted))
-        self.assertTrue(any(x.endswith("(1).png") for x in deleted))
+        self.assertTrue(any(x.endswith("(1).PNG") for x in deleted))
+        self.assertFalse(any(x.endswith("(1).PNG") for x in out.splitlines() if x.startswith("Keeps")))
 
     def test_a_linked_screenshot_folder_is_refused(self):
         outside = self.top / "outside"
