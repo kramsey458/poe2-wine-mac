@@ -30,6 +30,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 import memory  # noqa: E402
+import network  # noqa: E402
 import play  # noqa: E402
 
 # The one launcher release whose source was compared with this file. Another
@@ -52,7 +53,7 @@ WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
-KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Game\.log")
+KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|(Memory|Network)-[a-z0-9-]{1,40}\.txt|Game\.log")
 SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
 SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 # macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
@@ -85,7 +86,7 @@ LAUNCHER = dict(
     **{"DXMT_LAB_" + n: "1" for n in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                                      "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT")})
 RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin")
-OVERLAY = "overlay"
+OVERLAY, NETWORK = "overlay", "network"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
 # The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73.
@@ -96,6 +97,7 @@ SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
+    NETWORK: {},  # A log of ours, see network.py. The game gets no setting here either.
     VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
@@ -112,6 +114,7 @@ OPTIONS = {
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
+OURS = {OVERLAY: "a small clock above the game", NETWORK: "the round trip to your router, five times a second, and the packets of this Mac"}
 
 
 def require(ok, message):
@@ -773,11 +776,13 @@ def written(p, run):
                   and KEPT.fullmatch(x.name))
 
 
-def record(p, name, chosen, dry):
+def record(p, name, chosen, dry, internet=None):
     require(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?", name), "Use a short name such as warm-up, idle or fight.")
     require(len(set(chosen)) == len(chosen), "Give each option once.")
     for pair in APART:
         require(not set(pair) <= set(chosen), "Choose {} or {}, not both.".format(*pair))
+    require(internet is None or NETWORK in chosen, "--internet belongs to --option network.")
+    require(internet is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", internet), "Give --internet a name or an address like 192.0.2.1.")
     mark = ready(p)
     folder(p.source)
     plain(p.lock)
@@ -804,7 +809,10 @@ def record(p, name, chosen, dry):
         print("Writes", p.logs / f"Passes-{run}.bin")
         print("Writes", p.logs / f"Memory-{run}.txt", " (free, compressed and swapped memory of the whole Mac, once a second)")
         for option in chosen:
-            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
+            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or OURS[option])
+        if NETWORK in chosen:
+            print("Writes", p.logs / f"Network-{run}.txt", " (times and counts, no addresses)")
+            print("It also asks the computer you named with --internet. That one then sees your address." if internet else "It asks nothing outside your home network.")
         print("Settings", line.partition(" driver=")[2])
         distrusted = distrust(p)
         if distrusted:
@@ -818,7 +826,8 @@ def record(p, name, chosen, dry):
             plain(log)
             out.write(f"\n{line}\n".encode("ascii"))
         with (overlay(p, run) if OVERLAY in chosen else contextlib.nullcontext([]) as seen,
-              memory.log(p.logs / f"Memory-{run}.txt") as trouble):
+              memory.log(p.logs / f"Memory-{run}.txt") as trouble,
+              network.log(p.logs / f"Network-{run}.txt", internet) if NETWORK in chosen else contextlib.nullcontext([]) as cut):
             print("Play now. Close the game as usual when you are done, and leave this window open.", flush=True)
             # The launcher also starts the game through Launch Services, which native full screen needs.
             tool("/usr/bin/caffeinate", "-di", "/usr/bin/open", "-n", "-W", app,
@@ -837,6 +846,8 @@ def record(p, name, chosen, dry):
             print(distrust(p))
         for error in trouble:
             print(f"WARNING: the memory log stopped early or is missing. {error}")
+        for error in cut:
+            print(f"WARNING: the network log is incomplete or missing. {error}")
         for option in chosen:
             for value in OPTIONS[option].values():
                 name = Path(value.replace("{run}", run)).name
@@ -950,6 +961,10 @@ def report(p, name, extra):
         plain(other)
         print(flush=True)
         code = subprocess.run([sys.executable, "-IB", HERE / "memory.py", other, path]).returncode or code
+    for other in [x for x in written(p, path.name[7:-4]) if x.name.startswith("Network-")]:
+        plain(other)
+        print("\nThe network meanwhile, from", other, flush=True)
+        code = subprocess.run([sys.executable, "-IB", HERE / "network.py", other, path]).returncode or code
     if not logs:
         print("\nNo memory log was recorded, so it is unknown whether the Mac was short of memory.")
     # The analyser of patch 61 lists the longest gaps, what each waited for, and the time it cannot explain.
@@ -1061,6 +1076,7 @@ def main(argv=None, home=None):
         p.add_argument("--build", type=Path, required=True, help="output folder of iterate.py build")
     rec.add_argument("name", help="short name for this recording, such as warm-up, idle or fight")
     rec.add_argument("--option", action="append", default=[], choices=sorted(OPTIONS), help="one extra setting, repeatable")
+    rec.add_argument("--internet", metavar="HOST", help="with --option network, also time the way to this computer")
     rep.add_argument("name", nargs="?", help="newest recording with this name")
     for flag in ("--quiet", "--combat"):
         rep.add_argument(flag, help="passed to passes.py")
@@ -1074,7 +1090,7 @@ def main(argv=None, home=None):
     elif a.action == "switch":
         switch(p, a.build, a.dry_run)
     elif a.action == "record":
-        record(p, a.name, a.option, a.dry_run)
+        record(p, a.name, a.option, a.dry_run, a.internet)
     elif a.action == "report":
         report(p, a.name, [x for f in ("quiet", "combat") if getattr(a, f) for x in ("--" + f, getattr(a, f))])
     else:

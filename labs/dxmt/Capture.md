@@ -85,6 +85,8 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 
 [What each word means](RUN.md#how-a-cause-is-named).
 
+It stutters, but there are no long gaps? [Tell slow frames, uneven starts, a waiting game and bad Wi-Fi apart](Motion.md).
+
 ## See who used the time of a freeze
 
 Many long gaps say **outside DXMT**. `--option pauses` divides that time. It includes `stalls`, so use it instead.
@@ -148,7 +150,7 @@ The copy's `system32` folder keeps the first build's DLLs. Wine loads the ones f
 python3 -IB labs/dxmt/session.py remove
 ```
 
-Recordings, memory logs, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
+Recordings, memory and network logs, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
 
 ## What is made
 
@@ -156,7 +158,7 @@ Recordings, memory logs, screenshots and `Game.log` move to `PoE2Recordings` in 
 | --- | --- | --- |
 | `~/PoE2Session` | Cloned engine with the new driver, a new Wine prefix, the cloned game and its own shader caches, recordings | Deleted |
 | `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
-| `~/PoE2Recordings/<id>` | Recordings, memory logs, screenshots and `Game.log` | Made by `remove` and kept |
+| `~/PoE2Recordings/<id>` | Recordings, memory and network logs, screenshots and `Game.log` | Made by `remove` and kept |
 | `org.poe2-wine-mac.game.plist` and `org.winehq.wine.plist` in `~/Library/Preferences` | macOS keeps preferences by app name, so the copy cannot have its own. It may create or change these small files, as your normal launcher's Wine can. | Left alone, and named by `prepare` and `remove` |
 
 The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes only display settings, both sets of key bindings, sound volumes and the WASD switch. Each line must match a known section, name and plain value. `prepare` prints how many lines were carried over and left out. **Other interface settings start at the game's defaults.** Kestrel's HUD, the guide and other helpers do not run.
@@ -182,6 +184,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `color-log` | Counts how often each kind of color target is attached, and the raw copies of packed ones. With `packed-color`, `record` and `report` print those copies. It writes a line to the log every 60 frames, so use it in both launches of a comparison or in neither. |
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
+| `network` | Asks your router for an answer about five times a second and counts packets, in a file next to the recording. The file holds no addresses. `--internet HOST` also asks a computer of your choice, and is off otherwise. [Bad Wi-Fi or slow frames](Motion.md) |
 | `effect-tiles` | Experiment, patches 68 and 73. Smaller GPU tiles for passes made of blended effects that only test depth. [What it does](README.md#effects-in-many-layers). It changes nothing on targets that `packed-color` compresses, so [use one of the two](README.md#wrong-blocks-in-compressed-targets). |
 | `effect-tiles-abba` | The same, switched on and off in halves of 12 frames, so that [one fight compares both](#compare-two-tile-sizes-in-one-fight). |
 | `effect-tiles-dry` | Does everything that `effect-tiles-abba` does, except changing a tile. Any difference it shows is an error of the comparison. Use one of these three at a time. |
