@@ -83,21 +83,17 @@ class Desk(unittest.TestCase):
     def test_capture_starts_once_and_is_not_remembered(self):
         self.use(self.one, A)
         self.action("timing", mode="responsive")
-        self.action("capture", early_handoff=False, near_zero=False)
+        self.action("capture", early_handoff=False)
         args = self.run.call_args[0][0]
         self.assertEqual((args[3], args[-3:]), ("play", ["--timing", "responsive", "--passes"]))
-        for early, near, extra in ((True, False, ["--early-handoff"]), (False, True, ["--near-zero"]),
-                                   (True, True, ["--early-handoff", "--near-zero"])):
-            self.action("capture", early_handoff=early, near_zero=near)
-            args = self.run.call_args[0][0]
-            self.assertEqual(args[args.index("--passes"):], ["--passes", *extra])
+        self.action("capture", early_handoff=True)
+        self.assertEqual(self.run.call_args[0][0][-2:], ["--passes", "--early-handoff"])
         self.action("start")
         self.assertEqual(self.run.call_args[0][0][3], "play")
         for name in ("start", "check"):
             self.action(name)
             self.assertNotIn("--passes", self.run.call_args[0][0])
             self.assertNotIn("--early-handoff", self.run.call_args[0][0])
-            self.assertNotIn("--near-zero", self.run.call_args[0][0])
 
     def test_compare_reads_the_latest_recordings_of_this_profile(self):
         self.use(self.one, A)

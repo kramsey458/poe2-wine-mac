@@ -1,8 +1,6 @@
 // Offscreen D3D12 structured SRV checks. Generate the single pixel shader with
 // dxc -T ps_6_0 -E ps -O3 -Qstrip_rootsignature -Fh bounds.dxil.h -Vn codeBounds bounds.hlsl
-// The application supplies a matching version 1.0 root signature. Define
-// LONG_RECORDS for rows.hlsl, whose records are 36 to 2048 bytes long. Define
-// NEAR_ROUND as well to read them from one of the buffer layouts in near.h.
+// The application supplies a matching version 1.0 root signature.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
@@ -15,37 +13,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <tuple>
-#ifndef LONG_RECORDS
-#define LONG_RECORDS 0
-#endif
-#ifdef NEAR_ROUND
-#define NEAR_ZERO 1
-#else
-#define NEAR_ZERO 0
-#endif
-#if LONG_RECORDS
-#include "rows.dxil.h"
-#include "rows.h"
-#define PROBE (NEAR_ZERO ? "near" : "records")
-#else
 #include "bounds.dxil.h"
-#define PROBE "groups"
-#endif
 
 using Microsoft::WRL::ComPtr;
 using V4 = std::array<UINT,4>;
-#if LONG_RECORDS
-using Input = std::array<UINT,40*512>;
-constexpr const auto &words = rowWords;
-#else
 using Input = std::array<UINT,512>;
-constexpr UINT words[]{2,4,3,8}; // Pair, Quad, Triple, Wide
-#endif
 constexpr UINT W = 521, H = 77, guard = 512;
 constexpr UINT pitch = (W*16 + 255) & ~255u;
 constexpr UINT stride = (guard + pitch*H + guard + 511) & ~511u;
 constexpr UINT lengths[]{1,2,7,29}, offsets[]{0,1,5};
+constexpr UINT words[]{2,4,3,8}; // Pair, Quad, Triple, Wide
 constexpr UINT tag = 0xd0c0a0b0, base = 8, step = 1;
 constexpr BYTE poison = 0xa5;
 constexpr DXGI_FORMAT format = DXGI_FORMAT_R32G32B32A32_UINT;
@@ -53,8 +30,8 @@ enum Shape { Full, AllNull, Short, OneNull, Shapes };
 constexpr const char *names[]{"full","null","short","one-null"};
 constexpr UINT draws = 4*3*Shapes, readBytes = stride*draws;
 constexpr D3D12_RANGE none{0,0}, whole{0,readBytes};
-static_assert(sizeof(V4) == 16 && draws == 48);
-static_assert((5+29+3)*words[3] <= std::tuple_size<Input>::value);
+static_assert(sizeof(V4) == 16 && sizeof(Input) == 2048);
+static_assert(draws == 48 && (5+29+4+4)*8 <= 512);
 static_assert((stride | guard) % 512 == 0 && pitch % 256 == 0);
 
 static void require(bool ok, const char *why) {
@@ -95,9 +72,6 @@ static V4 expected(const Input &data, const ViewSet &v, UINT x, UINT y) {
         if (index >= v.length[slot]) return 0u;
         return data[(v.first+index)*words[slot]+component];
     };
-#if LONG_RECORDS
-    return rowValue(x,y,v.count,lane);
-#else
     const UINT i = (x*step + 17*y + base) % (v.count+4);
     auto b = [&](UINT component) { return lane(1,i,component); };
     switch (y%11) {
@@ -117,20 +91,14 @@ static V4 expected(const Input &data, const ViewSet &v, UINT x, UINT y) {
         case 9: return {}; // All three indices exceed every live view.
         default: return {lane(0,0,0),lane(0,0,1),lane(0,v.count-1,0),lane(0,v.count-1,1)};
     }
-#endif
 }
-
-#if NEAR_ZERO
-#include "near.h"
-#endif
 
 static void pipeline(ID3D12Device *d, ComPtr<ID3D12RootSignature> &root, ComPtr<ID3D12PipelineState> &pso) {
     // Descriptor tables in v1.0 retain bounds checks. Do not opt in to the
     // default static descriptor contract of a v1.1 root signature here.
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,4,0,0,0};
     D3D12_ROOT_PARAMETER params[2]{};
-    params[0].ShaderVisibility = params[1].ShaderVisibility =
-        NEAR_ZERO ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
+    params[0].ShaderVisibility = params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants = {0,0,4};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -154,10 +122,6 @@ static void pipeline(ID3D12Device *d, ComPtr<ID3D12RootSignature> &root, ComPtr<
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = root.Get();
     p.VS = {vs->GetBufferPointer(),vs->GetBufferSize()};
-#if NEAR_ZERO
-    // The same triangle, plus records past the end. Any word but zero moves it.
-    p.VS = {codeVertex,sizeof(codeVertex)};
-#endif
     p.PS = {codeBounds,sizeof(codeBounds)};
     auto &blend = p.BlendState.RenderTarget[0];
     blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
@@ -237,7 +201,7 @@ int main() {
     auto readback = resource(D3D12_HEAP_TYPE_READBACK,readBytes,D3D12_RESOURCE_STATE_COPY_DEST);
     // Match the native probe. Leave nonzero data beyond every live view so
     // accidentally reading the resource instead of the view cannot pass.
-    static Input data{};
+    Input data{};
     UINT seed = 48313;
     for (UINT &word : data) {
         seed ^= seed << 13;
@@ -249,15 +213,6 @@ int main() {
     input->Unmap(0,nullptr);
     std::memset(map(readback.Get(),none),poison,readBytes);
     readback->Unmap(0,&whole);
-
-#if NEAR_ZERO
-    NearInputs inputs(d.Get(),input.Get());
-    inputs.make(NEAR_ROUND);
-    inputs.fill(NEAR_ROUND);
-    auto source_of = [&](UINT draw, UINT slot) { return inputs.source(NEAR_ROUND,draw,slot); };
-#else
-    auto source_of = [&](UINT, UINT) { return input.Get(); };
-#endif
 
     ComPtr<ID3D12DescriptorHeap> targets, views;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -307,7 +262,7 @@ int main() {
             // Start with a longer live view at every destination. Verify
             // truncation and null replacement for direct and staged writes.
             d->CreateShaderResourceView(input.Get(),&prior,{cpu.ptr+slot*inc});
-            d->CreateShaderResourceView(live ? source_of(draw,slot) : nullptr,&srv,dest);
+            d->CreateShaderResourceView(live ? input.Get() : nullptr,&srv,dest);
             dest.ptr += inc;
         }
         if (draw % 3 == 1) {
@@ -360,28 +315,16 @@ int main() {
         transition(src,rt);
     }
     OK(cmd->Close());
-    // Run the same list again after a different queue has replaced the records.
-    constexpr UINT passes = NEAR_ZERO ? 2 : 1;
-    UINT pixels = 0, guards = 0, bad = 0, touched = 0;
-    for (UINT pass = 1; pass <= passes; ++pass) {
-#if NEAR_ZERO
-    if (pass > 1) {
-        for (UINT &word : data) word = ~word | 1u;
-        std::memcpy(map(input.Get(),none),data.data(),sizeof(data));
-        input->Unmap(0,nullptr);
-        inputs.fill(NEAR_ROUND);
-        std::memset(map(readback.Get(),none),poison,readBytes);
-        readback->Unmap(0,&whole);
-    }
-#endif
     ID3D12CommandList *batch[]{cmd.Get()};
     queue->ExecuteCommandLists(1,batch);
-    OK(queue->Signal(fence.Get(),pass));
-    OK(fence->SetEventOnCompletion(pass,event));
+    OK(queue->Signal(fence.Get(),1));
+    OK(fence->SetEventOnCompletion(1,event));
     const DWORD status = WaitForSingleObject(event,15000);
     OK(d->GetDeviceRemovedReason());
-    require(status == WAIT_OBJECT_0 && fence->GetCompletedValue() == pass,"GPU completion (15s limit)");
+    require(status == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1,"GPU completion (15s limit)");
+    CloseHandle(event);
 
+    UINT pixels = 0, guards = 0, bad = 0, touched = 0;
     const auto *bytes = static_cast<const BYTE *>(map(readback.Get(),whole));
     for (UINT draw = 0; draw < draws; ++draw) {
         const auto v = viewSet(draw);
@@ -404,7 +347,7 @@ int main() {
                 if (got != want && wrong++ < 2)
                     std::fprintf(stderr,"draw=%u shape=%s skip=%u count=%u row_mode=%u xy=%u,%u "
                         "want=%08x/%08x/%08x/%08x got=%08x/%08x/%08x/%08x\n",
-                        draw,names[v.shape],v.first,v.count,y%(LONG_RECORDS ? 12 : 11),x,y,want[0],want[1],want[2],want[3],
+                        draw,names[v.shape],v.first,v.count,y%11,x,y,want[0],want[1],want[2],want[3],
                         got[0],got[1],got[2],got[3]);
                 ++pixels;
             }
@@ -414,13 +357,11 @@ int main() {
         bad += wrong;
     }
     readback->Unmap(0,&none);
-    }
-    CloseHandle(event);
-    require(pixels == passes*draws*W*H && guards == passes*readBytes - pixels*16,"incomplete reference check");
+    require(pixels == draws*W*H && guards == readBytes - pixels*16,"incomplete reference check");
     if (bad || touched) {
-        std::fprintf(stderr,"FAIL %s wrong_pixels=%u changed_guards=%u\n",PROBE,bad,touched);
+        std::fprintf(stderr,"FAIL groups wrong_pixels=%u changed_guards=%u\n",bad,touched);
         return 2;
     }
-    std::printf("PASS %s draws=%u pixels=%u lanes=%u guards=%u\n",PROBE,passes*draws,pixels,4*pixels,guards);
+    std::printf("PASS groups draws=%u pixels=%u lanes=%u guards=%u\n",draws,pixels,4*pixels,guards);
     return 0;
 }

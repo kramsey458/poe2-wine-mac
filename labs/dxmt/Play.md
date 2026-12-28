@@ -66,10 +66,6 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 
 If companion tools or other windows sit above the game, try `--early-handoff` with **check** and **play**. It works on both display modes and with any timing choice. Pair it with `--timing responsive` on grid 76 to limit how far the CPU gets ahead. Omit the flag to return to normal. [Why this matters under Rosetta](README.md#early-frame-handoff).
 
-## Near-zero reads
-
-On a grid 76 profile, append `--near-zero` to **check** and **play** to read out-of-range zeros by index for that launch. Other profiles refuse the flag because they do not group buffer reads. [How it works](README.md#read-zeros-by-index-instead-of-by-pointer) and [how to compare it in a fight](Capture.md).
-
 ## Optional file read experiment
 
 With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).

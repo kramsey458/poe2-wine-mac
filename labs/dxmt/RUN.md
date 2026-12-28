@@ -201,21 +201,6 @@ whose byte offset wraps to zero if multiplied in 32 bits before validation.
 pairs, one triple and five four-word reads. Leave `DXMT_LAB_GROUP_LOG`
 unset for normal use.
 
-Add `--case records` for the same checks on 36, 64, 140 and 2,048-byte
-strides with `DXMT_LAB_RECORDS=1`. `LABRECORD 27` confirms that 27 loads used
-the check for a whole record.
-
-With [patch 57](patches/57-near-zero-reads.patch), add `--case near
---case near-committed --case near-placed --case near-written`. They also set
-`DXMT_LAB_NEAR_ZERO=1`. Each checks 3,851,232 pixels, half of them from a
-second run of the same command list after its records change. `near` reads one
-upload buffer. The others end every buffer with its last record and refill it
-on a copy queue. `near-placed` first poisons a full heap through an
-overlapping buffer and render target, and checks that nothing can be placed
-past its end. `near-written` first clears each buffer and stores past its end
-on a compute queue. `LABNEAR 27 2` confirms 27 loads with one check and two
-whose field offset is not a constant. `LABRECORD` must not appear.
-
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18

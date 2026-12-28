@@ -29,25 +29,13 @@ If you have no lab profile from version 0.17 or later, build a new one instead. 
 
 ## Record
 
-Make two recordings, a plain one and one with near-zero reads. Play as you normally do. Use the same area, character, display and timing settings, and the same other programs both times.
-
-**1. Plain**
+Play as you normally do.
 
 ```sh
 ./DXMT.command capture
 ```
 
 Play for about three minutes. Fight as usual for most of it, and stand still in a cleared spot for at least 45 seconds. Close the game from its own menu. Keep the Terminal window open until it prints **Pass capture** with a path and **Recorded with** and the options.
-
-**2. Near-zero reads**
-
-Skip this one until you hear that the review of [patch 57](patches/57-near-zero-reads.patch) has passed. It needs a grid 76 profile.
-
-```sh
-./DXMT.command capture --near-zero
-```
-
-Repeat the same three minutes. This option is meant to make some shaders cheaper without changing the picture. [How it works](README.md#read-zeros-by-index-instead-of-by-pointer). If something looks wrong, close the game and go back to a normal start. On a profile without grid 76, the command says so and does not start the game.
 
 If the game crashes or you have to force it closed, the file still holds everything up to the last second or so.
 
@@ -91,7 +79,7 @@ Each growth row splits its change into four parts that add up exactly.
 
 Passes are matched by format, size, load and store actions and shaders, never by their position in the frame. A new effect at the start of a frame does not shift everything after it.
 
-Two fights are never the same, so a difference in total GPU time between recordings is not the effect of an option. Near-zero reads can only change **per draw**. Look for passes with similar draws in both fights, and expect the clock and the scene to move them too.
+Two fights are never the same, so a difference in total GPU time between recordings is not the effect of an option.
 
 ## Go back
 
@@ -105,7 +93,7 @@ To return to the driver you had before `refresh`, run `./DXMT.command restore`, 
 
 ## Optional: early frame handoff
 
-`./DXMT.command capture --early-handoff` changes when macOS receives each finished frame. It works with or without `--near-zero`. When another window sits on top of the game under Rosetta, macOS can hold finished frames first, and this avoids the wait. Compare **GPU end to display** with a recording made without it. A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. Waiting for the display's next refresh and **Smooth** timing raise these numbers too, so a high value in one recording proves nothing alone.
+`./DXMT.command capture --early-handoff` changes when macOS receives each finished frame. When another window sits on top of the game under Rosetta, macOS can hold finished frames first, and this avoids the wait. Compare **GPU end to display** with a recording made without it. A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. Waiting for the display's next refresh and **Smooth** timing raise these numbers too, so a high value in one recording proves nothing alone.
 
 ## What it records
 

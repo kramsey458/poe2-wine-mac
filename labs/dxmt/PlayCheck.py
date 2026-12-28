@@ -121,30 +121,11 @@ class Recipe(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     play.environment(Path("trial"), "tester", grid, game=True, early_handoff="1")
 
-    def test_near_zero_is_opt_in_for_the_scaled_game_only(self):
-        key = "DXMT_LAB_NEAR_ZERO"
-        with patch.dict(os.environ, {key: "1", "DXMT_LAB_BUFFER_GROUPS": "1"}):  # Inherited values must not turn it on.
-            for grid in (False, True):
-                self.assertNotIn(key, play.environment(Path("trial"), "tester", grid))
-                self.assertNotIn(key, play.environment(Path("trial"), "tester", grid, game=True))
-                with self.assertRaises(ValueError):
-                    play.environment(Path("trial"), "tester", grid, near_zero=True)
-                with self.assertRaises(ValueError):
-                    play.environment(Path("trial"), "tester", grid, game=True, near_zero="1")
-            with self.assertRaisesRegex(ValueError, "only a grid 76 profile"):
-                play.environment(Path("trial"), "tester", False, game=True, near_zero=True)
-            for timing in ("standard", "responsive", "smooth"):
-                for early in (False, True):  # Neither option needs the other.
-                    kw = dict(game=True, timing=timing, early_handoff=early)
-                    trial = play.environment(Path("trial"), "tester", True, near_zero=True, **kw)
-                    self.assertEqual((trial.pop(key), trial["DXMT_LAB_BUFFER_GROUPS"]), ("1", "1"))
-                    self.assertEqual(trial, play.environment(Path("trial"), "tester", True, **kw))
-
     def test_recorded_options_hold_switches_only(self):
         path = Path("/Users/tester/secret/Logs/Passes-1.bin")
         make = lambda **kw: play.options(play.environment(Path("/Users/tester/secret"), "tester", True, game=True, passes=path, **kw))
-        plain, trial = make().split(), make(near_zero=True, early_handoff=True).split()
-        self.assertEqual(set(trial) - set(plain), {"DXMT_LAB_NEAR_ZERO=1", "CA_DISABLE_PRESENT_ON_FINISH=1"})
+        plain, trial = make().split(), make(early_handoff=True).split()
+        self.assertEqual(set(trial) - set(plain), {"CA_DISABLE_PRESENT_ON_FINISH=1"})
         self.assertLess(set(plain), set(trial))
         for item in ("DXMT_LAB_BUFFER_GROUPS=1", "DXMT_LAB_HITCHES=all", "POE_WINE_PIXEL_GRID=76/47"):
             self.assertIn(item, plain)
@@ -261,8 +242,7 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch", "53-record-reads.patch",
-                         "57-near-zero-reads.patch", "58-pass-capture.patch"} <= names)
+                         "52-heap-payloads.patch", "58-pass-capture.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):
@@ -361,7 +341,6 @@ class Lifecycle(unittest.TestCase):
         for name in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                      "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
             self.assertEqual(env.get("DXMT_LAB_" + name), "1" if grid_game else None)
-        self.assertEqual(env.get("DXMT_LAB_NEAR_ZERO"), "1" if grid_game and getattr(self.args, "near_zero", False) else None)
         self.assertNotIn("DXMT_LAB_INPUT_PACING", env)
         for key, rel in (("WINELOADER", "Wine/bin/wine"), ("WINESERVER", "Wine/bin/wineserver"),
                          ("HOME", "Home"), ("CFFIXED_USER_HOME", "Home"), ("TMPDIR", "Home/Temp"),
@@ -475,31 +454,6 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wait"):
                 play.launch(self.args, ACCOUNT)
         self.assertEqual(self.events.count("play"), 2)
-
-    def test_near_zero_lasts_for_one_launch_and_needs_the_grid(self):
-        self.assemble()
-        self.args.grid_76 = True
-        play.prepare(self.args, ACCOUNT)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.args.near_zero = True
-            play.launch(self.args, ACCOUNT)
-            self.assertIn("Near-zero reads on.", out.getvalue())
-            self.args.action, self.args.passes = "play", True
-            play.launch(self.args, ACCOUNT)
-            self.args.near_zero = self.args.passes = False
-            play.launch(self.args, ACCOUNT)
-        self.assertEqual(self.events.count("play"), 2)
-        self.assertEqual((self.args.profile / "Logs/Game.log").read_text().count("DXMT_LAB_NEAR_ZERO=1"), 1)
-
-    def test_near_zero_never_starts_without_the_grid(self):
-        self.assemble()
-        self.args.grid_76 = False
-        play.prepare(self.args, ACCOUNT)
-        self.args.near_zero, self.args.action = True, "play"
-        with self.assertRaisesRegex(ValueError, "The game was not started"):
-            play.launch(self.args, ACCOUNT)
-        self.assertNotIn("play", self.events)
 
     def test_clean_and_grid(self):
         self.assemble()

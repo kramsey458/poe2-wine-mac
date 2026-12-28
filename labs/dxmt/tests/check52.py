@@ -29,7 +29,6 @@ def main():
         "types": section(h, "inline uintptr_t\nVertexIdentity(", "// Capture once.")
                  + section(h, "enum class ShaderVisibleDescriptorType", "class MTLD3D12SamplerDescriptorHeap :")
                  + section(c, "struct SRVTextureGPUStorage {", "class MTLD3D12DescriptorHeapImpl :"),
-        "near": section(h, "// The largest legal structure stride", "struct EMBEDDED_DESCRIPTOR_HANDLE {"),
         # Assemble the actual class as a struct solely to inspect unpublished bytes in the harness.
         "heap": "struct " + section(c, "MTLD3D12DescriptorHeapImpl : public", "  HRESULT\n  STDMETHODCALLTYPE\n  QueryInterface")
                 + section(c, "  virtual HRESULT\n  AddShaderResourceView(UINT Index, Texture *Texture,",

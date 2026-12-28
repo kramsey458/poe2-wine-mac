@@ -207,13 +207,10 @@ def display_ok():
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
                 image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
-                passes=None, early_handoff=False, near_zero=False):
+                passes=None, early_handoff=False):
     require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
             "Pass capture requires a game launch and a local file.")
     require(isinstance(early_handoff, bool) and (game or not early_handoff), "Early handoff requires a game launch.")
-    require(isinstance(near_zero, bool) and (game or not near_zero), "Near-zero reads require a game launch.")
-    require(scaled or not near_zero, "Near-zero reads need grouped buffer reads, which only a grid 76 profile turns on. "
-            "The game was not started. Leave out --near-zero for this profile.")
     require(isinstance(ready_batches, bool) and (game or not ready_batches),
             "Completion batches require a game launch.")
     require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
@@ -273,8 +270,6 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             for option in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                            "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
                 env["DXMT_LAB_" + option] = "1"
-            if near_zero:
-                env["DXMT_LAB_NEAR_ZERO"] = "1"
     if scaled:
         env.update(POE_WINE_PIXEL_GRID="76/47", DXMT_LAB_EDGE="1")
     return env
@@ -416,7 +411,6 @@ def launch(args, account):
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
         early_handoff = getattr(args, "early_handoff", False)
-        near_zero = getattr(args, "near_zero", False)
         passes = capture_file(root) if getattr(args, "passes", False) else None
         require(not ready_batches or data["wine"]["tree"] == receipt.LAB_GRID_TREE,
                 "Completion batches require a new grid Wine build and a separate profile.")
@@ -425,12 +419,12 @@ def launch(args, account):
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
                           textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
-                          passes=passes, early_handoff=early_handoff, near_zero=near_zero)
+                          passes=passes, early_handoff=early_handoff)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
                   f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
-                  f"Early handoff {'on' if early_handoff else 'off'}. Near-zero reads {'on' if near_zero else 'off'}. "
+                  f"Early handoff {'on' if early_handoff else 'off'}. "
                   f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. "
                   f"Pass capture {'on' if passes else 'off'}. No launch.")
             return
@@ -474,8 +468,6 @@ def main():
                            help="Compare or reuse repeated texture allocation metadata")
             p.add_argument("--early-handoff", action="store_true",
                            help="Give macOS each frame before its GPU work ends, for games under other windows")
-            p.add_argument("--near-zero", action="store_true",
-                           help="Grid 76 only. Read zeros by index in grouped buffer reads for this launch")
             p.add_argument("--ready-batches", action="store_true",
                            help="Collect queued completion packets together on the new grid engine")
             p.add_argument("--read-tickets", action="store_true",

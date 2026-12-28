@@ -45,19 +45,6 @@ FIXTURES = {
     "wave": ("native/edges.hlsl", "EDGE_RS", ["-DWAVE=1"]),
     "early": ("native/edges.hlsl", "EDGE_RS", ["-DEARLY=1"]),
     "depth": ("native/edges.hlsl", "EDGE_RS", ["-DDEPTH=1"]),
-    "whole": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
-    "whole-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
-    "rows": ("tests/rows.hlsl", "ROWS_RS", []),
-    "short": ("native/layer.hlsl", "LAYER_RS", []),
-    "overlap": ("native/ember.hlsl", "EMBER_RS", []),
-    "overlap-strict": ("native/ember.hlsl", "EMBER_RS", ["-Gis"]),
-    "near": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
-    "near-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
-    "near-short": ("native/layer.hlsl", "LAYER_RS", []),
-    "near-loop": ("native/stress.hlsl", "STRESS_RS", []),
-    "forward": ("native/forward.hlsl", "FORWARD_RS", []),
-    "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
-    "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
 }
 
 
@@ -151,7 +138,7 @@ def main():
     exe = compile_metal(source, prefix, output, args.jobs, env, args.object_cache)
     for name in names:
         exclusion = name in ("wave", "early", "depth")
-        verify_only = exclusion or name in ("bounds", "sparse", "edges", "rows", "short") or (
+        verify_only = exclusion or name in ("bounds", "sparse", "edges") or (
             name.startswith("loop") and name not in ("loop", "loop-strict"))
         flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
@@ -160,24 +147,6 @@ def main():
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
-        shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
-        scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
-        near = name.startswith("near")
-        require(len(shared) == int(name == "rows" or scene or whole) and all(shared),
-                f"{name} unexpected record reads")
-        # Whole records, then loads that must check every word themselves.
-        zeros = [tuple(map(int, n)) for n in re.findall(r"^LABNEAR (\d+) (\d+)$", run.stdout, re.MULTILINE)]
-        require(len(zeros) == (2 if name == "rows" else int(scene or near)) and all(n[0] for n in zeros)
-                and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
-                f"{name} unexpected near-zero reads")
-        if name in ("rows", "short") or scene or whole or near:
-            votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
-            if name == "near-loop":
-                votes = [("3", "1")] * 2
-            elif name.startswith("forward"):
-                votes = []
-            require(sites == votes, f"{name} unexpected quad exits")
-            continue
         quads = name.startswith("quad") or name == "edges"
         eligible = "1" if name == "quad-loop" else "3"
         require(sites == ([("3", eligible)] if quads else []), f"{name} unexpected quad exits")
