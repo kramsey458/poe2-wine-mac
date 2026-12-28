@@ -43,6 +43,16 @@ A direct draw that stays on the same Metal buffer can now update just the offset
 
 A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-payloads.patch) avoids initializing a full CPU record for each empty slot. This helps programs that reserve large tables before they fill them. See the [offscreen timings and tradeoffs](../../docs/Performance.md#allocating-large-descriptor-heaps).
 
+## Converted shaders across launches
+
+Every DX12 shader is first converted to Apple's intermediate form, then compiled for the GPU. macOS keeps the second result on disk. DXMT used to repeat the first step in every process, for every shader, on the thread that asked for the pipeline. [Patch 59](patches/59-stage-store.patch) and the [store header](stage_store.h) can keep converted vertex, pixel, compute and geometry stages in a private folder. It’s experimental and off by default. [Turn it on](Play.md#stages-kept-between-launches) or [run the checks](RUN.md#stage-store).
+
+This shortens pipeline creation for shaders this Mac has already converted with the same build. It does nothing for a shader seen for the first time, and it does not shorten Apple's own compile when that cache is empty. It never delays or skips a draw, and it adds no wait.
+
+A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. The folder is limited to 512 MiB and drops the least recently used entries first.
+
+The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Metal functions for vertex and pixel stages within one run. Both can be on.
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

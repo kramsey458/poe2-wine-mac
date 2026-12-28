@@ -62,6 +62,21 @@ python3 -IB labs/dxmt/play.py play  --profile "$PROFILE" --source-sha256 "$SOURC
 
 To try translating new stages concurrently, pass `--shaders parallel`. To reuse exact matches and try pairing eligible misses, choose `--shaders reuse-parallel`. These options can make an already parallel workload slower. The default is `--shaders off`. Only the selected game receives the requested flags. Preparation and the three required build probes keep their existing defaults. [Run the optional tests](RUN.md#graphics-pipeline-reuse).
 
+## Stages kept between launches
+
+For a source build that includes patch 59, add `--stage-store verify` to `play` for one session, then `--stage-store reuse`. Verification converts every shader as usual and compares it with the stored copy, so it is never faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
+
+The first session with a new build fills the store. Any savings start with the second. After a normal exit, look for `LABSTORE` in the local log. Do not use `reuse` if `mismatches` is nonzero.
+
+| Count | Meaning |
+| --- | --- |
+| `lookups`, `hits` | Stages requested, and those found in the store |
+| `stored`, `unwritten` | New entries, and entries that could not be saved |
+| `checked`, `mismatches` | Stored stages that matched a fresh conversion, and those that did not |
+| `bad` | Damaged entries that were removed and converted again |
+
+Outside this launcher, set `DXMT_LAB_STAGE_STORE` to `verify` or `reuse` on the DX12 process. `DXMT_LAB_STAGE_STORE_PATH` selects an absolute folder that only your account can write to. `DXMT_LAB_STAGE_STORE_MB` sets the size limit from 16 to 4096.
+
 ## Optional file read experiment
 
 With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).

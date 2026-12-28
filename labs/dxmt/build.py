@@ -41,6 +41,7 @@ SOURCE_PATCHES = (
     "50-buffer-views",
     "51-draw-offsets",
     "52-heap-payloads",
+    "59-stage-store",
 )
 
 
@@ -136,10 +137,11 @@ def apply_series(source, *, from_source):
     if from_source:
         # Only these local headers are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
-        for name in ("present_lead.hpp", "shader_cache.hpp"):
+        for name, folder in (("present_lead.hpp", "src/d3d12"), ("shader_cache.hpp", "src/d3d12"),
+                             ("stage_store.h", "src/winemetal/unix")):
             header = PATCH_DIR.parent / name
             regular(header)
-            with (source / "src/d3d12" / name).open("xb") as dst:
+            with (source / folder / name).open("xb") as dst:
                 dst.write(header.read_bytes())
 
 

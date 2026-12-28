@@ -108,6 +108,18 @@ After timing, each size gets two GPU checks with the last slot of the large heap
 
 For CPU checks under AddressSanitizer and UndefinedBehaviorSanitizer, run `python3 -IB labs/dxmt/tests/check52.py /path/to/patched/src` from the repository root. It extracts the heap and clear methods and supplies synthetic Metal resources. It checks adjacent writes, copied descriptors, grouped reads, both clear methods and failures during allocation or view lookup.
 
+## Stage store
+
+The portable check needs a Mac and Xcode's command line tools. It has no GPU, Wine or game dependency. Pass the patched source directory from a [local build](Play.md#build-and-prove-the-local-combination) that includes patch 59.
+
+```sh
+python3 -IB labs/dxmt/tests/check59.py grid-launch/driver/experiment/src --full-disk
+```
+
+It compiles the patched bridge functions against a mock converter that writes every input it receives into its output. A key that misses an input therefore returns visibly wrong output. The cases change one input at a time and cover a second converter build, every damaged byte and truncation of an entry, links in place of files, concurrent and killed writers, the size limit, folders that cannot be used, and a handle whose shader memory was already released. On Intel code it also covers the paired conversion of patch 42. `--full-disk` fills a small temporary disk image. The check repeats under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+
+To exercise real shaders, run any offscreen case twice with `DXMT_LAB_STAGE_STORE=reuse` and a private `DXMT_LAB_STAGE_STORE_PATH`, then once with `verify`. Use a new executable name for a fresh system cache. Otherwise an earlier run can make the first result look fast.
+
 ## Command allocator reuse
 
 The portable test needs Clang or another C++20 compiler with thread support. It compiles the changed code against mock handles and forces creation races, incomplete program sets, failed allocations and failed mappings. Set `SANITIZE=1` to enable address and undefined behavior checks.

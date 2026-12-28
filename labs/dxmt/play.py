@@ -20,6 +20,7 @@ REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
 TEXTURES = ("off", "verify", "reuse")
+STORES = ("off", "verify", "reuse")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
@@ -48,7 +49,8 @@ def bind(root):
 
 def recipe():
     files = [HERE / name for name in ("run.py", "report.py", "build.py", "llvm.py",
-                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp")]
+                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp",
+                                      "stage_store.h")]
     # The draw probe includes the pattern and shader headers. The dxil case
     # extracts HLSL from filter-dxil.cpp and compiles it with the pinned DXC.
     fixtures = [probe.SOURCES[case] for case in CASES] + ["pattern.h", "shaders.h"]
@@ -204,7 +206,8 @@ def display_ok():
 
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
-                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False):
+                image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
+                stage_store="off"):
     require(isinstance(ready_batches, bool) and (game or not ready_batches),
             "Completion batches require a game launch.")
     require(isinstance(read_tickets, bool) and (game or not read_tickets), "Read tickets require a game launch.")
@@ -212,6 +215,7 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
     require(textures in TEXTURES and (game or textures == "off"), "Invalid texture mode or context.")
+    require(stage_store in STORES and (game or stage_store == "off"), "Invalid stage store mode or context.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -237,6 +241,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["DXMT_LAB_PARALLEL_STAGES"] = "1"
         if textures != "off":
             env.update(DXMT_LAB_LAYOUT=textures, DXMT_LAB_MIP_TRACKERS=textures)
+        if stage_store != "off":
+            env.update(DXMT_LAB_STAGE_STORE=stage_store, DXMT_LAB_STAGE_STORE_PATH=str(home / "Shaders/stages"))
         if ready_batches:
             env["POE_WINE_READY_BATCHES"] = "1"
         if read_tickets:
@@ -377,6 +383,7 @@ def launch(args, account):
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
         textures = getattr(args, "textures", "off")
+        stage_store = getattr(args, "stage_store", "off")
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
@@ -386,10 +393,11 @@ def launch(args, account):
                 "Read tickets require a new grid Wine build and a separate profile.")
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
-                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches)
+                          textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
+                          stage_store=stage_store)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
-                  f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
+                  f"Shader mode {shaders}. Stage store {stage_store}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
                   f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. No launch.")
             return
@@ -421,6 +429,8 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--stage-store", choices=STORES, default="off",
+                           help="Keep converted shader stages across launches")
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
             p.add_argument("--ready-batches", action="store_true",
