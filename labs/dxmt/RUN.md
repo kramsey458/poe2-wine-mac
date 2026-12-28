@@ -362,13 +362,30 @@ These measurements describe synthetic offscreen workloads.
 
 ## Wrong blocks in compressed targets
 
-This check runs offscreen on a Mac, without Wine or a game.
+Both checks run offscreen on a Mac, without Wine or a game.
 
 ```sh
 python3 -IB labs/dxmt/tests/check71.py /path/to/patched/src
+python3 -IB labs/dxmt/tests/check72.py
 ```
 
 `check71.py` takes the function that [patch 71](README.md#wrong-blocks-in-compressed-targets) adds from the patched source. It cuts 78,000 random copies and requires every pixel exactly once, and parts that cover all of their blocks alike. Then it copies into real Metal textures of six formats, from textures and from buffers, half of the time up to an edge that cuts a block. The next pass has to read what the copy wrote. The same copies in one piece show the fault.
+
+`check72.py` compiles a small Metal program that draws into a compressed target and reads it in the next pass. It lists 18 kinds of pass. The renderer may only use kinds that never read a wrong block. On an M5 Pro with macOS 27, 10,000 reads per kind and format:
+
+| Pass with 16 × 16 tiles | `RG11B10` | `RG16F` |
+| --- | --- | --- |
+| Opaque draw over a part of the target | 135 | 25 |
+| Opaque draw over all 380 × 250 pixels | 353 | 198 |
+| Blended, but the shader returns alpha 1 | 224 | 107 |
+| Blended draws and one opaque draw | 81 to 112 | 13 to 46 |
+| Blended or additive draws only, or a shader that reads the old color | 0 | 0 |
+| Opaque after a clear, or without loading the old pixels | 0 | 0 |
+| Any of the opaque draws with 32 × 32 tiles or `PixelFormatView` | 0 | 0 |
+
+The rates change from run to run. All of it fits one rule: a pass is at risk if some of its tiles load their old pixels and others do not, because an opaque draw covers them. That is a conclusion from these results, not something that Apple documents. If another GPU shows no fault at all, both checks say so.
+
+`check68_wine.py layouts` tests the same rules [through DX12](#small-tiles-for-effects). It counts the passes that get small tiles without the option, with `tested` and with `off`, and requires the same pixels every time.
 
 ## Texture setup
 
@@ -447,11 +464,12 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 python3 -IB labs/dxmt/tests/check68_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build
 python3 -IB labs/dxmt/tests/check68_wine.py check /path/to/new-folder --name first
 python3 -IB labs/dxmt/tests/check68_wine.py packed /path/to/new-folder --name both
+python3 -IB labs/dxmt/tests/check68_wine.py layouts /path/to/new-folder --name layouts
 python3 -IB labs/dxmt/tests/check68_wine.py turns /path/to/new-folder --name turns
 python3 -IB labs/dxmt/tests/check68_wine.py bench /path/to/new-folder --name timing
 ```
 
-`check` draws 16 kinds of pass, on both sides of every condition: with and without a depth target, too few sprites, opaque draws in between, four samples, two layers, an occlusion query, a narrow target, and raw words that come in by copy. Both colors, depth and the query must be identical, and only the expected passes may use small tiles. `packed` repeats this with [compressed targets](README.md#compressed-hdr-targets), so that both options meet on the same targets. The renderer's own counts must prove that they did, and raw words next to the sprites must keep every bit. `turns` presents a scene that gets heavier and lighter within a second to a window that is never shown. It records every frame and compares its tiles with the rule in `fight.py`. A dry run must find no difference, and switching must not make a frame later. Do not compare its whole launches with each other. This scene leaves the GPU idle for a third of the time, so the GPU lowers its clock when small tiles save work, and a pass that never changes then takes longer. The two halves of one launch share a clock. `bench` reads the GPU times from the renderer's own log, in alternating processes. On an M5 Pro, medians of 8 processes each:
+`check` draws 16 kinds of pass, on both sides of every condition: with and without a depth target, too few sprites, opaque draws in between, four samples, two layers, an occlusion query, a narrow target, and raw words that come in by copy. Both colors, depth and the query must be identical, and only the expected passes may use small tiles. `packed` repeats this with [compressed targets](README.md#compressed-hdr-targets), so that both options meet on the same targets. The renderer's own counts must prove that they did, and raw words next to the sprites must keep every bit. `layouts` tests the [rules for compressed targets](README.md#wrong-blocks-in-compressed-targets). The other actions switch them off, because they test which passes the option chooses. `turns` presents a scene that gets heavier and lighter within a second to a window that is never shown. It records every frame and compares its tiles with the rule in `fight.py`. A dry run must find no difference, and switching must not make a frame later. Do not compare its whole launches with each other. This scene leaves the GPU idle for a third of the time, so the GPU lowers its clock when small tiles save work, and a pass that never changes then takes longer. The two halves of one launch share a clock. `bench` reads the GPU times from the renderer's own log, in alternating processes. On an M5 Pro, medians of 8 processes each:
 
 | Invented pass | Default tiles | Small tiles |
 | --- | --- | --- |

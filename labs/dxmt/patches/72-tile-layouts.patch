@@ -1,0 +1,54 @@
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -112,6 +112,21 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return wider_grid_ ? 96 : 32;
+   }
+ 
++  // Metal can keep a color target compressed in blocks of 16 x 16 pixels. With tiles of that size, some tiles of a pass may
++  // load their old pixels while others do not, because an opaque draw covers them. On the M5 Pro with macOS 27, the next
++  // pass can then read NaN or magenta from a block, whatever orders the two passes. That also happens in a draw over a
++  // whole target whose edge cuts a tile, and with blending when Metal knows that the alpha is 1. So a pass with such a
++  // target keeps the default tiles, which do not show this. Targets with PixelFormatView stay uncompressed and are safe.
++  // tests/check72.py shows all of it. DXMT_LAB_TILE_LAYOUTS=off allows small tiles anyway.
++  static bool compressible(const RenderEncoderData &pass) {
++    static const bool ignore = env::getEnvVar("DXMT_LAB_TILE_LAYOUTS") == "off";
++    if (ignore) return false;
++    for (const auto &color : pass.colors)
++      if (color.attachment && !(color.attachment->allocation->descriptor->usage() & WMTTextureUsagePixelFormatView))
++        return true;
++    return false;
++  }
++
+   // A small color filter can leave GPU cores idle. On the tested device
+   // a 188 x 106 pass has 24 default tiles and 84 with a 16 x 16 tile.
+   static bool underfilled(const RenderEncoderData &pass, unsigned limit) {
+@@ -202,6 +217,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     bool lead = false;
+     bool texture_lead = false;
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++    unsigned larger_tiles = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -656,6 +672,10 @@ public:
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
++      unsigned larger = 0;
++      for (const auto &s : samples_) larger += s.larger_tiles;
++      if (larger)
++        Logger::info(str::format("LABLARGER ", larger));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+     }
+   }
+@@ -906,6 +926,10 @@ public:
+             }
+             if (data->use_visibility_result)
+               render_pass_info.visibility_buffer = visibility_buffer;
++            if (render_pass_info.tile_width && compressible(*data)) {
++              render_pass_info.tile_width = render_pass_info.tile_height = 0;
++              if (timing_) ++scope.inflight.stats.larger_tiles;
++            }
+           }
+           if (data->cmd_prepass_tail->type != WMTComputeCommandNop) {
+             if (timing_) ++scope.inflight.stats.compute;

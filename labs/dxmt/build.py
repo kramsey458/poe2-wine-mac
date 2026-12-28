@@ -51,6 +51,8 @@ SOURCE_PATCHES = (
     "68-effect-tiles",
     "68-pass-pixels",
     "71-copy-blocks",
+    "72-tile-layouts",
+    "73-effect-depth",
 )
 
 

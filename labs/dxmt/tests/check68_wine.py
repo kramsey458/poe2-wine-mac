@@ -4,6 +4,7 @@
 setup  clones a clean engine, installs one source-built driver and compiles the fixture.
 check  both sides of every condition: the same pixels, depth and query, and small tiles only where expected.
 packed the same with compressed color targets (patch 56), alone and together with small tiles on the same targets.
+layouts the rules of patches 72 and 73: no small tiles on compressible targets, and with a depth target only when asked for.
 bench  GPU time of heavy passes from the renderer's own log, in whole alternating processes.
 turns  presents a restless scene to a window that is never shown. The driver, its recorder and fight.py must agree
        on the tiles of every frame, and a dry run must find no difference and no cost of switching.
@@ -26,6 +27,7 @@ import passes
 import run as probe
 
 OPTION = "DXMT_LAB_EFFECT_TILES"
+RULE = "DXMT_LAB_TILE_LAYOUTS"  # The other actions test the choice of passes, so they switch this rule off.
 
 
 def setup(work, engine, build):
@@ -59,6 +61,7 @@ def launch(work, name, value, args, extra=()):
     probe.require(not log.exists(), "Choose a new run name.")
     if value:
         env[OPTION] = value
+    env.setdefault(RULE, "off")
     try:
         probe.command([env["WINELOADER"], r"C:\effects12.exe", *map(str, args)], work / "Prefix/drive_c", env, log, 110)
     finally:
@@ -123,6 +126,26 @@ def packed(work, name, extra=()):
           f"{census['1', '1'][0]} of {whole} attached targets were compressible, {census['1', '1'][3]} copies needed exact words")
 
 
+def layouts(work, name, extra=()):
+    plain, seen = None, {}
+    for rule in ("strict", "tested", "off"):
+        for compress in (False, True):
+            arm = f"{name}-{rule}{int(compress)}"
+            rows, count, _ = trial(work, arm, "1", extra=[*extra, (RULE, rule)] + [("DXMT_LAB_PACKED_COLOR", "1")] * compress)
+            plain = plain or rows
+            probe.require(rows == plain, f"{arm}: the pixels, depth or query differ")
+            text = (work / (arm + ".log")).read_text(errors="replace")
+            chosen = [r[0] for r in rows if int(r[1])]
+            # Every chosen pass stores its depth target, and one of them writes it. Compressed targets exclude all of them.
+            allowed = {"strict": [], "tested": [] if compress else [n for n in chosen if n != "depth-write"], "off": chosen}[rule]
+            larger = sum(map(int, re.findall(r"LABLARGER (\d+)", text)))
+            probe.require("depth-write" in chosen and count == [len(allowed)] and larger == len(chosen) - len(allowed),
+                          f"{arm}: small tiles in {count} passes and refused in {larger}, expected {len(allowed)} and {len(chosen) - len(allowed)}")
+            seen[arm] = len(allowed)
+    print(f"PASS small tiles in {list(seen.values())} of {len(chosen)} passes under strict, tested and off, each without and with compressed targets. "
+          "All pixels, depth and queries are the same")
+
+
 def bench(work, name, cycles, repeats, extra=()):
     seen = {}
     for c in range(cycles):
@@ -182,7 +205,7 @@ def turns(work, name, frames, extra=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("setup", "check", "packed", "bench", "turns"))
+    parser.add_argument("action", choices=("setup", "check", "packed", "layouts", "bench", "turns"))
     parser.add_argument("work", type=Path)
     parser.add_argument("--engine", type=Path, help="setup: clean grid Wine engine")
     parser.add_argument("--build", type=Path, help="setup: output folder of iterate.py build or build.py")
@@ -201,6 +224,8 @@ def main():
         check(work, a.name, a.set)
     elif a.action == "packed":
         packed(work, a.name, a.set)
+    elif a.action == "layouts":
+        layouts(work, a.name, a.set)
     elif a.action == "turns":
         turns(work, a.name, a.frames, a.set)
     else:
