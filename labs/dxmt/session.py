@@ -87,10 +87,11 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56.
+# The shader store needs patch 59, and stalls needs patch 61. The next three need patches 53, 57 and 56, the last three patch 68.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
+SPRITES, SPRITES_ABBA = "effect-tiles", "effect-tiles-abba"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -100,9 +101,12 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),
+    SPRITES: dict(DXMT_LAB_EFFECT_TILES="1"),
+    SPRITES_ABBA: dict(DXMT_LAB_EFFECT_TILES="abba"),
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
-APART = ((VERIFY, REUSE), (RECORDS, NEAR))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), (SPRITES, SPRITES_ABBA))
 
 
 def require(ok, message):

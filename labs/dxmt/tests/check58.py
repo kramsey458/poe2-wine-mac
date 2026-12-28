@@ -46,11 +46,14 @@ def build(source, folder, arch, sanitize=None, name="check58.m"):
 
 
 class Run:
+    settings = {}  # check68.py repeats every case with pixel counts.
+
     def __init__(self, exe, folder, mode, rule="1,20000,64,0", hitches="all", record=True, code=0, extra=()):
         self.path = folder / f"{mode}.{rule}.{hitches}.{record}.bin"
         env = {k: v for k, v in os.environ.items() if not k.startswith("DXMT_")}
         env.setdefault("MTL_DEBUG_LAYER", "0" if mode in ("screen", "cost") else "1")
         env.update(ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="exitcode=66")  # Any report fails the case.
+        env.update(self.settings)
         if hitches:
             env["DXMT_LAB_HITCHES"] = hitches
         if record:
@@ -198,6 +201,7 @@ def functional(exe, folder):
 
     r = Run(exe, folder, "threads")
     loss = passes.losses(r.capture)
+    assert not any(h.flags & (passes.OVERFLOW | passes.NO_BUFFER) for h in r.heads.values()), "More command buffers than a frame records"
     assert sorted(r.heads) == list(range(1, 61)) and not loss["missed_passes"] and r.pixels == plain.pixels, loss
     side = 0
     for f in r.frames:

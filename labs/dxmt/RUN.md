@@ -330,9 +330,11 @@ Each timing measures descriptor creation, population and release. It excludes co
 
 With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src` on an Apple silicon Mac. It calls the patched Metal bridge directly with an invented scene of 125 passes and compares every recorded number with what the scene asked for. It also covers lost display callbacks, full storage, a stopped writer, a command buffer that never runs, a pass that is still open when its frame's storage is reused, four threads that encode at once and a killed process. Add `--arch arm64` for the native control, `--sanitize address` or `--sanitize thread` to run the same checks under a sanitizer, `--measure 6` for the cost of recording, or `--calls` for the cost of single recorder calls. `--measure` opens a small window that takes no input.
 
-`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. [Record freezes and what a fight costs](Capture.md) explains how to use it.
+`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. `python3 -IB labs/dxmt/FightCheck.py` tests the reader for the slowest fight frames on invented recordings. [Record freezes and what a fight costs](Capture.md) explains how to use it.
 
 `session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, a game that dies while it starts, a restarted Mac, failed clones and links that lead elsewhere. It starts no Wine and opens no window. One test compares the copy's settings with the launcher's own source. It is skipped unless `KESTREL_SOURCE` names a git checkout of the launcher with its release tags. A copied list is always compared.
+
+With [the pixel counts of patch 68](patches/68-pass-pixels.patch) applied, `python3 -IB labs/dxmt/tests/check68.py /path/to/patched/src` first compares them with a scene whose covered pixels are known exactly. It has scissored layers, draws behind others, discarded pixels, four samples per pixel, an indirect draw, the game's own occlusion query and more pipeline changes than there is room for. Then it repeats every case of `check58.py` with the counts on. It takes the same `--arch` and `--sanitize` options and opens no window.
 
 ### What the recorder keeps
 
@@ -359,6 +361,29 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 - When two stages run at the same moment, the reader gives each half of that moment. Row totals therefore match the GPU time. How a shared moment is divided is an assumption.
 - Counts for indirect draws exclude the vertices and instances, which exist only in GPU memory.
 - The numbers describe the presenting queue. Work on other queues has its own total.
+- `DXMT_LAB_PASSES_PIXELS=1` adds one number per pipeline and pass: the samples that passed the depth test and were not discarded. Pixels that were shaded and then rejected are missing, so they make the others look dearer. A pass in which the game runs its own occlusion query keeps the game's counters and reports zero. A frame with more than 8,192 pipeline changes has no counts. In an invented scene of blended sprites the counts cost less than the measurement could resolve, about 2 %. Inside the game this has not been measured.
+
+## Small tiles for effects
+
+`python3 -IB labs/dxmt/tests/check68_wine.py` tests [effect tiles](README.md#effects-in-many-layers) through DX12 and Wine in a new private prefix, without a window. It needs llvm-mingw in `PATH`, a clean Wine engine and a driver build.
+
+```sh
+python3 -IB labs/dxmt/tests/check68_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build
+python3 -IB labs/dxmt/tests/check68_wine.py check /path/to/new-folder --name first
+python3 -IB labs/dxmt/tests/check68_wine.py bench /path/to/new-folder --name timing
+```
+
+`check` draws 14 kinds of pass, on both sides of every condition: with and without a depth target, too few sprites, opaque draws in between, four samples, two layers, an occlusion query, a narrow target. Both colors, depth and the query must be identical, and only the expected passes may use small tiles. `bench` reads the GPU times from the renderer's own log, in alternating processes. On an M5 Pro, medians of 8 processes each:
+
+| Invented pass | Default tiles | Small tiles |
+| --- | --- | --- |
+| 600 sprites spread over 2400 × 1350 | 7.36 ms | 6.91 ms |
+| The same sprites stacked in the middle | 11.70 ms | 9.58 ms |
+| 60 sprites at 600 × 338 | 0.41 ms | 0.26 ms |
+| One costly layer at 600 × 338 | 0.31 ms | 0.25 ms |
+| 200 tiny, cheap sprites at 2400 × 1350 | 0.05 ms | 0.07 ms |
+
+**These are fixture results, one pass at a time.** In a game other passes can fill idle GPU cores meanwhile, so less may remain.
 
 ## Freeze causes
 

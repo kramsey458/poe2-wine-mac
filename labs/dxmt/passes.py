@@ -33,8 +33,8 @@ AMBIGUOUS = b"LABHITCH ambiguous=1"
 # Why a gap happened: the present ticket of the late frame, one word for the
 # cause and optional numbers. freezes.py writes these from the record of patch 61.
 CAUSE = re.compile(rb"LABGAP n=(\d+) cause=([\w+.-]+)((?: \w+=[\w.+-]+)*)")
-KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER = [
-    1 << i for i in range(11)]
+KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER, COUNTED = [
+    1 << i for i in range(12)]
 RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
 WHOLE, COPY_SOURCE, COPY_TARGET, SOURCE_PLACED, TARGET_PLACED = [1 << i for i in range(5)]
 PACKED = 92 # R11G11B10_FLOAT
@@ -63,8 +63,8 @@ def mix(h):
 class Frame:
     """One present. Pass details are decoded only when someone asks."""
 
-    def __init__(self, head, source=None, offset=0, rows=None, psos=None):
-        self.head, self.source, self.offset, self._rows, self._psos = head, source, offset, rows, psos
+    def __init__(self, head, source=None, offset=0, rows=None, psos=None, covered=None):
+        self.head, self.source, self.offset, self._rows, self._psos, self._covered = head, source, offset, rows, psos, covered
 
     @property
     def kept(self):
@@ -99,6 +99,15 @@ class Frame:
         at = self.offset + HEAD.size + h.buffers * BUFFER.size + h.rows * ROW.size + h.psos * PSO.size
         return [Copy(*COPY.unpack_from(self.source, at + i * COPY.size)) for i in range(h.copies)]
 
+    def covered(self):
+        """Samples that each entry of psos() put on screen. None unless the recorder counted them."""
+        if self._covered is not None:
+            return self._covered
+        h = self.head
+        if self.source is None or not h.flags & COUNTED:
+            return None
+        return list(struct.unpack_from(f"<{h.psos}Q", self.source, self.offset + h.bytes - 8 * h.psos))
+
 
 class Capture:
     def __init__(self, frames, every, slow_us, block=0, legacy=False, torn=0, limit=0, opened=0, wall=0):
@@ -124,6 +133,7 @@ def read_binary(data):
     while at + HEAD.size <= size:
         h = Head(*HEAD.unpack_from(data, at))
         want = HEAD.size + h.buffers * BUFFER.size + h.rows * ROW.size + h.psos * PSO.size + h.copies * COPY.size
+        want += 8 * h.psos if h.flags & COUNTED else 0
         if h.magic != FRAME or h.bytes != want or h.ticket <= prior or h.buffers > 128 or h.rows > 1024 or h.psos > 4096 or h.copies > 256:
             raise ValueError(f"Damaged frame record at byte {at}.")
         if at + want > size:
@@ -291,9 +301,8 @@ def shares(rows, queue=None):
 
 
 def shape(row):
-    """What identifies a pass apart from its size and shaders."""
-    return (row.kind, row.samples, row.layers if row.layers > 1 else 0, row.formats, row.load, row.store,
-            row.flags & (RESOLVE | SMALL_TILES))
+    """What identifies a pass apart from its size and shaders. An option can change its tile size from frame to frame."""
+    return (row.kind, row.samples, row.layers if row.layers > 1 else 0, row.formats, row.load, row.store, row.flags & RESOLVE)
 
 
 class Signatures:

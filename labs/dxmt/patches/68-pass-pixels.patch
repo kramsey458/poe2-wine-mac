@@ -1,0 +1,228 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -613,10 +613,10 @@ static struct h_stamp h_stamp_get(uintptr_t cookie, uint64_t ticket) {
+ #include <sys/uio.h>
+ #include <time.h>
+ enum { P_FRAMES = 64, P_STORES = 16, P_ROWS = 1024, P_PSOS = 4096, P_BUFFERS = 128, P_COPIES = 256, P_PENDING = 256,
+-       P_QUEUES = 8, P_TAGS = 1 << 16, P_LATE = 32, P_STUCK = 48 };
++       P_QUEUES = 8, P_TAGS = 1 << 16, P_LATE = 32, P_STUCK = 48, P_MARKS = 1 << 13 };
+ enum { P_RENDER, P_COMPUTE, P_BLIT };
+ enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
+-       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024 };
++       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048 };
+ enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16 };
+ enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
+ 
+@@ -650,6 +650,11 @@ struct p_row {
+ struct p_pso { uint16_t row, state; uint32_t shader, pipeline, draws, instances, vertices; };
+ // Copies with a render target on either side. Format 0 is a buffer.
+ struct p_copy { uint16_t row, width, height, source, target; uint8_t flags, level; uint32_t count; uint64_t pixels; };
++// DXMT_LAB_PASSES_PIXELS=1 also has the GPU count the samples that each
++// pipeline puts on screen: past the depth and stencil test, not discarded.
++// A frame with P_COUNTED ends with one 64-bit count for each p_pso. Passes in
++// which the game counts samples itself keep its counters and stay at zero.
++struct p_mark { uint32_t row, shader, pipeline; };
+ _Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && sizeof(struct p_buffer) == 40 &&
+                sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24, "Capture layout");
+ 
+@@ -658,13 +663,15 @@ _Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && si
+ // this store then, and such a store is never handed out again.
+ struct p_store {
+   id<MTLCounterSampleBuffer> samples;
+-  _Atomic(uint32_t) row_count, pso_count, copy_count;
++  id<MTLBuffer> covered; // one count for each mark, or nil
++  _Atomic(uint32_t) row_count, pso_count, copy_count, mark_count;
+   // One more than the previous entry of the same pass, or 0. A pass is encoded
+   // by one thread, so that thread alone reads and writes its entries.
+   uint16_t prior_pso[P_PSOS], prior_copy[P_COPIES];
+   struct p_row rows[P_ROWS];
+   struct p_pso psos[P_PSOS];
+   struct p_copy copies[P_COPIES];
++  struct p_mark marks[P_MARKS];
+ };
+ struct p_frame {
+   struct p_head head;
+@@ -682,14 +689,15 @@ struct p_live {
+   struct p_row *row;
+   struct p_pso *pso;
+   uint32_t last_pso, last_copy, state;
+-  bool depth;
++  bool depth, counts;
++  obj_handle_t marked;
+ };
+ // Handle to numbers. Written at creation. A reused address is overwritten.
+ struct p_tag { _Atomic(uint64_t) key, a, b; };
+ 
+ static struct { uint32_t every, slow_us, limit_mb, block; } p_rule = {7, 20000, 1024, 0};
+ static const char *p_path;
+-static bool p_ready;
++static bool p_ready, p_pixels;
+ static os_unfair_lock p_lock = OS_UNFAIR_LOCK_INIT, p_tag_lock = OS_UNFAIR_LOCK_INIT;
+ static struct p_frame *p_frames, *p_open;
+ static struct p_store *p_free[P_STORES];
+@@ -721,6 +729,8 @@ static bool p_on(void) {
+     }
+     p_rule.every = v[0]; p_rule.slow_us = v[1]; p_rule.limit_mb = v[2]; p_rule.block = v[3];
+     p_path = path;
++    const char *pixels = getenv("DXMT_LAB_PASSES_PIXELS");
++    p_pixels = pixels && !strcmp(pixels, "1");
+     enabled = true;
+   });
+   return enabled;
+@@ -841,6 +851,13 @@ static void p_setup(id<MTLDevice> device) {
+       if (!s) break;
+       memset(s, 0, sizeof(*s)); // Touch the pages now, not while encoding.
+       if (!(s->samples = [device newCounterSampleBufferWithDescriptor:d error:nil])) { free(s); break; }
++      // Tracked, this buffer would order all passes that write to it.
++      if (p_pixels && !(s->covered = [device newBufferWithLength:P_MARKS * sizeof(uint64_t)
++                                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked])) {
++        [s->samples release];
++        free(s);
++        break;
++      }
+       p_free[p_free_count++] = s;
+     }
+     [d release];
+@@ -879,6 +896,7 @@ static void p_open_locked(void) {
+     atomic_store_explicit(&f->store->row_count, 0, memory_order_relaxed);
+     atomic_store_explicit(&f->store->pso_count, 0, memory_order_relaxed);
+     atomic_store_explicit(&f->store->copy_count, 0, memory_order_relaxed);
++    atomic_store_explicit(&f->store->mark_count, 0, memory_order_relaxed);
+   }
+   ++p_next;
+   p_open = f;
+@@ -1018,8 +1036,8 @@ static struct p_row *p_row(id<MTLCommandBuffer> cmd, unsigned kind, unsigned *sa
+   struct p_store *s = t->store;
+   t->row = NULL;
+   t->pso = NULL;
+-  t->encoder = t->pipeline = 0;
+-  t->depth = false;
++  t->encoder = t->pipeline = t->marked = 0;
++  t->depth = t->counts = false;
+   t->last_pso = t->last_copy = t->state = 0;
+   const uint32_t i = atomic_fetch_add_explicit(&s->row_count, 1, memory_order_relaxed);
+   if (i >= P_ROWS) return NULL;
+@@ -1071,6 +1089,7 @@ static void p_render(id<MTLCommandBuffer> cmd, MTLRenderPassDescriptor *d, const
+   a.endOfVertexSampleIndex = s + 1;
+   a.startOfFragmentSampleIndex = s + 2;
+   a.endOfFragmentSampleIndex = s + 3;
++  if ((p_now.counts = p_now.store->covered && !info->visibility_buffer)) d.visibilityResultBuffer = p_now.store->covered;
+ }
+ // Same encoders as the plain calls, plus two timestamps. NULL falls back.
+ static id<MTLComputeCommandEncoder> p_compute(id<MTLCommandBuffer> cmd, bool concurrent) {
+@@ -1126,6 +1145,24 @@ static void p_use(struct p_live *t, obj_handle_t handle) {
+   t->pso = &s->psos[i];
+   *t->pso = (struct p_pso){.row = t->row - s->rows, .state = t->state, .shader = shader, .pipeline = pipeline};
+ }
++// Every change of pipeline gets a counter of its own. Metal does not allow the
++// same offset twice in a pass, and the worker adds them up.
++static struct p_live *p_counting(obj_handle_t encoder) {
++  return p_on() && p_now.row && p_now.counts && p_now.encoder == encoder ? &p_now : NULL;
++}
++static void p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t pipeline) {
++  if (pipeline == t->marked) return;
++  t->marked = pipeline;
++  struct p_store *s = t->store;
++  const uint32_t i = atomic_fetch_add_explicit(&s->mark_count, 1, memory_order_relaxed);
++  if (i >= P_MARKS) {
++    [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
++    return;
++  }
++  const struct p_tag *tag = p_get(pipeline);
++  s->marks[i] = (struct p_mark){t->row - s->rows, tag ? (uint32_t)tag->a : 0, tag ? (uint32_t)tag->b : 0};
++  [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * sizeof(uint64_t)];
++}
+ static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsigned indirect) {
+   struct p_row *r = t->row;
+   r->draws += indirect ? indirect : 1;
+@@ -1302,8 +1339,8 @@ static bool p_append(const struct iovec *v, int count) {
+       return false;
+     }
+     p_written = sizeof(file);
+-    fprintf(stderr, "\nLABPASSES on every=%u slowUs=%u limitMB=%u block=%u stores=%u\n",
+-            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count);
++    fprintf(stderr, "\nLABPASSES on every=%u slowUs=%u limitMB=%u block=%u stores=%u%s\n",
++            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count, p_pixels ? " pixels=1" : "");
+   }
+   size_t size = 0;
+   for (int i = 0; i < count; ++i) size += v[i].iov_len;
+@@ -1315,7 +1352,30 @@ static bool p_append(const struct iovec *v, int count) {
+   p_written += size;
+   return true;
+ }
++// Samples for each entry of s->psos. False if any counter is missing.
++static bool p_cover(struct p_store *s, unsigned rows, unsigned psos, uint64_t *out) {
++  static uint16_t first[P_ROWS], next[P_PSOS];
++  const uint32_t marks = atomic_load_explicit(&s->mark_count, memory_order_acquire);
++  const uint64_t *seen = s->covered.contents;
++  if (marks > P_MARKS) return false;
++  memset(first, 0, rows * sizeof(*first));
++  for (unsigned i = 0; i < psos; ++i) {
++    out[i] = 0;
++    if (s->psos[i].row >= rows) continue;
++    next[i] = first[s->psos[i].row];
++    first[s->psos[i].row] = i + 1;
++  }
++  for (unsigned i = 0; i < marks; ++i) {
++    const struct p_mark *m = &s->marks[i];
++    unsigned n = m->row < rows ? first[m->row] : 0;
++    while (n && (s->psos[n - 1].pipeline != m->pipeline || s->psos[n - 1].shader != m->shader)) n = next[n - 1];
++    if (!n) return false;
++    out[n - 1] += seen[i];
++  }
++  return true;
++}
+ static bool p_write(struct p_frame *f, uint64_t lost) {
++  static uint64_t covered[P_PSOS];
+   static struct WMTTimeRange main_[P_BUFFERS], rest[P_BUFFERS];
+   struct p_head *h = &f->head;
+   struct p_store *s = f->store;
+@@ -1383,15 +1443,17 @@ static bool p_write(struct p_frame *f, uint64_t lost) {
+     h->rows = rows;
+     h->psos = psos - h->missed_psos;
+     h->copies = copies - h->missed_copies;
++    if (s->covered && !(h->flags & (P_UNFINISHED | P_OVERFLOW)) && p_cover(s, rows, h->psos, covered)) h->flags |= P_COUNTED;
+   }
+   h->magic = 0x46534150; // PASF
+   h->lost = lost;
+-  const struct iovec v[5] = {{h, sizeof(*h)}, {f->buffers, h->buffers * sizeof(struct p_buffer)},
++  const struct iovec v[6] = {{h, sizeof(*h)}, {f->buffers, h->buffers * sizeof(struct p_buffer)},
+                              {keep ? s->rows : NULL, h->rows * sizeof(struct p_row)},
+                              {keep ? s->psos : NULL, h->psos * sizeof(struct p_pso)},
+-                             {keep ? s->copies : NULL, h->copies * sizeof(struct p_copy)}};
+-  h->bytes = (uint32_t)(v[0].iov_len + v[1].iov_len + v[2].iov_len + v[3].iov_len + v[4].iov_len);
+-  return p_append(v, keep ? 5 : 1);
++                             {keep ? s->copies : NULL, h->copies * sizeof(struct p_copy)},
++                             {covered, h->flags & P_COUNTED ? h->psos * sizeof(*covered) : 0}};
++  h->bytes = (uint32_t)(v[0].iov_len + v[1].iov_len + v[2].iov_len + v[3].iov_len + v[4].iov_len + v[5].iov_len);
++  return p_append(v, h->flags & P_COUNTED ? 6 : keep ? 5 : 1);
+ }
+ static void p_drain(void *unused) {
+   (void)unused;
+@@ -1415,6 +1477,10 @@ static void p_drain(void *unused) {
+     os_unfair_lock_unlock(&p_lock);
+     bool written;
+     @autoreleasepool { written = p_write(f, lost); }
++    if (f->store && f->store->covered && !stuck) { // The GPU skips a counter without draws. Leave none behind.
++      const uint32_t n = atomic_load_explicit(&f->store->mark_count, memory_order_relaxed);
++      memset(f->store->covered.contents, 0, (n < P_MARKS ? n : P_MARKS) * sizeof(uint64_t));
++    }
+     os_unfair_lock_lock(&p_lock);
+     p_lost += !written;
+     // A command buffer that never finished can still write to its storage.
+@@ -2668,6 +2734,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
++  struct p_live *const counting = p_counting(params->encoder);
+   while (next) {
+     switch ((enum WMTRenderCommandType)next->type) {
+     default:
+@@ -2754,6 +2821,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandSetPSO: {
+       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
+       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
++      if (counting) p_mark(counting, encoder, body->pso);
+       break;
+     }
+     case WMTRenderCommandSetDSSO: {

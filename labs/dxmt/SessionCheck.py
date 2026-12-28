@@ -733,7 +733,8 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
+                              ("pixels", "PASSES_PIXELS"), ("effect-tiles", "EFFECT_TILES"), ("effect-tiles-abba", "EFFECT_TILES")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -748,11 +749,14 @@ class Record(Case):
         self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
         self.assertEqual(snapshot(self.top), before)
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
-        for mode, other, reads, setting, off in (("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO"),
-                                                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS")):
-            left_out = {"stage-store-" + other, reads}
+        self.refused("effect-tiles or effect-tiles-abba, not both", "record", "idle", "--option", "effect-tiles-abba", "--option", "effect-tiles")
+        for mode, other, reads, setting, off, tiles, value in (
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-abba", "1"),
+                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles", "abba")):
+            left_out = {"stage-store-" + other, reads, tiles}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS")], ["1", None, "1", "1"])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "PASSES_PIXELS", "EFFECT_TILES")],
+                             ["1", None, "1", "1", "1", value])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -763,7 +767,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES"} & set(self.env))
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"

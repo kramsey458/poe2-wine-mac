@@ -395,6 +395,16 @@ static void finish(void) {
   dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
 }
 
+// Both recorders write in the background. A busy Mac can be behind at the end.
+static void written(void) {
+  for (unsigned i = 0; i < 8 && p_worker; ++i) dispatch_sync(p_worker, ^{});
+  for (bool busy = true; busy; usleep(busy ? 200 : 0)) {
+    os_unfair_lock_lock(&h_lock);
+    busy = h_printing;
+    os_unfair_lock_unlock(&h_lock);
+  }
+}
+
 static void run_pass(obj_handle_t cmd, const struct pass *p) {
   obj_handle_t encoder;
   if (p->kind == P_COMPUTE) {
@@ -524,12 +534,15 @@ static void answer(Quiet *q, double when) {
 }
 
 // Offscreen cases. Display times are synthetic: 10 ms apart unless changed.
+// They start this many seconds ahead. A busy Mac needs longer than 10 ms for a
+// frame, and no picture may appear before it was asked for.
+enum { AHEAD = 30 };
 static int offscreen(const char *mode) {
   const bool halt = !strcmp(mode, "halt"), flood = !strcmp(mode, "flood"), stall = !strcmp(mode, "stall"),
              stuck = !strcmp(mode, "stuck"), die = !strcmp(mode, "kill"), answers = !strcmp(mode, "answers");
   const unsigned count = stall ? 100 : stuck || answers || !strcmp(mode, "limit") ? 90 : 40;
   obj_handle_t never = 0;
-  double shown = CACurrentMediaTime() + 1;
+  double shown = CACurrentMediaTime() + AHEAD;
   if (!strcmp(mode, "truth")) event = make(_MTLDevice_newSharedEvent, (obj_handle_t)device);
   begin();
   for (unsigned i = 1; i <= count; ++i) {
@@ -556,7 +569,7 @@ static int offscreen(const char *mode) {
   }
   if (never) plain(_MTLCommandBuffer_commit, never);
   finish();
-  for (unsigned i = 0; i < 8 && p_worker; ++i) dispatch_sync(p_worker, ^{});
+  written();
   printf("PIXELS %016llx\n", (unsigned long long)pixels());
   return 0;
 }
@@ -598,7 +611,7 @@ static void late(void) {
   const dispatch_semaphore_t parked = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
   const obj_handle_t other = number(_MTLDevice_newCommandQueue, (obj_handle_t)device, 32);
   const struct side_pass *s = side_pass(3);
-  double shown = CACurrentMediaTime() + 1;
+  double shown = CACurrentMediaTime() + AHEAD;
   begin();
   for (unsigned i = 1; i <= 80; ++i) {
     if (i == 2)
@@ -627,18 +640,26 @@ static void late(void) {
   finish();
 }
 // Four queues on four threads next to the renderer. Each thread alternates
-// between two command buffers, so their passes interleave in one store.
+// between two command buffers, so their passes interleave in one store. A few
+// rounds a frame, or a busy Mac fits more buffers into one than are recorded.
 static void threads(void) {
+  enum { ROUNDS = 5 };
   __block _Atomic(bool) stop = false;
+  __block _Atomic(unsigned) now = 0;
   const dispatch_group_t group = dispatch_group_create();
-  double shown = CACurrentMediaTime() + 1;
+  double shown = CACurrentMediaTime() + AHEAD;
   begin();
   for (unsigned k = 0; k < 4; ++k) {
     const struct side_pass *s = side_pass(3 * k);
     const obj_handle_t other = number(_MTLDevice_newCommandQueue, (obj_handle_t)device, 32);
     dispatch_group_enter(group);
     [NSThread detachNewThreadWithBlock:^{
+      unsigned frame = 0, left = ROUNDS;
       while (!atomic_load(&stop)) @autoreleasepool {
+        const unsigned current = atomic_load(&now);
+        if (current != frame) { frame = current; left = ROUNDS; }
+        if (!left) { usleep(100); continue; }
+        --left;
         const obj_handle_t cmd[2] = {make(_MTLCommandQueue_commandBuffer, other), make(_MTLCommandQueue_commandBuffer, other)};
         for (unsigned i = 0; i < 4; ++i) side_encode(cmd[i & 1], s);
         for (unsigned i = 0; i < 2; ++i) plain(_MTLCommandBuffer_commit, cmd[i]);
@@ -648,7 +669,7 @@ static void threads(void) {
       dispatch_group_leave(group);
     }];
   }
-  for (unsigned i = 1; i <= 60; ++i) step(&shown);
+  for (unsigned i = 1; i <= 60; ++i) { atomic_store(&now, i); step(&shown); }
   atomic_store(&stop, true);
   dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
   finish();
@@ -759,7 +780,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "cost")) { cost(); return 0; }
     if (!strcmp(argv[1], "late") || !strcmp(argv[1], "threads")) {
       (argv[1][0] == 'l' ? late : threads)();
-      for (unsigned i = 0; i < 8 && p_worker; ++i) dispatch_sync(p_worker, ^{});
+      written();
       printf("PIXELS %016llx\n", (unsigned long long)pixels());
       return 0;
     }

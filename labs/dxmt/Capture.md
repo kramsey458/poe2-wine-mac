@@ -134,8 +134,11 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |
+| `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
+| `effect-tiles` | Experiment, patch 68. Smaller GPU tiles for passes made of blended effects. [What it does](README.md#effects-in-many-layers) |
+| `effect-tiles-abba` | The same, switched on and off every 240 frames, so that one launch compares both. It cannot be combined with `effect-tiles`. |
 
-The patches of the three experiments are not part of this branch. Use a build that has them and the recorder.
+Patches 53, 56 and 57 are not part of this branch. Use a build that has them and the recorder.
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 
@@ -146,6 +149,35 @@ If a check ever finds a wrong shader, that renderer build converts everything as
 - **GPU busy time** compares added GPU time with the clock. The reader warns when frames overlap, because their times then count twice.
 - **Growth** lists the passes that got more expensive in the fight, split into **passes**, **pixels**, **draws** and **per draw**. The split is arithmetic. It does not name a cause.
 
-Two fights are never the same, so a difference between two recordings is not the effect of an option.
+### Find what makes the worst fight frames slow
+
+`report` compares averages. This reads the same recording and compares a median quiet frame with fight frames near the median, the 95th and the 99th percentile of GPU time. It takes a few seconds.
+
+```sh
+python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --timeline
+python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --quiet 20:55 --fight 70:150
+```
+
+The first command lists the launch in steps of five seconds, so that you can pick the two ranges. Without ranges, the reader picks them itself. `--other FILE` takes the quiet part from another recording.
+
+Add `--option pixels` when you record. **Without it, nobody can tell whether effects cost more because they cover more, lie in more layers, or use a dearer shader.**
+
+| Part | How to read it |
+| --- | --- |
+| Longest display intervals | How many of them the GPU filled with work. If most were not filled, the GPU is not the reason. Read the long gaps instead. |
+| Growth table | One line per pass. The five columns **passes**, **pixels**, **draws**, **rest** and **clock** add up to its growth at p95. |
+| **rest** | More layers, more covered pixels or a dearer shader. Only the next table can separate these. |
+| Covered pixels | Only with `--option pixels`. **layers** is how often the pass drew over its own area. **ns** is the GPU time for each covered pixel. The growth at p95 is split into **more** covered pixels, **dearer** ones and the clock. Below it, the shaders whose covered pixels rose most. |
+| **clock** | How much longer passes with unchanged work took. Heat, power and other programs cause this. |
+| Counts explain … % | Whether a pass follows its draws, instances and vertices from frame to frame. A low value points to layers and covered pixels. |
+| Most likely targets | Up to five, by growth at p95, each with an experiment and how to judge it. |
+
+Two fights are never the same, so a difference between two recordings is not the effect of an option. An option that alternates within one launch avoids this. After a launch with `--option effect-tiles-abba`, compare its two halves:
+
+```sh
+python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 70:150
+```
+
+This pairs neighbouring blocks of 240 frames, which see nearly the same scene. It prints the change of the passes that can get small tiles, of all other passes and of the whole frame, each with its uncertainty. It needs at least 45 seconds with effects.
 
 [The recorder's rules, measured cost and limits](RUN.md#pass-recorder) are in the lab notes. With a lab profile from the [Finder menu](Desk.md), `./DXMT.command capture` records one launch of that profile instead.

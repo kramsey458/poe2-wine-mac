@@ -61,6 +61,16 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+[Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
+
+## Effects in many layers
+
+A fight stacks blended sprites on a small part of the screen. The GPU divides a pass into tiles, and with its default size a few tiles then hold most of the work. [Patch 68](patches/68-effect-tiles.patch) can split such passes into 16 × 16 tiles, so that more cores share it. The shaders, samples, blending order and pixels stay the same.
+
+Set `DXMT_LAB_EFFECT_TILES=1`, or `abba` to alternate every 240 presents. It is off by default and needs Apple GPU family 9 or newer. A pass qualifies if it has a depth target, one sample and one layer, at most one opaque draw for every four blended ones, and no resolve, query or shader that writes memory. A target with more than 512 default tiles also needs 128 blended instances, because small tiles add a fixed price to large passes. The [small filters](#small-filters-in-050) below cover passes without depth.
+
+In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster by about a sixth and passes at reduced size by a tenth to a third. A large pass with little to shade got slower, by up to a tenth of a millisecond. The effect in a real fight has not been measured.
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

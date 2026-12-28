@@ -44,6 +44,8 @@ SOURCE_PATCHES = (
     "58-pass-capture",
     "59-stage-store",
     "61-stall-causes",
+    "68-effect-tiles",
+    "68-pass-pixels",
 )
 
 
