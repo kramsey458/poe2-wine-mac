@@ -570,8 +570,8 @@ def gaps(capture, known=None, count=20):
 
 
 def named(late):
-    """How many long gaps have one cause. A line that only says that nothing explains it does not count."""
-    return sum(bool(g["cause"]) and not g["cause"].startswith(("unexplained", "several")) for g in late)
+    """How many long gaps have one cause. A line that says that nothing explains it, or that rounding can, does not count."""
+    return sum(bool(g["cause"]) and not g["cause"].startswith(("unexplained", "several")) and "rounding=1" not in g["cause"] for g in late)
 
 
 def crowding(frames):
@@ -844,7 +844,8 @@ def stalls(capture, path):
             # Each process counts its own tickets. The request times tell two processes apart.
             # The recorders stamp the same request a few microseconds apart.
             if sum(abs(requests.get(f.ticket, 0) - f.request) < 10 ** 6 for f in record.frames) * 2 > min(len(requests), len(record.frames)):
-                return causes(g.line().encode() for g in freezes.analyse(record)["gaps"])
+                result = freezes.analyse(record)
+                return causes(g.line().encode() for g in result["gaps"] + result["small"])
         except ValueError:
             pass  # Another process of this launch, or a file that ended early.
     return {}

@@ -163,13 +163,13 @@ class StallCheck(unittest.TestCase):
     # Work that is there in every frame.
 
     def test_steady_work_is_not_the_cause_of_more_gpu_work(self):
-        for late, where, proof, cause in ((dict(gpu=12), "GPU", "gpu", "gpu_work"), (dict(display=12), "after the frame", "display", "display")):
+        for late, where, proof, cause in ((dict(gpu=12), "GPU", "gpu", "gpu_work"), (dict(display=14), "after the frame", "display", "display")):
             s = Session(step=16)
             for t in range(2, 61):
                 s.pause(s.at[t - 1] + MS, 14, 14)
             s.later(30, **late)
             g, _ = self.said(s, where, proof, cause)
-            self.assertEqual([round(ns / MS) for _, ns in g.share], [12])
+            self.assertEqual([round(ns / MS) for _, ns in g.share], [sum(late.values())])
 
     def test_a_fight_with_more_gpu_work_names_the_gpu(self):
         # Only every 64th usual frame has details, as the recorder keeps them.
@@ -313,8 +313,8 @@ class StallCheck(unittest.TestCase):
         self.assertEqual(round(g.pieces[0].ns / MS), 70)
 
     def test_the_frame_latency_object(self):
-        # It is released in every frame, so the time after it has to match the CPU time.
-        for cpu, where, cause in ((8, "GPU", "frame_pacing"), (0, "outside DXMT", "game_waiting")):
+        # It is released in every frame, so the time after it has to match the CPU time. The GPU was busy, so nobody knows about the other wait.
+        for cpu, where, cause in ((8, "GPU", "frame_pacing"), (0, "undecided", "game_waiting")):
             s = Session(late={30: 100})
             s.pause(s.at[29] + 2 * MS, 100, cpu)
             s.note(freezes.PACE, begin=s.at[29] + 94 * MS)
@@ -349,6 +349,164 @@ class StallCheck(unittest.TestCase):
         r = freezes.Recording(s.write(self.path))
         g = freezes.analyse(r)["gaps"][0]
         self.assertEqual((g.cur.ticket, g.side, g.proof, g.cause), (30, "inside DXMT", "same_thread", "present"), g.line())
+
+    def queue(self, count=12, extra=25, step=10):
+        """Frames that each add GPU work. The queue never runs dry, and two frames later the game has to wait for it."""
+        s = Session(80)
+        for t in range(30, 30 + count):
+            s.busy[t] += extra * 1000
+        for t in range(2, 81):  # The GPU takes one frame after the other. The game stays two frames ahead.
+            s.at[t] = max(s.at[t - 1] + step * MS, s.end[t - 2] + 2 * MS if t > 2 else 0)
+            s.end[t] = max(s.end[t - 1], s.at[t] - 4 * MS) + s.busy[t] * 1000
+            s.shown[t] = s.end[t] + 3 * MS
+        return s
+
+    def test_a_gpu_queue_that_never_runs_dry_is_busy(self):
+        for how in ("fence", "drawable", "poll", "sleep"):
+            s = self.queue()
+            for t in range(3, 81):
+                wait = (s.end[t - 2] - s.at[t - 1]) / MS
+                if wait < 1:
+                    continue
+                if how == "fence":
+                    s.fence(t, s.end[t - 2])
+                    s.pause(s.at[t - 1] + MS // 10, wait, .05)
+                elif how == "drawable":
+                    s.call("drawable", s.at[t - 1], wait)
+                elif how == "sleep":  # It asks for the fence value between naps.
+                    for i in range(int(wait / 1.5)):
+                        s.pause(s.at[t - 1] + int((.1 + 1.5 * i) * MS), 1.4, .02)
+            r = freezes.Recording(s.write(self.path))
+            # In the middle of the burst the GPU never stopped.
+            self.assertGreater(r.gpu(s.at[33], s.at[38]) / (s.at[38] - s.at[33]), .97)
+            gaps = freezes.analyse(r)["gaps"]
+            self.assertGreater(len(gaps), 5)
+            for g in gaps:
+                self.assertIn(g.side, ("GPU", "undecided") if how in ("poll", "sleep") else ("GPU",), (how, g.line()))
+
+    def test_an_idle_gpu_is_not_busy(self):
+        r = freezes.Recording(Session(late={30: 100}).write(self.path))
+        a, b = r.by_ticket[29].gpu_end, r.by_ticket[30].gpu_end
+        self.assertEqual(round(r.gpu(a, b) / MS), 5)
+
+    def test_a_fence_and_then_work_in_one_pause(self):
+        # It waited 60 ms for the GPU and computed for 40 ms before its next call.
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 100, 40)
+        s.fence(30, s.at[29] + 62 * MS)
+        s.end[29], s.busy[29] = s.at[29] + 62 * MS, 66000
+        parts = lambda: [(p.cause, round(p.ns / MS)) for p in self.one(s)[0].pieces if p.ns > 5 * MS and p.proof != "display"]
+        self.assertEqual(parts(), [("fence_event", 60), ("game_working", 40)])
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 100, 70)
+        s.fence(30, s.at[29] + 32 * MS)
+        s.end[29], s.busy[29] = s.at[29] + 32 * MS, 36000
+        self.assertEqual(parts(), [("game_working", 70), ("fence_event", 30)])
+
+    def test_a_thread_that_spins_until_a_worker_is_done(self):
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 100, 100)
+        s.call("api_pipeline", s.at[29] + 3 * MS, 98, thread=WORKER)
+        s.list(30, s.at[29] + int(101.5 * MS))
+        self.said(s, "undecided", "undecided", "game_working", ended_with="pipeline", by_thread=WORKER)
+
+    def test_several_workers_in_turn(self):
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 100)
+        for i in range(4):
+            s.call("api_pipeline", s.at[29] + (3 + 24 * i) * MS, 24, thread=6 + i)
+        self.said(s, "undecided", "undecided", "game_waiting", busy_in="pipeline", by_threads=4)
+
+    def test_a_call_that_goes_on_cannot_have_ended_the_wait(self):
+        _, text = self.said(self.waiting(end=130), "undecided", "undecided", "game_waiting", still_in="pipeline", busy_in=None)
+        self.assertIn("The game cannot have waited for its result", text)
+
+    def test_two_waits_keep_their_hints_apart(self):
+        s = Session(late={30: 100})
+        s.pause(s.at[29] + 2 * MS, 60)
+        s.pause(s.at[29] + 62 * MS, 40)
+        s.call("api_pipeline", s.at[29] + 2 * MS, 59.8, thread=WORKER)
+        s.call("api_resource", s.at[29] + 62 * MS, 70, thread=WORKER + 1)
+        _, text = self.said(s, "undecided", "undecided", "game_waiting", ended_with="pipeline", by_thread=WORKER, still_in=None, hint_share=.6)
+        self.assertRegex(text, r"Up to [56]\d\.\d ms of the undecided time .* and ended as that did")
+        self.assertNotIn("stayed there afterwards", text)
+
+    # The display.
+
+    def test_rounding_to_whole_refreshes_is_left_out_and_said(self):
+        # A steady 18 ms on a 120 Hz display: 16.7 ms, and 25.0 ms now and then.
+        s, refresh = Session(200, step=18), 1e9 / 119.99
+        s.end = {t: a + 6 * MS for t, a in s.at.items()}
+        s.shown = {t: START + int((int((e - START) / refresh) + 1) * refresh) for t, e in s.end.items()}
+        r = freezes.Recording(s.write(self.path))
+        result = freezes.analyse(r)
+        self.assertGreater(len(result["small"]), 20)
+        self.assertEqual((result["gaps"], result["totals"]), ([], []))
+        text = io.StringIO()
+        freezes.report(r, result, out=text)
+        self.assertIn(f"LEFT OUT: {len(result['small'])} more intervals over 25 ms", text.getvalue())
+        self.assertIn("rounding=1", result["small"][0].line())
+        text = passes.causes([result["small"][0].line().encode()])
+        self.assertEqual((len(text), passes.named([dict(cause=c) for c in text.values()])), (1, 0))  # The pass report does not count it.
+
+    def test_a_late_frame_is_never_left_out_as_rounding(self):
+        # The same 10 ms, but of GPU work.
+        s = Session(step=16)
+        s.later(30, gpu=10)
+        self.said(s, "GPU", "gpu", "gpu_work")
+
+    def test_pictures_that_the_display_held_back(self):
+        # The GPU keeps its pace. One picture comes 20 ms late and the next ones follow at the refresh rate.
+        s = Session()
+        s.shown[30] += 20 * MS
+        for t in range(31, 61):
+            s.shown[t] = max(s.shown[t], s.shown[t - 1] + 8 * MS)
+        g, text = self.said(s, "after the frame", "display", "display")
+        self.assertEqual(g.cur.ticket, 30)
+        self.assertRegex(text, r"Late pictures: in 1 gaps .* the display was late, not the frame.*29\.0 ms after that \(usually 9\.0\)")
+
+    def test_an_early_present_is_not_a_late_gpu(self):
+        # The present came 6 ms early. The GPU ended on time, and the picture came 20 ms late.
+        s = Session()
+        s.at[30] -= 6 * MS
+        s.shown[30] += 20 * MS
+        for t in range(31, 61):
+            s.shown[t] = max(s.shown[t], s.shown[t - 1] + 8 * MS)
+        g, _ = self.said(s, "after the frame", "display", "display")
+        self.assertEqual([(p.cause, round(p.ns / MS)) for p in g.pieces], [("display", 20)])
+
+    # Pipelines in the background.
+
+    def test_background_pipelines(self):
+        s = Session(400, {t: 15 for t in range(50, 130, 10)})
+        for k in range(2):
+            at = s.at[20] + k * 7 * MS
+            for i in range(20):
+                n = 64 if i < 19 else 200
+                s.call("api_pipeline", at, n, thread=6 + k, detail=0xabc00000000 | (i % 19 if k else i + 100))
+                s.call("shader", at, 10, thread=6 + k, depth=1)
+                s.call("render_pso", at + 10 * MS, n - 11, thread=6 + k, depth=1)
+                at += (n + 1) * MS
+        s.pause(s.at[49], 24, 1)  # One late frame waits, but not for a pipeline.
+        r = freezes.Recording(s.write(self.path))
+        c = freezes.analyse(r)["compiling"]
+        self.assertEqual((c["all"]["count"], c["distinct"], c["repeated"], round(c["repeated_s"], 2)), (40, 39, 1, .2))
+        self.assertEqual({t: (v["count"], v["median_ms"], v["p95_ms"], v["longest_ms"], round(v["total_s"], 3)) for t, v in c["threads"].items()},
+                         {t: (20, 64, 64, 200, 1.416) for t in (6, 7)})
+        self.assertEqual({k: round(v, 2) for k, v in c["split_s"].items()},
+                         {"shader conversion": .4, "Metal render pipeline": 2.39, "DXMT itself": 2.83, "short calls, not split": 0})
+        self.assertEqual(sum(v["frames"] for v in c["beside"].values()), 399)
+        self.assertGreater(c["beside"][2]["late_per_minute"], 0)
+        self.assertEqual((c["beside"][0]["late_per_minute"], c["late"]["drew_with_one_that_ended_inside"]), (0, 0))
+        self.assertGreater(c["late"]["frames"], 5)
+        text = io.StringIO()
+        freezes.report(r, freezes.analyse(r), out=text)
+        self.assertIn("39 different shader combinations. 1 pipelines used one again", text.getvalue())
+        self.assertRegex(text.getvalue(), r"\n +1 +\d+ .*too few +too few\n")
+        # The thread that presents is not the background, and a short build says nothing.
+        s = Session(late={30: 100})
+        s.call("api_pipeline", s.at[29] + 2 * MS, 100)
+        self.assertIsNone(self.one(s)[1]["compiling"])
 
     # The game itself.
 
@@ -390,14 +548,55 @@ class StallCheck(unittest.TestCase):
 
     # What the recorder missed.
 
-    def test_another_presenting_thread_is_not_compared(self):
+    # A game that presents from a pool of threads.
+
+    def pool(self, late=None, step=10):
+        """Another thread presents each frame. The first has nothing to do with the frame but the present."""
+        s = Session(late=late, step=step)
+        s.thread.update({t: 3 + t % 4 for t in s.at})
+        return s
+
+    def test_the_frame_is_followed_on_the_thread_that_presents_it(self):
+        s = self.pool({30: 100})
+        s.call("api_execute", s.at[29] + 2 * MS, 100, thread=s.thread[30])
+        g, text = self.said(s, "inside DXMT", "same_thread", "submit")
+        self.assertTrue(g.moved)
+        self.assertIn("NOT RECORDED: Another thread than before presented in 1 gaps.", text)
+        self.assertIn("presented by thread 5 after thread 4, which can have run another job before", text)
+        # The usual frames were presented by other threads, and still count as usual.
+        s = self.pool({30: 20}, 20)
+        for t in range(2, 61):
+            s.call("api_execute", s.at[t - 1] + MS, 16, thread=s.thread[t])
+        s.pause(s.at[29] + 18 * MS, 20, thread=s.thread[30])
+        g, _ = self.said(s, "outside DXMT", "outside", "game_waiting")
+        self.assertEqual([(p.cause, round(ns / MS)) for p, ns in g.share], [("game_waiting", 20)])
+
+    def test_what_the_new_thread_did_before_can_have_been_another_job(self):
+        # It computed, while a third thread was in DXMT until the frame went on.
+        s = self.pool({30: 100})
+        s.pause(s.at[29] + 2 * MS, 100, 100, thread=s.thread[30])
+        s.call("api_pipeline", s.at[29] + 3 * MS, 98.8, thread=WORKER)
+        self.said(s, "undecided", "undecided", "game_working", ended_with="pipeline", by_thread=WORKER)
+        # The thread that also presented the frame before is known to have worked for it.
         s = Session(late={30: 100})
-        s.thread.update({t: 3 for t in range(30, 61)})
-        s.call("api_pipeline", s.at[29] + 2 * MS, 98)
-        s.pause(s.at[29] + 2 * MS, 100, thread=3)
-        g, text = self.said(s, "unknown", "none", "unexplained")
-        self.assertEqual([c for _, c, _ in g.overlaps], ["pipeline"])
-        self.assertIn("NOT RECORDED: The presenting thread changed in 1 gaps.", text)
+        s.pause(s.at[29] + 2 * MS, 100, 100)
+        s.call("api_pipeline", s.at[29] + 3 * MS, 98.8, thread=WORKER)
+        self.said(s, "outside DXMT", "outside", "game_working")
+
+    def test_an_idle_thread_of_the_pool_is_not_the_frame(self):
+        # The thread that presents idled. Another one computed and then recorded a list for this frame.
+        s = self.pool({30: 100})
+        s.pause(s.at[29] - 5 * MS, 107, 1, thread=s.thread[30])
+        s.pause(s.at[29] + 2 * MS, 96, 96, thread=WORKER)
+        s.list(30, s.at[29] + int(98.5 * MS))
+        self.said(s, "outside DXMT", "outside", "game_working", thread=WORKER)
+
+    def test_cpu_time_of_a_pause_that_began_before_the_frame(self):
+        # 30 ms of CPU time in a pause of 130 ms. All of it can lie before the frame, so none of it is certain.
+        s = self.pool({30: 100})
+        s.pause(s.at[29] - 28 * MS, 130, 30, thread=s.thread[30])
+        g, _, _ = self.one(s)
+        self.assertEqual({p.cause for p in g.pieces if p.ns > 25 * MS}, {"game_waiting", "game_mixed"})
 
     def test_dropped_notes_are_said_and_not_filled(self):
         s = Session(late={30: 100})

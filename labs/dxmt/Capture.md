@@ -103,6 +103,10 @@ The ranges are seconds from the first frame. Without them the reader guesses fig
 
 A gap is compared with the usual frames around it. Only what **grew** counts: the time of the presenting thread, the GPU and the display. Work that is there in every frame never names a gap. A cause needs at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
 
+Many games present from a pool of job threads, so another thread can present every frame. The reader then follows the frame on the thread that presented it and compares it with usual frames of any presenting thread. What that thread did before its first call for the frame can have been another job. The gap says so, and time the game spent computing there counts as **undecided** if another renderer call ended just then.
+
+A display shows a frame only at a refresh, so a steady 16.7 ms frame can take 25.0 ms on screen. Gaps with less than 12.5 ms extra are left out if the frame itself was late for less than half of it. The line **LEFT OUT** counts them, and `--lines` still lists them with `rounding=1`.
+
 The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. They follow from the cause, whichever thread it was on. The word before the cause says how strong the evidence is.
 
 | Word | Meaning |
@@ -112,13 +116,15 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 | **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
 | **gpu_wait** | GPU work ended the pause, and the GPU was busy for the time named. |
 | **outside** | The presenting thread made no renderer call and nothing points at one. The game computed, waited or loaded. |
-| **undecided** | The presenting thread waited, and the record cannot tell for what. **ended_with** or **busy_in** names renderer work that another thread did meanwhile. **not_recorded** means that notes or threads are missing. |
+| **undecided** | The presenting thread waited, and the record cannot tell for what. **ended_with** names renderer work on another thread that ended with the pause, **busy_in** work that ended earlier in it. The game may have waited for either. **still_in** names work that went on after the pause. The game cannot have waited for its result, but both may have competed for the processor. **gpu_busy_ms** means that the GPU was busy throughout, so the game may have polled or slept until it was done. If the thread waited more than once for different reasons, the hint holds for **hint_share** of that time. **not_recorded** means that notes or threads are missing. |
 | **gpu**, **display** | The present was on time. The GPU or the display took longer than before. |
 | **none** | Nothing recorded covers half of the gap. |
 
 Work on another thread without such a link is listed as an **overlap**. It ran at the same time, and nothing shows that the frame waited for it. Undecided time can still be the renderer's fault: the game's own locks and events are not recorded.
 
-Lines that start with **NOT RECORDED** say what the file cannot show: dropped notes, threads past the 512 the recorder has room for, presents without times, a changed presenting thread, a reached size limit or a Mac that slept. Read them before the table.
+Lines that start with **NOT RECORDED** say what the file cannot show: dropped notes, threads past the 512 the recorder has room for, presents without times, gaps presented by another thread than before, a reached size limit or a Mac that slept. Read them before the table.
+
+**Late pictures** counts the gaps in which the GPU ended on time and the picture still appeared late. **Pipelines built in the background** appears when threads that do not present spent more than a second building pipelines. It lists how many each thread built, how long they took and in which step, how many used the same shaders again, and how frames compare by the number of threads that were building. It also counts how often a late frame waited until one of these pipelines was ready. Frames can be slower next to such work because the scene differs, so the comparison alone names no cause.
 
 The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
 
