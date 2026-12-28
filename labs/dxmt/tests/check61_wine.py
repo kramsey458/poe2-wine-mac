@@ -2,7 +2,7 @@
 """Cause known pauses in a real DX12 window and check the cause that freezes.py names.
 
 setup  clones a clean engine into a new private Wine prefix and compiles the fixtures.
-check  causes one pause of every kind and compares it with the report.
+check  causes one pause of every kind and compares it with the report. Three launches.
 bench  interleaves whole processes: no recording, frame intervals, intervals and stalls.
 """
 import argparse
@@ -20,28 +20,47 @@ sys.path.insert(0, str(HERE.parent))
 import freezes
 import run as probe
 
-# The proof and cause that must lead the report for each pause, and what else must be in it.
+# Where each pause was spent and the cause that must lead the report. With more than one, "two" needs both and the others any.
 WANT = {
-    "pipeline": ("same_thread:pipeline",),
-    "list": ("via_list:pipeline",),
-    "maker": ("via_pipeline:pipeline",),
-    "apart": ("outside:game_waiting",),
-    "own": ("outside:game_waiting",),
+    "pipeline": ("inside DXMT same_thread:pipeline",),
+    "list": ("inside DXMT via_list:pipeline",),
+    "maker": ("inside DXMT via_pipeline:pipeline",),
+    "apart": ("undecided undecided:game_waiting",),
+    "own": ("undecided undecided:game_waiting",),
     "ahead": (),
-    "sleep": ("outside:game_waiting",),
-    "spin": ("outside:game_working",),
-    "two": ("same_thread:pipeline", "outside:game_waiting"),
-    "upload": ("outside:first_writes",),
-    "file": ("outside:game_waiting", "outside:game_working", "outside:game_mixed"),
-    "heap": ("same_thread:resource",),
-    "allocator": ("same_thread:allocator",),
-    "slots": ("same_thread:slot_wait",),
-    "queue": ("via_lock:queue_lock",),
-    "fence": ("gpu_wait:fence_event",),
-    "block": ("same_thread:fence_wait",),
-    "gpu": ("gpu_wait:fence_event", "same_thread:drawable_wait", "gpu:gpu_work"),
+    "sleep": ("outside DXMT outside:game_waiting",),
+    "spin": ("outside DXMT outside:game_working",),
+    "two": ("inside DXMT same_thread:pipeline", "outside DXMT outside:game_waiting"),
+    "upload": ("outside DXMT outside:first_writes",),
+    "file": ("outside DXMT outside:game_waiting", "outside DXMT outside:game_working", "outside DXMT outside:game_mixed"),
+    "heap": ("inside DXMT same_thread:resource",),
+    "allocator": ("inside DXMT same_thread:allocator",),
+    "slots": ("GPU same_thread:slot_wait",),
+    "queue": ("GPU via_lock:queue_lock",),
+    "fence": ("GPU gpu_wait:fence_event",),
+    "block": ("GPU same_thread:fence_wait",),
+    "gpu": ("GPU gpu_wait:fence_event", "GPU same_thread:drawable_wait", "GPU gpu:gpu_work"),
+    # Situations in which an earlier reader named the wrong cause.
+    "early": ("outside DXMT outside:game_waiting",),
+    "late": ("undecided undecided:idle_gpu_wait",),
+    "signal": ("undecided undecided:idle_gpu_wait",),
+    "tail": ("GPU gpu_wait:fence_event",),
+    "helper": ("undecided undecided:game_waiting",),
+    "short": ("undecided undecided:game_waiting",),
+    "tiny": ("outside DXMT via_list:between_calls",),  # "code" must follow: a thread's totals are written at its next call.
+    "code": ("outside DXMT via_list:game_working",),
+    "touch": ("outside DXMT outside:game_working",),
 }
-ANY = {"file", "gpu"}  # one of these is enough
+# What the report must also say.
+MORE = {"own": dict(ended_with="pipeline"), "sleep": dict(ended_with=None, busy_in=None), "queue": dict(holder="slot_wait"), "late": dict(ended_with="pipeline"),
+        "signal": dict(ended_with="pipeline"), "helper": dict(ended_with="resource"), "short": dict(ended_with="descriptors"),
+        "new": dict(not_recorded="threads")}
+OVERLAP = {"apart": "pipeline", "early": "pipeline"}
+# In a run of its own, 9 ms of game work in every frame. The gaps come from 15 ms more GPU work.
+STEADY = {"more": ("GPU gpu:gpu_work", "GPU gpu_wait:fence_event", "GPU gpu_wait:frame_pacing", "GPU same_thread:drawable_wait")}
+# In a run of its own, because the recorder never gets a slot back.
+CROWD = {"crowd": None, "new": ("undecided undecided:game_waiting",)}
+
 
 def setup(work, engine, build):
     probe.require(work.parent.is_dir() and not work.exists(), "Choose a new folder.")
@@ -86,8 +105,8 @@ def launch(work, name, program, record, extra=()):
     return log.read_text(errors="replace").splitlines(), path
 
 
-def check(work, name, names):
-    lines, path = launch(work, name, [r"C:\stall12.exe", *names], "stalls")
+def check(work, name, wants, options=()):
+    lines, path = launch(work, name, [r"C:\stall12.exe", *options, *wants], "stalls")
     probe.require(any(s.startswith("STALL12 end ") for s in lines), "Incomplete run.")
     recording = freezes.Recording(path)
     result = freezes.analyse(recording)
@@ -96,23 +115,28 @@ def check(work, name, names):
         if not s.startswith("STALL12 ") or s.startswith("STALL12 end"):
             continue
         _, ticket, pause, length = s.split()
+        want = wants[pause]
+        if want is None:
+            continue
         # Queued frames can move the visible gap a little later.
         near = [g for g in result["gaps"] if int(ticket) <= g.cur.ticket <= int(ticket) + 4]
         g = max(near, key=lambda g: g.ns, default=None)
-        found = [f"{p.proof}:{p.cause}" for p in g.pieces if p.ns >= 15 * freezes.MS] if g else []
-        want = WANT[pause]
-        ok = (any if pause in ANY else all)(w in found for w in want) and (pause in ANY or len(want) > 1 or found[:1] == [*want])
+        pieces = [p for p in g.pieces if p.ns >= g.excess / 5] if g else []
+        found = [f"{freezes.side(p)} {p.proof}:{p.cause}" for p in pieces]
         if pause == "ahead":  # A burst on another thread that nobody waited for.
             ok = not any("pipeline" in f for f in found)
-        if pause == "apart":
-            ok = ok and any(c == "pipeline" for _, c, _ in g.overlaps)
-        if pause in ("own", "sleep"):  # Only the first one waited for a thread that was busy in DXMT.
-            ok = ok and any(p.detail.get("ended_with") == "pipeline" for p in g.pieces) == (pause == "own")
-        if pause == "queue":
-            ok = ok and any(p.detail.get("holder") == "slot_wait" for p in g.pieces)
+        elif pause == "two":
+            ok = {*want} <= {*found}
+        else:
+            ok = found[:1] != [] and found[0] in want and g.side == freezes.side(pieces[0])
+        ok = ok and (pause not in OVERLAP or any(c == OVERLAP[pause] for _, c, _ in g.overlaps))
+        ok = ok and all(pieces[0].detail.get(k) == v for k, v in MORE.get(pause, {}).items())
         good &= ok
-        print(f"{'PASS' if ok else 'FAIL'} {pause:9} caused {float(length):6.1f} ms | " + (f"gap {g.ns / 1e6:5.1f} ms " + g.line().split(" ", 2)[2] if g else "no gap"))
+        print(f"{'PASS' if ok else 'FAIL'} {pause:9} caused {float(length):6.1f} ms | " + (
+            f"gap {g.ns / 1e6:5.1f} ms {g.side}: " + g.line().split(" ", 2)[2] if g else "no gap"))
     print(f"{len(recording.frames)} frames, {result['missing']} without times, {result['notes_lost']} notes lost, {path.stat().st_size >> 10} KiB")
+    for s in result["not_recorded"]:
+        print("NOT RECORDED: " + s)
     return good and not result["missing"] and not result["notes_lost"]
 
 
@@ -162,7 +186,12 @@ def main():
     if a.action == "setup":
         setup(work, a.engine.resolve(strict=True), a.build.resolve(strict=True))
     elif a.action == "check":
-        raise SystemExit(not check(work, a.name, a.pauses.split(",") if a.pauses else list(WANT)))
+        every = {**WANT, **STEADY, **CROWD}
+        if a.pauses:
+            runs = [(a.name, {k: every[k] for k in a.pauses.split(",")}, ())]
+        else:
+            runs = [(a.name, WANT, ()), (a.name + "-steady", STEADY, ("base=9", "more", "more")), (a.name + "-crowd", CROWD, ())]
+        raise SystemExit(not all([check(work, *run) for run in runs]))
     else:
         bench(work, a.name, a.rounds, a.frames, a.cycles, a.interval)
 

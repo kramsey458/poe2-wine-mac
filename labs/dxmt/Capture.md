@@ -65,7 +65,9 @@ This reads the newest recording. Add a name such as `warm-up` to read another on
 
 With `--option stalls`, `report` also lists the longest gaps and what each one waited for. [Patch 61](patches/61-stall-causes.patch) records this in a second file.
 
-A cause is named only if it covers at least half of the extra time. Everything else stays **unexplained**. **outside DXMT** means that the game itself computed, waited or loaded, so a renderer patch cannot shorten that gap. The reader adds a hint when another thread finished renderer work just as the game woke up, because the game may have waited for it. Work on another thread that the frame did not need is listed as **overlap only**. [What each word means](RUN.md#how-a-cause-is-named).
+A gap is compared with the usual frames around it, and only what **grew** counts. A cause is named only if it covers at least half of the extra time. Otherwise the gap says **unexplained**, or **several** when the parts are known and none leads.
+
+The first words say where the time went: **inside DXMT**, **outside DXMT**, **GPU**, **after the frame**, **undecided** or **unknown**. Undecided time can still be the renderer's fault, because the game's own locks and events are not recorded. Read lines that start with **NOT RECORDED** before the table. [What each word means](RUN.md#how-a-cause-is-named).
 
 ## Delete the copy
 

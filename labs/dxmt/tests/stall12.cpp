@@ -88,7 +88,7 @@ struct App {
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> heavy;
   ComPtr<ID3D12Resource> buffer, back[Slots];
-  ComPtr<ID3D12Fence> fence;
+  ComPtr<ID3D12Fence> fence, late;
   Record slot[Slots], extra[Slots], job;
   D3D12_CPU_DESCRIPTOR_HANDLE view[Slots]{};
   std::vector<ComPtr<ID3DBlob>> shaders;
@@ -97,8 +97,9 @@ struct App {
   std::atomic<unsigned> next{0};
   HANDLE event = nullptr, go = nullptr, done = nullptr;
   std::string task;
-  ID3D12PipelineState *fresh = nullptr; // this frame must use it
-  UINT64 serial = 0;
+  std::atomic<ID3D12PipelineState *> fresh{nullptr}; // the next frame must use it
+  UINT64 serial = 0, promised = 0;
+  double base = 0; // the game's own work in every frame
   UINT rounds = 1000;
 
   Record make() {
@@ -161,6 +162,12 @@ struct App {
     OK(fence->SetEventOnCompletion(value, event));
     if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) fail("GPU wait");
   }
+  static void spin(double milliseconds) { for (const double start = now(); now() - start < milliseconds;) {} }
+  Record &reset(Record &r) {
+    OK(r.alloc->Reset());
+    OK(r.list->Reset(r.alloc.Get(), nullptr));
+    return r;
+  }
   static DWORD WINAPI worker(void *self) { static_cast<App *>(self)->work(); return 0; }
   void work() {
     unsigned n = 0;
@@ -175,6 +182,40 @@ struct App {
       } else if (task == "own") {
         // The frame thread waits for this with an event of its own and uses nothing of it.
         pipelines(Pause);
+      } else if (task == "helper") {
+        for (const double start = now(); now() - start < Pause;) kept.push_back(bytes(64 << 20, D3D12_HEAP_TYPE_DEFAULT));
+      } else if (task == "short") {
+        // The same with calls that are too short for a note each.
+        for (const double start = now(); now() - start < Pause;)
+          for (int i = 0; i < 100; ++i) device->CreateRenderTargetView(back[0].Get(), nullptr, view[0]);
+      } else if (task == "code") {
+        // The frame needs this list, but the time went to the game's own code.
+        Record &r = reset(extra[0]);
+        spin(Pause);
+        OK(r.list->Close());
+      } else if (task == "tiny") {
+        Record &r = reset(extra[0]);
+        for (const double start = now(); now() - start < Pause;) { r.list->ResourceBarrier(0, nullptr); spin(.04); }
+        OK(r.list->Close());
+      } else if (task == "early") {
+        // Compiled in the background. The frame uses it, but it was ready long before.
+        SetEvent(done);
+        fresh = pipelines(Pause * .6);
+        continue;
+      } else if (task == "late" || task == "signal") {
+        // A fence that waits for this thread while the GPU has nothing to do.
+        const UINT64 value = promised;
+        SetEvent(done);
+        pipelines(Pause);
+        OK(task == "late" ? queue->Signal(late.Get(), value) : late->Signal(value));
+        continue;
+      } else if (task == "touch") {
+        SetEvent(done);
+        void *data = VirtualAlloc(nullptr, 512u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!data) fail("memory");
+        std::memset(data, 1, 512u << 20);
+        VirtualFree(data, 0, MEM_RELEASE);
+        continue;
       } else if (task == "apart") {
         SetEvent(done);
         pipelines(Pause);
@@ -237,6 +278,7 @@ struct App {
     }
     job = make();
     OK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    OK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&late)));
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -263,7 +305,36 @@ struct App {
     else if (name == "own") { hand("own"); join(); }
     else if (name == "ahead") { hand("apart"); join(); }
     else if (name == "sleep") Sleep(DWORD(Pause));
-    else if (name == "spin") { for (const double start = now(); now() - start < Pause;) {} }
+    else if (name == "spin") spin(Pause);
+    else if (name == "helper" || name == "short") { hand(name.c_str()); join(); }
+    else if (name == "code" || name == "tiny") { hand(name.c_str()); join(); submit(extra[0]); }
+    else if (name == "early") { hand("early"); join(); Sleep(DWORD(Pause * 1.2)); if (!fresh) fail("early"); }
+    else if (name == "touch") { hand("touch"); join(); spin(Pause); }
+    else if (name == "late" || name == "signal") {
+      ++promised;
+      hand(name.c_str());
+      join();
+      OK(late->SetEventOnCompletion(promised, event));
+      if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) fail("late fence");
+    } else if (name == "crowd") {
+      // Short-lived threads that call DXMT once each, more than the recorder has room for.
+      for (int k = 0; k < 10; ++k) {
+        HANDLE all[60];
+        for (auto &h : all)
+          h = CreateThread(nullptr, 0, [](void *p) -> DWORD { static_cast<App *>(p)->fence->GetCompletedValue(); return 0; }, this, 0, nullptr);
+        if (WaitForMultipleObjects(60, all, TRUE, 10000) == WAIT_TIMEOUT) fail("crowd");
+        for (auto &h : all) CloseHandle(h);
+      }
+    } else if (name == "new") {
+      HANDLE h = CreateThread(nullptr, 0, [](void *p) -> DWORD {
+        App &a = *static_cast<App *>(p);
+        a.dispatch(a.extra[1], a.pipelines(Pause), 1, 1);
+        return 0;
+      }, this, 0, nullptr);
+      if (WaitForSingleObject(h, 10000) != WAIT_OBJECT_0) fail("new thread");
+      CloseHandle(h);
+      submit(extra[1]);
+    }
     else if (name == "two") { pipelines(Pause / 2); Sleep(DWORD(Pause / 2)); }
     else if (name == "heap") {
       for (const double start = now(); now() - start < Pause;) kept.push_back(bytes(64 << 20, D3D12_HEAP_TYPE_DEFAULT));
@@ -286,11 +357,12 @@ struct App {
       }
       VirtualFree(data, 0, MEM_RELEASE);
       CloseHandle(f);
-    } else if (name == "fence" || name == "block" || name == "slots" || name == "queue" || name == "gpu") {
+    } else if (name == "fence" || name == "tail" || name == "block" || name == "slots" || name == "queue" || name == "gpu" || name == "more") {
       wait(job.last);
-      dispatch(job, heavy.Get(), rounds, 4096);
+      dispatch(job, heavy.Get(), name == "more" ? UINT(rounds * .22) : rounds, 4096);
       submit(job);
-      if (name == "fence") wait(job.last);
+      if (name == "fence" || name == "tail") wait(job.last);
+      if (name == "tail") spin(6); // The game goes on for a while before it calls DXMT again.
       if (name == "block") OK(fence->SetEventOnCompletion(job.last, nullptr));
       if (name == "slots") for (unsigned i = 0; i < 40; ++i) queue->ExecuteCommandLists(0, nullptr);
       if (name == "queue") { hand("queue"); join(); Sleep(5); }
@@ -302,6 +374,7 @@ struct App {
     for (UINT i = 0; i < frames; ++i) {
       MSG m;
       while (PeekMessageW(&m, window, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+      spin(base);
       const UINT image = swap->GetCurrentBackBufferIndex();
       Record &s = slot[image];
       wait(s.last);
@@ -314,13 +387,12 @@ struct App {
       if (i % Every == Every / 2) kept.clear();
       OK(s.alloc->Reset());
       OK(s.list->Reset(s.alloc.Get(), nullptr));
-      if (fresh) {
+      if (ID3D12PipelineState *pso = fresh.exchange(nullptr)) {
         s.list->SetComputeRootSignature(root.Get());
-        s.list->SetPipelineState(fresh);
+        s.list->SetPipelineState(pso);
         s.list->SetComputeRoot32BitConstant(0, 1, 0);
         s.list->SetComputeRootUnorderedAccessView(1, buffer->GetGPUVirtualAddress());
         s.list->Dispatch(1, 1, 1);
-        fresh = nullptr;
       }
       D3D12_RESOURCE_BARRIER b{};
       b.Transition = {back[image].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET};
@@ -344,11 +416,15 @@ struct App {
 
 int main(int argc, char **argv) {
   std::vector<std::string> names;
-  for (int i = 1; i < argc; ++i) names.push_back(argv[i]);
+  double base = 0;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strncmp(argv[i], "base=", 5)) names.push_back(argv[i]);
+    else base = std::atof(argv[i] + 5);
+  }
   if (names.empty() || names.size() > 64) fail("expected the pauses to cause");
   unsigned shaders = 0;
   for (const auto &n : names) {
-    if (n == "pipeline" || n == "maker" || n == "list" || n == "apart" || n == "own" || n == "ahead" || n == "two") shaders += 40;
+    for (const char *one : {"pipeline", "maker", "list", "apart", "own", "ahead", "two", "early", "late", "signal", "new"}) if (n == one) shaders += 40;
     if (n == "file") {
       HANDLE f = CreateFileW(L"C:\\stall12.tmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
       void *data = VirtualAlloc(nullptr, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -371,6 +447,7 @@ int main(int argc, char **argv) {
   if (!window || !SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)) fail("window");
   {
     App app;
+    app.base = base;
     app.init(window, shaders);
     app.run(window, names);
   }
