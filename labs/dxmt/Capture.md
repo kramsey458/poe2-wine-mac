@@ -237,7 +237,8 @@ python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 
 - The first two frames and the last frame of each half do not count. GPU work of a frame can overlap the frame before it, so these can run beside the other half.
 - **detects** is the smallest change that such a recording shows in four of five cases. If no difference is seen, a smaller one can still be there.
 - Intervals can miss the truth. In 240 simulated fights without any difference, 35 showed one in some line, and in 18 of these the average did not. The command then says that the line may be chance. Record again before you believe it.
-- All other passes should not change. If they do, the two halves saw different scenes, and the command says so.
+- All other passes should not change. If they do, the two halves saw different scenes or another GPU clock, and the command says so.
+- A GPU with idle time lowers its clock when it has less to do. That can hide a saving between two launches. The halves are 0.2 seconds or less, so they share a clock.
 - It also checks whether the frames right after a switch take longer. Half of the borders between two pairs switch nothing, and they show what is normal.
 
 Three minutes of fighting are a good amount. The slowest frames are rare, so p99 needs a much larger change than the median. `--dry` reads a launch with `--option effect-tiles-dry`. The checks are in `python3 -IB labs/dxmt/FightCheck.py` and `python3 -IB labs/dxmt/VerdictCheck.py`.

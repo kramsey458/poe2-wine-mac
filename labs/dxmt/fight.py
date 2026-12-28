@@ -631,7 +631,7 @@ def words(r):
             out.append(f"{title}: no difference SEEN, which is not the same as none. The change is between {x['low']:+.2f} and {x['high']:+.2f} ms.")
     other = rows.get("other")
     if other and judge(other) and abs(other["change"]) > rows["mean"]["limit"] / 4:  # Less than that decides nothing.
-        out.append("CAUTION: passes that this option cannot change differed as well. The two halves did not see the same scene, so trust nothing above.")
+        out.append("CAUTION: passes that this option cannot change differed as well. The two halves did not see the same scene or the same GPU clock, so trust nothing above.")
     out.append("What this recording could detect, in four of five cases: a change of "
                + ", ".join(f"{rows[k]['limit']:.2f} ms at {k}" for k in ("mean", "p50", "p95", "p99")).replace(" at mean", " on average") + ". Anything smaller can hide.")
     s = r["switching"]
