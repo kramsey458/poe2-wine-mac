@@ -15,7 +15,12 @@ import subprocess
 import tempfile
 import time
 
-FLAGS = 7  # one bit for each shader option, among them 53's and 57's
+OPTIONS = (  # shader options of our patches in the order of their bits, after the first five
+    "SRV_RECORD_ROW",  # 53
+    "SRV_NEAR_ZERO",  # 57
+    "ZERO_ALPHA",  # 75
+)
+FLAGS = 5 + len(OPTIONS)
 VARIANTS, STORED, SHADERS = 54 + FLAGS, 50 + FLAGS, 6
 HEAD = 288
 
@@ -43,8 +48,8 @@ class Lab:
         shutil.copyfile(src / "airconv/airconv_public.h", root / "airconv_public.h")
         options = section((root / "airconv_public.h").read_text(), "enum SM50_SHADER_FLAG {", "};")
         self.flags = re.findall(r"(SM50_SHADER_FLAG_\w+) = 1 << \d+,", options)
-        require(len(self.flags) == options.count(" = ") == FLAGS and self.flags[-2:]
-                == ["SM50_SHADER_FLAG_SRV_RECORD_ROW", "SM50_SHADER_FLAG_SRV_NEAR_ZERO"], f"unknown shader options {self.flags}")
+        require(len(self.flags) == options.count(" = ") == FLAGS and self.flags[5:]
+                == ["SM50_SHADER_FLAG_" + name for name in OPTIONS], f"unknown shader options {self.flags}")
         self.first, self.second = (self.compile(name, sanitize) for name in ("first", "second"))
 
     def compile(self, build, sanitize):
@@ -197,13 +202,17 @@ def distrust(lab):
     require(row["compiled"] == VARIANTS - STORED + 1 and row["hits"] == STORED - 1 and bad.exists(), f"after an unwritable marker {row}")
     warm(lab.run(store, "reuse"), "the removed entry was converted again")
     # Many processes may find mismatches at the same time.
+    good = {p.name: p.read_bytes() for p in entries(store)}
     for p in entries(store):
         forge(p)
-    count = len(entries(store))
+    wrong = {p.name: p.read_bytes() for p in entries(store)}
     rows = [lab.finish(p) for p in [lab.start(store, "verify", "x", 4) for _ in range(6)]]
     require(any(r["mismatches"] for r in rows) and all("could not" not in r["log"] for r in rows), f"concurrent mismatches {rows}")
-    require(len(markers(store)) == 1 and len(entries(store)) < count
-            and len(list(store.iterdir())) == len(entries(store)) + 1, "one marker and no partial files")
+    # One that had started before the marker may convert a removed entry again and store it. That entry is right.
+    left = {p.name: p.read_bytes() for p in entries(store)}
+    require(len(markers(store)) == 1 and len(list(store.iterdir())) == len(left) + 1, "one marker and no partial files")
+    require(left != wrong and all(data in (wrong.get(name), good.get(name)) for name, data in left.items()),
+            f"only wrong entries leave: {len(left)} of {len(wrong)}, {sum(left[n] == good.get(n) for n in left)} converted again")
     off(lab.run(store, "reuse"), "after concurrent mismatches")
     row = lab.run(lab.folder("marked"), "verify", "marked")
     require("disabled for this build" in row["log"], f"a marker from another process is as good {row}")
