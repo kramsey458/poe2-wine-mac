@@ -112,6 +112,7 @@ class Case(unittest.TestCase):
         self.cache.mkdir()
         self.p = session.places(self.home)
         self.running, self.tools, self.writes, self.programs = [], [], ["Passes-{run}.bin"], lambda: []
+        self.overlay, self.during = "echo READY; cat; echo LABOVERLAY seconds=9 game=7 above=7 focus=0", lambda: None
         self.make_build()
         self.make_home()
         self.source = self.home / "Library"
@@ -182,6 +183,10 @@ class Case(unittest.TestCase):
 
     def tool(self, *args, env=None):
         self.tools.append([str(a) for a in args])
+        if args[0] == "/usr/bin/clang":  # Stands in for the overlay. It notes its environment and its end.
+            Path(args[-1]).write_text(f'#!/bin/sh\nenv > "{self.top}/overlay"\necho "$@" >> "{self.top}/overlay"\n{self.overlay}\n'
+                                      f'echo ended >> "{self.top}/overlay"\n')
+            Path(args[-1]).chmod(0o700)
         if "/usr/bin/open" in args:
             args = self.tools[-1]
             self.env = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--env")
@@ -190,6 +195,7 @@ class Case(unittest.TestCase):
             run = Path(self.env["DXMT_LAB_PASSES"]).name[7:-4]
             for name in self.writes:
                 (self.p.logs / name.format(run=run)).write_text("recording")
+            self.during()
 
     def run_tool(self, *args, code=None):
         """Output of one command. The source must be the same afterwards, whatever happened."""
@@ -552,6 +558,43 @@ class Record(Case):
         ours = {"CFFIXED_USER_HOME", "DIRHELPER_USER_DIR_SUFFIX", *session.RECORDER}
         self.assertEqual({k: v for k, v in self.env.items() if k not in ours}, found)
         self.assertGreater(len(found), 35)
+
+    def test_the_overlay_ends_with_the_session_and_says_what_it_covered(self):
+        note, log = self.top / "overlay", self.p.logs / "Game.log"
+        self.run_tool("record", "plain")
+        plain = {k: v for k, v in self.env.items() if k != "DXMT_LAB_PASSES"}
+        self.assertFalse(note.exists())
+        self.during = lambda: self.assertNotIn("ended", note.read_text())
+        out = self.run_tool("record", "covered", "--option", "overlay")
+        self.assertEqual({k: v for k, v in self.env.items() if k != "DXMT_LAB_PASSES"}, plain)  # The game gets no setting.
+        self.assertIn("Overlay: above the game in 7 of 7 seconds.\n", out)
+        self.assertNotIn("WARNING", out)
+        self.assertEqual(note.read_text().splitlines()[-2:], [str(self.p.wine), "ended"])
+        self.assertNotIn("HOME=", note.read_text())
+        runs = [x for x in log.read_text().splitlines() if x.startswith("LABRUN ")]
+        self.assertEqual(["SESSION_OVERLAY=1" in x.split() for x in runs], [False, True])
+        for says, want in (("game=9 above=3 focus=0", "3 of 9 seconds. WARNING: it did not cover"), ("game=0 above=0 focus=0", "0 of 0 seconds. WARNING"),
+                           ("game=9 above=9 focus=2", "WARNING: it had the focus 2 times")):
+            self.overlay = f"echo READY; cat; echo LABOVERLAY seconds=9 {says}"
+            self.assertIn(want, self.run_tool("record", "covered", "--option", "overlay"))
+        self.overlay = "echo READY; cat"
+        self.assertIn("0 of 0 seconds. WARNING", self.run_tool("record", "covered", "--option", "overlay"))
+        self.overlay, count = "exit 3", len(self.calls())
+        self.refused("overlay did not start", "record", "covered", "--option", "overlay")
+        self.assertEqual(len(self.calls()), count)  # No game without it.
+
+    def test_ctrl_c_ends_the_overlay_too(self):
+        def stop():
+            raise KeyboardInterrupt
+        self.during = stop
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_tool("record", "covered", "--option", "overlay")
+        self.assertEqual((self.top / "overlay").read_text().splitlines()[-1], "ended")
+        name = Path(self.env["DXMT_LAB_PASSES"]).name
+        self.assertIn("Overlay: unknown", session.remarks(self.p.logs / "Game.log", name)[1])
+
+    def test_the_overlay_compiles(self):
+        subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", session.HERE / "overlay.m"], check=True)
 
     def busy(self, *names, wine=None):
         """Programs of one Wine. The copy's by default."""

@@ -82,11 +82,13 @@ LAUNCHER = dict(
     **{"DXMT_LAB_" + n: "1" for n in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                                      "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT")})
 RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin")
+OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
 # The last two need patches 59 and 61.
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
+    OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
     "stage-store-verify": dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
 }
@@ -146,6 +148,23 @@ def programs():
 def tool(*args, env=None):
     subprocess.run([str(a) for a in args], env=env or {"PATH": play.probe.SYSTEM}, check=True,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+@contextlib.contextmanager
+def overlay(p, run):
+    """A small click-through window above the game. What it saw is in the list once it has ended."""
+    program, said = p.root / "Home/Temp" / f"overlay-{run}", []
+    tool("/usr/bin/clang", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "overlay.m", "-framework", "AppKit", "-o", program)
+    child = subprocess.Popen([program, p.wine], env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        require(child.stdout.readline() == b"READY\n", "The overlay did not start.")
+        yield said
+    finally:
+        try:  # It ends when its input closes, and would do so without this tool too.
+            said += re.findall(r"^LABOVERLAY [ -~]+$", child.communicate(timeout=10)[0].decode("ascii", "replace"), re.M)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
 
 
 def user_cache():
@@ -369,6 +388,8 @@ def game_environment(p, mark, run, chosen):
     for name in chosen:
         extra.update(OPTIONS[name])
     logged = {k: v for k, v in extra.items() if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and "{" not in v}
+    if OVERLAY in chosen:
+        logged["SESSION_OVERLAY"] = "1"
     filled = {k: v.format(logs=p.logs, home=p.root / "Home", run=run) for k, v in extra.items()}
     return {**base_environment(p, mark), **filled, "POE_WINE_GAME_DIR": str(p.client)}, logged
 
@@ -674,7 +695,7 @@ def record(p, name, chosen, dry):
         print("With", app)
         print("Writes", p.logs / f"Passes-{run}.bin")
         for option in chosen:
-            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]))
+            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
         print("Settings", line.partition(" driver=")[2])
         if dry:
             print("Dry run. Nothing was started.")
@@ -684,11 +705,15 @@ def record(p, name, chosen, dry):
         with os.fdopen(fd, "ab") as out:
             plain(log)
             out.write(f"\n{line}\n".encode("ascii"))
-        print("Play now. Close the game as usual when you are done, and leave this window open.", flush=True)
-        # The launcher also starts the game through Launch Services, which native full screen needs.
-        tool("/usr/bin/caffeinate", "-di", "/usr/bin/open", "-n", "-W", app,
-             *(x for k in sorted(env) for x in ("--env", f"{k}={env[k]}")), "--args", program)
-        settle(p, base_environment(p, mark))  # The patcher may have started a second game.
+        with overlay(p, run) if OVERLAY in chosen else contextlib.nullcontext([]) as seen:
+            print("Play now. Close the game as usual when you are done, and leave this window open.", flush=True)
+            # The launcher also starts the game through Launch Services, which native full screen needs.
+            tool("/usr/bin/caffeinate", "-di", "/usr/bin/open", "-n", "-W", app,
+                 *(x for k in sorted(env) for x in ("--env", f"{k}={env[k]}")), "--args", program)
+            settle(p, base_environment(p, mark))  # The patcher may have started a second game.
+        if OVERLAY in chosen:
+            with log.open("a") as out:
+                out.write("\n" + (seen or ["LABOVERLAY seconds=0 game=0 above=0 focus=0"])[-1] + "\n")
         files = [x for x in written(p, run) if plain(x).st_size]
         require(any(x.name.startswith("Passes-") for x in files), f"The game closed without a recording. See {log}")
         for path in files:
@@ -716,6 +741,14 @@ def remarks(log, name):
     data = log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
     states = [s for s in re.findall(rb"^\[POE2\] space=([a-z]+)", data, re.M) if s in SPACE]
     out, last, counts = [SPACE[states[-1]] if states else "Full screen: unknown. The log does not say whether the game entered it."], {}, []
+    covers = re.findall(rb"^LABOVERLAY seconds=\d+ game=(\d+) above=(\d+) focus=(\d+)$", data, re.M)
+    if b"SESSION_OVERLAY=1" in data.partition(b"\n")[0].split() and not covers:
+        out.append("Overlay: unknown, because the recording was stopped before it reported.")
+    for game, above, focus in covers:
+        game, above = int(game), int(above)
+        out.append(f"Overlay: above the game in {above} of {game} seconds." + ("" if game and above >= CLOSE * game else
+                   " WARNING: it did not cover the game all the time, so do not use this launch as the one with an overlay.")
+                   + ("" if focus == b"0" else f" WARNING: it had the focus {int(focus)} times."))
     for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
