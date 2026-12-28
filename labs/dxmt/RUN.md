@@ -236,6 +236,38 @@ R8, RGBA8 and sRGB RGBA8 targets through unsigned integer shader views.
 It checks all four output channels for 196,608 pixels. Both submissions
 must finish and the final line must report `casts=3 cast_pixels=196608`.
 
+### Compressed HDR targets
+
+With [patch 56](patches/56-packed-color.patch), `--case packed-color` runs [one
+binary](tests/packed-color.cpp) with `DXMT_LAB_PACKED_COLOR` off and on, each
+with and without the other renderer options. All four processes must match
+the CPU reference and each other. The words include every pattern of each
+channel, and a third of them contain NaNs. The probe covers
+
+- copies through committed, placed, mipmapped and ordinary textures, partial boxes and chains
+- scissored draws, UAV writes, blending, clears and a multisample resolve over previously copied words
+- both UAV clears with rectangles, subnormal values, infinity and NaN payloads
+- replayed lists, a read recorded before the first upload, and draws split across lists with depth and stencil
+- copies between a depth plane and a packed target, which DX12 forbids but the driver performs in two steps
+- a copy queue that uploads after the reader was submitted, and a cast that DX12 forbids
+
+The original layout already loses NaN payloads in pixels that a pass loads
+and stores without drawing. There the reference only requires a NaN. With
+the option on, the probe also checks the exact bits. The runner requires 35
+packed copies on the main queue, 33 of which need the raw words.
+
+`--case packed-setup` checks that no submission waits for the merge shader. It
+renames the shader inside the private copy of `d3d12.dll`, so Metal must compile
+it again, then times device creation and the first two raw copies. It also breaks
+the shader on purpose. The driver must then report one error, keep the original
+layout and return the same pixels.
+
+`--case packed-bench` measures 2432 × 1368 passes in 16 alternating processes.
+The pass structure is synthetic, so the result does not predict frame rate.
+
+For the merge shader and the clear conversion alone, run `python3 -IB
+labs/dxmt/tests/check56.py /path/to/patched/src` on a Mac with a Metal GPU.
+
 On Apple GPU family 9 and newer, use `--case lead --case lead-tiles` with
 the source-built bridge digest. Both cases enable `DXMT_LAB_LEAD=1`. The
 second also enables render-pass sharing. A writer draws a changing pattern

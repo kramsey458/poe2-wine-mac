@@ -61,6 +61,24 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+## Compressed HDR targets
+
+*Pending review. Not in a released build.*
+
+Metal can compress a render target on the GPU, unless the app asks to read its raw bits through another format. DXMT asks for that on every packed HDR target. Set `DXMT_LAB_PACKED_COLOR=1` in a source build with [patch 56](patches/56-packed-color.patch) to stop asking for committed `R11G11B10_FLOAT` targets, including those with unordered access. The option defaults to off and works independently of `DXMT_LAB_COLOR`.
+
+Drawing, sampling and unordered access give the same bits either way. The exception is a raw copy. On the M5 Pro, Metal then replaces the payload of any NaN. The driver keeps a second texture with the raw words for a target once a copy could have brought in such a payload. It decides while submitting work, when the order of earlier writes is known. If a queue waits for a signal that nobody has issued yet, later submissions can run first. From then on every raw copy of these targets keeps the words.
+
+- A clear with integer values becomes the same clear with exact float values. If it contains a NaN, the driver also clears the raw words.
+- DX12 [never allows](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) a cast between float and other formats, even for a fully typed resource. The driver refuses such a view on these targets and logs an error.
+- Placed, shared, multisampled, array and mipmapped targets keep the original layout. So does every other format.
+
+The driver compiles the one shader this needs while it creates the device, so no submission waits for it. If that fails, it logs one error and every target keeps the original layout.
+
+A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
+
+`DXMT_LAB_COLOR_LOG=1` reports once per 60 presents how often render passes attached each kind of target. A `LABCOLOR` line starts with the number of presents, then gives a count and an area in pixels for `native` (compressible), `placed`, `typeless`, `castable` (may legally be viewed as integers) and `other`. The remaining values are running totals: raw copies of packed targets (`copies`), those that needed the raw words (`exact`), integer views of castable targets (`casts`), discarded resources (`discards`) and whether a queue ever waited ahead (`ahead`). Use this to check what a game allocates before choosing a layout. See the [offline checks](RUN.md#compressed-hdr-targets).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
@@ -328,7 +346,7 @@ Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive 
 
 The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
 
-An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. The [fully typed casting rules](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) allow integer views of normalized R8 and RGBA8 textures, so those formats retain [Metal pixel format views](https://developer.apple.com/documentation/metal/mtltextureusage/pixelformatview). Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. The [fully typed casting rules](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) allow integer views of normalized R8 and RGBA8 textures, so those formats retain [Metal pixel format views](https://developer.apple.com/documentation/metal/mtltextureusage/pixelformatview). Packed `R11G11B10_FLOAT` also keeps those flags here. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. A [separate option](#compressed-hdr-targets) handles that case. Both experiments default to off.
 
 ## Concurrent dispatch in 0.3.0
 
