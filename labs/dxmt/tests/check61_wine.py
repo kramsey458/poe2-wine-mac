@@ -26,6 +26,7 @@ WANT = {
     "list": ("via_list:pipeline",),
     "maker": ("via_pipeline:pipeline",),
     "apart": ("outside:game_waiting",),
+    "own": ("outside:game_waiting",),
     "ahead": (),
     "sleep": ("outside:game_waiting",),
     "spin": ("outside:game_working",),
@@ -105,6 +106,8 @@ def check(work, name, names):
             ok = not any("pipeline" in f for f in found)
         if pause == "apart":
             ok = ok and any(c == "pipeline" for _, c, _ in g.overlaps)
+        if pause in ("own", "sleep"):  # Only the first one waited for a thread that was busy in DXMT.
+            ok = ok and any(p.detail.get("ended_with") == "pipeline" for p in g.pieces) == (pause == "own")
         if pause == "queue":
             ok = ok and any(p.detail.get("holder") == "slot_wait" for p in g.pieces)
         good &= ok

@@ -172,6 +172,9 @@ struct App {
       } else if (task == "maker") {
         // Only creates. The frame thread records with the result.
         fresh = pipelines(Pause);
+      } else if (task == "own") {
+        // The frame thread waits for this with an event of its own and uses nothing of it.
+        pipelines(Pause);
       } else if (task == "apart") {
         SetEvent(done);
         pipelines(Pause);
@@ -257,6 +260,7 @@ struct App {
     else if (name == "maker") { hand("maker"); join(); }
     else if (name == "list") { hand("list"); join(); submit(extra[0]); }
     else if (name == "apart") { hand("apart"); join(); Sleep(DWORD(Pause)); }
+    else if (name == "own") { hand("own"); join(); }
     else if (name == "ahead") { hand("apart"); join(); }
     else if (name == "sleep") Sleep(DWORD(Pause));
     else if (name == "spin") { for (const double start = now(); now() - start < Pause;) {} }
@@ -344,7 +348,7 @@ int main(int argc, char **argv) {
   if (names.empty() || names.size() > 64) fail("expected the pauses to cause");
   unsigned shaders = 0;
   for (const auto &n : names) {
-    if (n == "pipeline" || n == "maker" || n == "list" || n == "apart" || n == "ahead" || n == "two") shaders += 40;
+    if (n == "pipeline" || n == "maker" || n == "list" || n == "apart" || n == "own" || n == "ahead" || n == "two") shaders += 40;
     if (n == "file") {
       HANDLE f = CreateFileW(L"C:\\stall12.tmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
       void *data = VirtualAlloc(nullptr, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

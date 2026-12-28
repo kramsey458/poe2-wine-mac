@@ -124,6 +124,19 @@ class StallCheck(unittest.TestCase):
         self.assertEqual(g.cause, "unexplained")
         self.assertEqual([(c, t) for _, c, t in g.overlaps], [("pipeline", WORKER)])
 
+    def test_a_game_that_waits_for_its_own_worker_gets_a_hint(self):
+        for end, hint in ((101.8, "pipeline"), (90, None), (130, None)):
+            s = Session(late={30: 100})
+            s.pause(s.at[29] + 2 * MS, 100)
+            s.call("api_pipeline", s.at[29] + 3 * MS, end - 3, thread=WORKER)
+            g, result, r = self.one(s)
+            self.assertEqual((g.proof, g.cause, g.pieces[0].detail.get("ended_with")), ("outside", "game_waiting", hint))
+            self.assertEqual("ended_with=pipeline by_thread=2" in g.line(), hint is not None)
+            self.assertTrue(g.overlaps)  # Never promoted to a cause.
+            text = io.StringIO()
+            freezes.report(r, result, out=text)
+            self.assertEqual("The game may have waited for it" in text.getvalue(), hint is not None)
+
     def test_a_worker_whose_list_this_frame_needed(self):
         s = Session(late={30: 100})
         s.pause(s.at[29] + 2 * MS, 100)
