@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hitches
 import passes
+import shaders
 from HitchCheck import line
 
 MS = 1000000
@@ -471,6 +472,50 @@ class PassCheck(unittest.TestCase):
             self.assertIn("intervals past 25 ms.", run().stdout)  # too short to divide, still worth reading
             (folder / "a.bin").write_bytes(b"")
             self.assertIn("empty", run().stderr)
+
+    def test_shader_counts(self):
+        fields = "math half divide special strict mad integer compare convert derivative constant handle device shared store atomic discard".split()
+        rest = "branches loops depth loop_math loop_texture loop_load inputs used targets writes_depth early".split()
+        def entry(shader, math, **more):
+            v = dict(dict.fromkeys(fields + rest, 0), math=math)
+            text = " ".join(f"{k}={more.pop(k, n)}" for k, n in v.items())
+            return f"{shader:08x} fragment {text}" + "".join(f" {k.replace('__', ':')}={n}" for k, n in more.items()) + "\n"
+        scene = [row(2000, 1000, 2, 30, shader=1, depth=252), row(2000, 1000, 1, 1, shader=7), row(500, 500, .25, 1, shader=8)]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            path = folder / "Passes-a-1.bin.1"
+            path.write_bytes(capture(series(scene, 40)))
+            self.assertEqual(shaders.beside(path), folder / "Shaders-a-1.txt")
+            # Two processes, a repeated shader, one that no pass drew and a torn last line.
+            (folder / "Shaders-a-1.txt").write_text(entry(1, 100, loops=2, **{"2d__auto": 9}) + entry(5, 9))
+            (folder / "Shaders-a-1.txt.1").write_text(entry(1, 100, loops=2, **{"2d__auto": 9}) + entry(7, 40, mad=3, discard=1) + "00000008 frag")
+            known, bad = shaders.counts(folder / "Shaders-a-1.txt")
+            self.assertEqual((sorted(known), bad, known[7][1]["mad"], known[1][1]["2d:auto"]), ([1, 5, 7], 1, 3, 9))
+            frames = passes.read(path).frames
+            groups = shaders.consist(frames, known)
+            self.assertEqual([(round(g["ms"], 3), g["draws"], g["known"], g["by"]) for g in groups],
+                             [(2, 30, 1, "draws"), (1, 1, 1, "draws"), (.25, 1, 0, "draws")])
+            self.assertEqual([g["mean"].get("math") for g in groups], [100, 40, None])
+            r = subprocess.run([sys.executable, "-IB", str(HERE / "shaders.py"), str(path)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("3 shaders counted, 1 lines not understood. 1 of them have multiply-adds that DXMT leaves unfused.", r.stdout)
+            self.assertRegex(r.stdout, "100% 00000001 +100 .*  2d:auto 9\n")
+            self.assertRegex(r.stdout, "100% 00000007 +40 .* discards\n")
+            self.assertIn("100% 00000008 no counts", r.stdout)
+            (folder / "Shaders-a-1.txt").write_text("\n")
+            (folder / "Shaders-a-1.txt.1").unlink()
+            r = subprocess.run([sys.executable, "-IB", str(HERE / "shaders.py"), str(path)], capture_output=True, text=True, timeout=30)
+            self.assertIn("Shaders-a-1.txt has no shader counts.", r.stderr)
+
+    def test_covered_pixels_weigh_the_shaders(self):
+        rows = [r for r in passes.read_binary(capture(series([row(100, 100, 1, 9, shader=1, depth=252)], 1))).frames[0].rows()]
+        frame = passes.Frame(None, rows=rows, psos=[(0, 0, 1, 1, 8, 8, 24), (0, 0, 2, 2, 1, 1, 3)])
+        frame.covered = lambda: [100, 300]
+        known = {1: ("fragment", dict(math=10)), 2: ("fragment", dict(math=50))}
+        group, = shaders.consist([frame], known)
+        self.assertEqual((group["by"], group["mean"]["math"], [s[:2] for s in group["shaders"]]), ("pixels", 40, [(2, .75), (1, .25)]))
+        frame.covered = lambda: None
+        self.assertAlmostEqual(shaders.consist([frame], known)[0]["mean"]["math"], (8 * 10 + 50) / 9)
 
 
 if __name__ == "__main__":

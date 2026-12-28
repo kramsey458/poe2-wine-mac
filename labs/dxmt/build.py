@@ -50,6 +50,8 @@ SOURCE_PATCHES = (
     "56-packed-color",
     "68-effect-tiles",
     "68-pass-pixels",
+    "69-shader-counts",
+    "70-fused-mad",
 )
 
 

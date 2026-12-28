@@ -65,6 +65,8 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
 
+[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+
 ## Effects in many layers
 
 A fight stacks blended sprites on a small part of the screen. The GPU divides a pass into tiles, and with its default size a few tiles then hold most of the work. [Patch 68](patches/68-effect-tiles.patch) can split such passes into 16 × 16 tiles, so that more cores share it. The shaders, samples, blending order and pixels stay the same.
@@ -92,6 +94,16 @@ Compression reduces memory traffic, not memory use. On the M5 Pro, Metal allocat
 A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
 
 `DXMT_LAB_COLOR_LOG=1` reports once per 60 presents how often render passes attached each kind of target. A `LABCOLOR` line starts with the number of presents, then gives a count and an area in pixels for `native` (compressible), `placed`, `typeless`, `castable` (may legally be viewed as integers) and `other`. The remaining values are running totals: raw copies of packed targets (`copies`), those that needed the raw words (`exact`), integer views of castable targets (`casts`), discarded resources (`discards`) and whether a queue ever waited ahead (`ahead`). Use this to check what a game allocates before choosing a layout. See the [offline checks](RUN.md#compressed-hdr-targets).
+
+## Fuse explicit multiply-adds
+
+Apple GPUs multiply and add in one step if a shader allows it. DXMT passes that permission on for ordinary sums of products, but not for HLSL's explicit `mad()` in shader model 6. [Patch 70](patches/70-fused-mad.patch) adds it there. It is experimental and off by default. Set `DXMT_LAB_FUSED_MAD=1` in a lab process with a matching source-built bridge, or use the session option `fused-mad`.
+
+**It can change the last bits of a result**, because a fused operation rounds once instead of twice. HLSL allows both. A `mad()` that the shader marks as `precise`, or that was compiled with `-Gis`, stays as it is. Vertex shaders also stay as they are, so that two passes over one object still agree on its position.
+
+**A tiny difference can grow into a visible one** where a shader uses the result to choose a texture position or to discard a pixel. A fixture that feeds noise back into its own lookups ten times provokes this: 1.6 % of the pixels in its images changed, some of them completely. That shader is just as sensitive to how HLSL is compiled. Between its ordinary and its `-Gis` build, 16 % changed. Without the feedback, 206 of 11.6 million pixels changed, each by one step.
+
+In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
 
 ## Long frames and render setup in 0.23.0
 

@@ -34,7 +34,8 @@ uint4 ps(float4 pos:SV_Position):SV_Target0 {
     case 5:return C[i].m[2].wzyx;
     case 6:return uint4(D[i].a[0].x,D[i].a[127].w,D[i].a[64].y,D[i].a[31].z);
     case 7:return D[i].a[x&127];
-    case 8:return asuint(float4(slope,v,0));
+    // The last value is zero in every rounding mode. It makes patch 70 change this shader.
+    case 8:return uint4(asuint(float3(slope,v)),uint(mad(v,2.0,float(x&3)))-(uint(v)*2+(x&3)));
     // A 32-bit product with the stride would wrap each of these into the view.
     case 9:return uint4(A[0xffffffffu-(x&3)].r,B[0x4000000u+(x&15)].d.x,C[0x80000000u+(x&7)].t.y,
                         D[0x200000u+(x&15)].a[127].w);

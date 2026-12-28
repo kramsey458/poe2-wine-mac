@@ -52,7 +52,7 @@ WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
-KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Game\.log")
+KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Shaders-[a-z0-9-]{1,40}\.txt(\.[1-9])?|Memory-[a-z0-9-]{1,40}\.txt|Game\.log")
 SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
 SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 # macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
@@ -108,6 +108,8 @@ OPTIONS = {
     **{name: dict(DXMT_LAB_EFFECT_TILES=value) for name, value in zip(SPRITES, ("1", "abba", "dry"))},
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
+    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. The only option here that can change a pixel.
+    "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patch 69, for shaders.py.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
@@ -768,7 +770,7 @@ def ready(p):
 
 
 def written(p, run):
-    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin(\.[1-9])?|txt)$", "", x.name).partition("-")[2] == run
+    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin|txt)(\.[1-9])?$", "", x.name).partition("-")[2] == run
                   and KEPT.fullmatch(x.name))
 
 
