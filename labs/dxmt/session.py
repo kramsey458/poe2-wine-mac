@@ -87,6 +87,7 @@ LAUNCHER = dict(
                                      "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT")})
 RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin")
 OVERLAY, NETWORK = "overlay", "network"
+OURS = {OVERLAY: "a small clock above the game", NETWORK: "the round trip to your router, five times a second, and the packets of this Mac"}
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
 # The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73.
@@ -114,7 +115,6 @@ OPTIONS = {
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
-OURS = {OVERLAY: "a small clock above the game", NETWORK: "the round trip to your router, five times a second, and the packets of this Mac"}
 
 
 def require(ok, message):

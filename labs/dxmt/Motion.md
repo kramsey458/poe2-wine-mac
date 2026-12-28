@@ -5,7 +5,7 @@ All of these feel like a stutter, but they have different causes. A higher frame
 | What happens | What it looks like | How to recognise it | Where to look next |
 | --- | --- | --- | --- |
 | **Slow frames** | The picture hangs for a moment | `motion.py`: **Speed** counts steps over 25 ms | [fight.py](Capture.md#find-what-makes-the-worst-fight-frames-slow) for the GPU, [the causes of gaps](Capture.md#name-the-cause-of-a-freeze) for everything else |
-| **Uneven starts** | Things that move tremble, although the frame rate is high and steady | `motion.py`: **Starts   UNEVEN** | What the game or the renderer does every few frames |
+| **Uneven starts** | Things that move tremble, although the frame rate is high and steady | `motion.py`: **Starts   UNEVEN** | What the game or the renderer does every few frames. Often the frame before had to wait for a free picture (a drawable) when it was handed over |
 | **Uneven pictures** | The same | `motion.py`: **Pictures UNEVEN** while the starts are even | The GPU, or the way to the display, such as another window above the game |
 | **A waiting game** | Everything stops, effects too, while the frame counter stays high | `motion.py`: **World    STOOD STILL** | `network.py`. The game may have waited for its server |
 | **Bad Wi-Fi** | Monsters jump, skills come late, or the world stops | `network.py`: **Router   UNSTEADY** | Your Wi-Fi. It matters only if `network.py` also says that something **LINES UP** with it |
@@ -26,7 +26,7 @@ Both print plain words first and numbers after them. `session.py report` runs `n
 
 **Start** is the moment when the game makes the first GPU command buffer of a frame. The game reads its own clock before that, and no recording says when. If the game evens out its clock, uneven starts are less visible than the numbers say.
 
-**A late start** comes at least 2.5 ms after its turn, and the next one or two frames win back at least half of that. What is usual comes from the six steps on either side. A step that nobody makes up for is not a late start, because the game simply got slower. The share for 1.5 and 4 ms is printed too. If the three tell different stories, do not build on one of them.
+**A late start** comes at least 2.5 ms after its turn, and the next one or two frames win back at least half of that. What is usual comes from the six steps on either side. A step that nobody makes up for is not a late start, because the game simply got slower. When a slower stretch ends, its last frame can still be counted by mistake. The share for 1.5 and 4 ms is printed too. If the three tell different stories, do not build on one of them.
 
 **Frame age** is the time from start to picture. **Game to shown** compares the time between two pictures with the time between their starts. If they differ, a moving object is shown at the wrong moment.
 
@@ -56,6 +56,8 @@ It asks the router about five times a second and counts the packets of this Mac 
 | **Beat** | Late answers in steps of a fixed time. |
 
 **Lining up** is compared with chance. For each kind of trouble, `network.py` counts how often it came at most 300 ms before a moment of the game, or during it. Then it moves the network by 2 to 60 seconds, 999 times, and counts again. The report says how many hits chance gives. **Too few to tell** means that even a perfect match would prove nothing. That is usual for a single standstill, so read the list of what the network did at that moment.
+
+If you change the Wi-Fi or plug in a cable while it runs, the log keeps asking the old router. Start a new recording then.
 
 It cannot see everything. If only the game's own server stops, the router and the internet still answer in time. At most, the line **Packets** shows it.
 
