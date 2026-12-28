@@ -107,6 +107,10 @@ using Kind = ShaderVisibleDescriptorType;
 using Words = std::array<uint64_t, 4>;
 using D3D12_CPU_DESCRIPTOR_HANDLE = std::pair<MTLD3D12DescriptorHeap *, UINT>;
 static auto GetShaderVisibleDescriptorHeap(int, D3D12_CPU_DESCRIPTOR_HANDLE h) { return h; }
+// Patch 61 times each recorded call. Nothing here reads the time.
+struct StallScope { explicit StallScope(int) {} ~StallScope() {} };
+constexpr int WMT_STALL_API_RECORD = 0;
+
 struct Clear {
     void *resource = nullptr;
     uint64_t key = 0;
