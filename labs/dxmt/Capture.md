@@ -134,8 +134,10 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |
+| `even-present` | Experiment, patch 67. Evens out motion while macOS composites the full-screen game, for example during a brightness change. Some pictures are shown a few milliseconds later then. Nothing changes at other times or in a window. [What it does](README.md#uneven-motion-while-macos-composites-the-game) |
+| `even-compare` | The same, but only for comparison. Each time macOS composites the game, the next setting is used: off, on, on with half the delay. `Game.log` gets one `LABEVEN` line for each time. It cannot be combined with `even-present`. |
 
-The patches of the three experiments are not part of this branch. Use a build that has them and the recorder.
+Patches 53, 56 and 57 are not part of this branch. For those three, use a build that has them and the recorder.
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 

@@ -401,3 +401,9 @@ Lines that start with **NOT RECORDED** say what the file cannot show: dropped no
 The recorder stores numbers only: times, thread numbers, sizes and shader hashes. Calls and pauses shorter than 1 ms are added up instead of listed. Details are written only around gaps of 20 ms or more. Under Rosetta the CPU time of a pause separates a computing game from a waiting one. It does not say what the game computed or waited for.
 
 Outside the launchers, set `DXMT_LAB_STALLS` to the absolute path of a new file and `DXMT_LAB_HITCHES=all`.
+
+## Even presentation
+
+`python3 -IB labs/dxmt/tests/check67.py` tests the [presentation rule](present_even.h) of patch 67. It needs Xcode's command line tools, but no GPU, window, Wine or game. A small model stands in for macOS. It shows a picture at once or on a 120 Hz grid and changes between the two as recorded in the game. The test checks when the rule starts and stops, that it never holds a picture for more than 2.5 refreshes, and that without a brightness change every number stays exactly the same. It then breaks the header in 16 ways and must notice each one. The printed table is a simulation, not a game result.
+
+`DXMT_LAB_EVEN` holds one letter for each composited phase, used in turn. `o` is ordinary presentation. `0`, `4`, `6` and `8` show a picture that many milliseconds after its GPU work at the earliest, and 8 ms after the picture before it. `m` asks Core Animation for a minimum of 8 ms instead. A leading `!` also acts in a window, for fixtures only. Each phase ends with a `LABEVEN` line: its rule, the number of pictures, steps under 4 ms (`quick`) and over 20 ms (`slow`), and the mean step, its spread, the age and the wait after the GPU in milliseconds.

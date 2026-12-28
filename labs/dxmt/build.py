@@ -44,6 +44,7 @@ SOURCE_PATCHES = (
     "58-pass-capture",
     "59-stage-store",
     "61-stall-causes",
+    "67-even-present",
 )
 
 
@@ -140,7 +141,8 @@ def apply_series(source, *, from_source):
         # Only these local headers are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
         for name, folder in (("present_lead.hpp", "src/d3d12"), ("shader_cache.hpp", "src/d3d12"),
-                             ("stage_store.h", "src/winemetal/unix")):
+                             ("stage_store.h", "src/winemetal/unix"),
+                             ("present_even.h", "src/winemetal/unix")):
             header = PATCH_DIR.parent / name
             regular(header)
             with (source / folder / name).open("xb") as dst:

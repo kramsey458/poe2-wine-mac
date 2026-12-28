@@ -1,0 +1,68 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3110,10 +3110,65 @@ trace_drawable(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
+   }];
+ }
+ 
++// Even pictures while macOS composites the game, see present_even.h.
++#include "present_even.h"
++static struct even even_state;
++static uint64_t even_count;
++static uintptr_t even_layer; // Compared only.
++static os_unfair_lock even_lock = OS_UNFAIR_LOCK_INIT;
++static bool even_present(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
++  static dispatch_once_t once;
++  static bool enabled;
++  dispatch_once(&once, ^{
++    const char *rules = getenv("DXMT_LAB_EVEN");
++    enabled = even_init(&even_state, rules);
++    if (rules) fprintf(stderr, "\nLABEVEN %s\n", enabled ? even_state.rules : "off reason=value");
++  });
++  if (!enabled || ![drawable respondsToSelector:@selector(layer)]) return false;
++  const uintptr_t layer = (uintptr_t)[(id<CAMetalDrawable>)drawable layer];
++  const double request = CACurrentMediaTime() * 1e6;
++  os_unfair_lock_lock(&even_lock);
++  if (layer != even_layer) even_reset(&even_state);
++  even_layer = layer;
++  const uint64_t ticket = ++even_count;
++  const char rule = even_rule(&even_state);
++  os_unfair_lock_unlock(&even_lock);
++  [drawable addPresentedHandler:^(id<MTLDrawable> result) {
++    const double shown = result.presentedTime * 1e6;
++    const double end = cmd.status == MTLCommandBufferStatusCompleted ? cmd.GPUEndTime * 1e6 : 0;
++    os_unfair_lock_lock(&even_lock);
++    const bool closed = layer == even_layer && even_seen(&even_state, ticket, request, end, shown);
++    const struct even was = even_state;
++    os_unfair_lock_unlock(&even_lock);
++    if (!closed || !was.kept.frames) return;
++    const struct even_sum s = was.kept;
++    const double n = s.frames, mean = s.step / n;
++    fprintf(stderr, "\nLABEVEN episode=%u rule=%c begin=%.0f end=%.0f frames=%u quick=%u slow=%u step=%.2f sd=%.2f age=%.2f lag=%.2f\n",
++            was.episodes, even_letter(&was), was.began, was.proof, s.frames, s.quick, s.slow, mean / 1e3,
++            sqrt(fmax(0, s.square / n - mean * mean)) / 1e3, s.age / n / 1e3, s.lag / n / 1e3);
++  }];
++  if (rule == 'm') {
++    [cmd presentDrawable:drawable afterMinimumDuration:EVEN_SPACE * 1e-6];
++  } else if (rule && rule != 'o') {
++    // This handler keeps the drawable and always runs, also after a GPU error.
++    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      const double end = done.GPUEndTime > 0 ? done.GPUEndTime * 1e6 : CACurrentMediaTime() * 1e6;
++      os_unfair_lock_lock(&even_lock);
++      const double target = layer == even_layer ? even_target(&even_state, rule, ticket, end) : end;
++      os_unfair_lock_unlock(&even_lock);
++      [drawable presentAtTime:target * 1e-6];
++    }];
++  } else {
++    [cmd presentDrawable:drawable];
++  }
++  return true;
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+   trace_drawable((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg);
++  if (even_present((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg)) return STATUS_SUCCESS;
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }

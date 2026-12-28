@@ -91,6 +91,7 @@ OVERLAY = "overlay"
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
+EVEN, COMPARE = "even-present", "even-compare"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -100,9 +101,12 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    # Patch 67. With COMPARE, each time macOS composites the game takes the next letter. See present_even.h.
+    EVEN: dict(DXMT_LAB_EVEN="8"),
+    COMPARE: dict(DXMT_LAB_EVEN="o84"),
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
-APART = ((VERIFY, REUSE), (RECORDS, NEAR))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), (EVEN, COMPARE))
 
 
 def require(ok, message):

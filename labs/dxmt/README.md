@@ -61,6 +61,12 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+## Uneven motion while macOS composites the game
+
+In full screen, macOS normally shows a finished picture at once. During a brightness change of the display it puts most pictures on a fixed 120 Hz grid instead and changes between the two about six times a second. Each change makes two or three pictures appear within a few milliseconds or leaves a gap of about three refreshes.
+
+[Patch 67](patches/67-even-present.patch) and its [header](present_even.h) can give each picture a target time in such a phase: 8 ms after the picture before it, and 8 ms after its own GPU work. **This trades age for evenness**, so it is off by default. It recognizes the phase from the times at which earlier pictures appeared. All other frames, and a game in a window, take the ordinary path. Turn it on with [`--option even-present`](Capture.md#extra-settings-for-one-launch) or [run the check](RUN.md#even-presentation).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
