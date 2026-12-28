@@ -55,6 +55,7 @@ SOURCE_PATCHES = (
     "71-copy-blocks",
     "72-tile-layouts",
     "73-effect-depth",
+    "74-draw-state",
 )
 
 

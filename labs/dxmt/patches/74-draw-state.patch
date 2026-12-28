@@ -1,0 +1,387 @@
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -423,6 +423,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+ struct ShaderCounts {
+   unsigned math = 0, half = 0, divide = 0, special = 0, strict = 0, mad = 0, integer = 0, compare = 0, convert = 0;
+   unsigned derivative = 0, constant = 0, handle = 0, device = 0, shared = 0, store = 0, atomic = 0, discard = 0;
++  unsigned writes = 0; // to memory that outlives the shader
+   unsigned branches = 0, loops = 0, depth = 0, loop_math = 0, loop_texture = 0, loop_load = 0;
+   std::map<std::string, unsigned> texture;
+ 
+@@ -467,6 +468,7 @@ struct ShaderCounts {
+     for (const char *kind : {"_texture_", "_depth_"})
+       if (auto at = name.find(kind); at != StringRef::npos) {
+         access(call, name, at);
++        writes += name.startswith("write") || name.startswith("atomic");
+         loop_texture += looped;
+         return;
+       }
+@@ -476,11 +478,11 @@ struct ShaderCounts {
+     auto *type = call.getType();
+     const unsigned n = width(call.arg_size() ? call.getArgOperand(0)->getType() : type);
+     if (base.startswith("atomic"))
+-      ++atomic;
++      ++atomic, ++writes;
+     else if (base == "load")
+       load(type, 1, looped);
+     else if (base == "store")
+-      ++store;
++      ++store, ++writes;
+     else if (base == "discard_fragment")
+       ++discard;
+     else if (base.startswith("dfd"))
+@@ -510,10 +512,10 @@ struct ShaderCounts {
+       call(*c, looped);
+     else if (auto *l = dyn_cast<LoadInst>(&i))
+       load(type, l->getPointerAddressSpace(), looped);
+-    else if (isa<StoreInst>(i))
+-      ++store;
++    else if (auto *s = dyn_cast<StoreInst>(&i))
++      ++store, writes += s->getPointerAddressSpace() == 1;
+     else if (isa<AtomicRMWInst, AtomicCmpXchgInst>(i))
+-      ++atomic;
++      ++atomic, ++writes;
+     else if (isa<CmpInst, SelectInst>(i))
+       compare += n;
+     else if (isa<FPToSIInst, FPToUIInst, SIToFPInst, UIToFPInst, FPTruncInst, FPExtInst>(i))
+@@ -582,7 +584,7 @@ static size_t countShader(StringRef library, char *name, size_t name_size, char
+   name[function->getName().size()] = 0;
+ 
+   // Inputs that the shader reads, of all that the rasterizer interpolates.
+-  unsigned inputs = 0, used = 0, targets = 0, depth = 0;
++  unsigned inputs = 0, used = 0, targets = 0, depth = 0, coverage = 0;
+   auto kind = [](const Metadata *node, unsigned i) {
+     auto *tuple = dyn_cast<MDNode>(node);
+     auto *text = tuple && tuple->getNumOperands() > i ? dyn_cast<MDString>(tuple->getOperand(i)) : nullptr;
+@@ -592,6 +594,7 @@ static size_t countShader(StringRef library, char *name, size_t name_size, char
+     for (auto &x : list->operands()) {
+       targets += kind(x, 0) == "air.render_target";
+       depth += kind(x, 0) == "air.depth";
++      coverage += kind(x, 0) == "air.sample_mask";
+     }
+   if (auto *list = dyn_cast<MDNode>(entry->getOperand(2)))
+     for (auto &x : list->operands())
+@@ -617,7 +620,8 @@ static size_t countShader(StringRef library, char *name, size_t name_size, char
+       << " device=" << c.device << " shared=" << c.shared << " store=" << c.store << " atomic=" << c.atomic
+       << " discard=" << c.discard << " branches=" << c.branches << " loops=" << c.loops << " depth=" << c.depth
+       << " loop_math=" << c.loop_math << " loop_texture=" << c.loop_texture << " loop_load=" << c.loop_load
+-      << " inputs=" << inputs << " used=" << used << " targets=" << targets << " writes_depth=" << depth << " early=" << early;
++      << " inputs=" << inputs << " used=" << used << " targets=" << targets << " writes_depth=" << depth << " early=" << early
++      << " coverage=" << coverage << " writes=" << c.writes;
+   for (auto &[key, n] : c.texture)
+     out << " " << key << "=" << n;
+   out.flush();
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -647,14 +647,18 @@ struct p_row {
+   uint32_t shaders, pipelines;              // order independent hash and count of distinct pipelines
+   uint64_t times[4];                        // vertex start, end, fragment start, end. Compute and blit use 2, 3
+ };
++// State: bits 0-7 blend a target that is written, 8 writes color, 9 alpha to
++// coverage. A draw adds 10-12 depth function, 13 writes depth, 14 can write
++// stencil, 15 the game counts samples. One pipeline can have several entries.
+ struct p_pso { uint16_t row, state; uint32_t shader, pipeline, draws, instances, vertices; };
++enum { P_DEPTH_ALWAYS = 7, P_DEPTH_WRITES = 8, P_STENCIL_WRITES = 16, P_QUERY = 32, P_DRAW_SHIFT = 10 };
+ // Copies with a render target on either side. Format 0 is a buffer.
+ struct p_copy { uint16_t row, width, height, source, target; uint8_t flags, level; uint32_t count; uint64_t pixels; };
+ // DXMT_LAB_PASSES_PIXELS=1 also has the GPU count the samples that each
+ // pipeline puts on screen: past the depth and stencil test, not discarded.
+ // A frame with P_COUNTED ends with one 64-bit count for each p_pso. Passes in
+ // which the game counts samples itself keep its counters and stay at zero.
+-struct p_mark { uint32_t row, shader, pipeline; };
++struct p_mark { uint32_t row, shader, pipeline, how; };
+ _Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && sizeof(struct p_buffer) == 40 &&
+                sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24, "Capture layout");
+ 
+@@ -688,9 +692,12 @@ struct p_live {
+   obj_handle_t encoder, pipeline;
+   struct p_row *row;
+   struct p_pso *pso;
+-  uint32_t last_pso, last_copy, state;
++  uint32_t last_pso, last_copy, state, how;
+   bool depth, counts;
+   obj_handle_t marked;
++  uint32_t mark_how;
++  struct p_mark *mark;
++  const void *after; // the command that follows the change of pipeline
+ };
+ // Handle to numbers. Written at creation. A reused address is overwritten.
+ struct p_tag { _Atomic(uint64_t) key, a, b; };
+@@ -802,7 +809,8 @@ static uint32_t p_name(uint64_t code, const char *name) {
+   return p_hash(code, name, strlen(name));
+ }
+ // With DXMT_LAB_SHADER_COUNTS=/new/file, one line for each converted shader:
+-// the id that the passes name it by, its stage and what it consists of.
++// the id that the passes name it by, its stage and what it consists of. And one
++// for each render pipeline: its id, its pixel shader and its fixed state.
+ static int p_counts(void) {
+   static dispatch_once_t once;
+   static int fd = -1;
+@@ -819,24 +827,44 @@ static int p_counts(void) {
+   });
+   return fd;
+ }
+-static void p_count(uint64_t code, dispatch_data_t blob) {
+-  // The same library can be loaded many times. A full table only repeats lines.
+-  enum { SEEN = 1 << 16 };
+-  static _Atomic(uint64_t) seen[SEEN];
+-  for (unsigned n = 0, i = p_mix(code); n < 64; ++n, ++i) {
++// The same library or pipeline can be made many times. Each key carries one bit
++// of knowledge. A full table or a race only repeats lines.
++enum { P_SEEN = 1 << 16 };
++struct p_seen { _Atomic(uint64_t) keys[P_SEEN]; };
++static int p_known(struct p_seen *s, uint64_t key) {
++  key = (key ? key : 2) & ~1ull;
++  for (unsigned n = 0, i = p_mix(key); n < 64; ++n, ++i) {
++    const uint64_t k = atomic_load_explicit(&s->keys[i % P_SEEN], memory_order_relaxed);
++    if ((k & ~1ull) == key) return k & 1;
++    if (!k) break;
++  }
++  return -1;
++}
++static void p_learn(struct p_seen *s, uint64_t key, bool bit) {
++  key = (key ? key : 2) & ~1ull;
++  for (unsigned n = 0, i = p_mix(key); n < 64; ++n, ++i) {
+     uint64_t none = 0;
+-    if (atomic_compare_exchange_strong(&seen[i % SEEN], &none, code)) break;
+-    if (none == code) return;
++    if (atomic_compare_exchange_strong(&s->keys[i % P_SEEN], &none, key | bit) || (none & ~1ull) == key) break;
+   }
++}
++// Whether the depth test runs before this shader.
++static bool p_count(uint64_t code, dispatch_data_t blob) {
++  static struct p_seen seen;
++  const int known = p_known(&seen, code);
++  if (known >= 0) return known;
+   const void *data = NULL;
+   size_t size = 0;
+   dispatch_data_t whole = dispatch_data_create_map(blob, &data, &size);
+   char name[64], text[1536], line[1600];
++  bool early = false;
+   if (SM50CountShader(data, size, name, sizeof(name), text, sizeof(text))) {
++    early = strstr(text, " early=1") != NULL;
+     const int n = snprintf(line, sizeof(line), "%08x %s\n", p_name(code, name), text);
+     if (n > 0 && n < (int)sizeof(line) && write(p_counts(), line, n) != n) fprintf(stderr, "\nLABSHADERS lost=1\n");
+   }
+   dispatch_release(whole);
++  p_learn(&seen, code, early);
++  return early;
+ }
+ static void p_library(obj_handle_t library, const void *data, size_t size, dispatch_data_t blob) {
+   __block uint64_t h = 0;
+@@ -847,13 +875,12 @@ static void p_library(obj_handle_t library, const void *data, size_t size, dispa
+       return true;
+     });
+   else h = p_hash(0, data, size);
+-  p_set(library, h, h);
+-  if (library && blob && p_counts() >= 0) p_count(h, blob);
++  p_set(library, h, library && blob && p_counts() >= 0 && p_count(h, blob));
+ }
+ static void p_function(obj_handle_t function, obj_handle_t library, const char *name) {
+   const struct p_tag *l = p_get(library);
+   const uint64_t code = l ? l->a : 0;
+-  p_set(function, p_name(code, name), code);
++  p_set(function, p_name(code, name) | (l ? l->b << 32 : 0), code);
+ }
+ static void p_pipeline(obj_handle_t pso, const struct WMTColorAttachmentBlendInfo *colors, bool coverage,
+                        unsigned samples, unsigned depth, obj_handle_t vertex, obj_handle_t fragment) {
+@@ -874,6 +901,24 @@ static void p_pipeline(obj_handle_t pso, const struct WMTColorAttachmentBlendInf
+   const uint32_t tail[3] = {samples, depth, state};
+   h = p_hash(h, tail, sizeof(tail));
+   p_set(pso, (uint64_t)state << 32 | (uint32_t)(f ? f->a : 0), (uint32_t)h);
++
++  static struct p_seen seen;
++  if (!colors || p_counts() < 0 || p_known(&seen, h) >= 0) return;
++  p_learn(&seen, h, false);
++  char line[1024];
++  int n = snprintf(line, sizeof(line), "%08x pipeline %08x samples=%u coverage=%u depth=%u early=%u", (uint32_t)h,
++                   (uint32_t)(f ? f->a : 0), samples, coverage, depth, f ? (unsigned)(f->a >> 32) : 0);
++  // Format, write mask and blending. Then operation, source and target factor of rgb and of alpha.
++  for (unsigned i = 0; i < 8; ++i) {
++    const struct WMTColorAttachmentBlendInfo *c = &colors[i];
++    if (!c->pixel_format) continue;
++    const unsigned on = c->blending_enabled;
++    n += snprintf(line + n, sizeof(line) - n, " target%u=%u:%u:%u:%u:%u:%u:%u:%u:%u", i, (unsigned)c->pixel_format, c->write_mask, on,
++                  on * c->rgb_blend_operation, on * c->src_rgb_blend_factor, on * c->dst_rgb_blend_factor,
++                  on * c->alpha_blend_operation, on * c->src_alpha_blend_factor, on * c->dst_alpha_blend_factor);
++  }
++  line[n++] = '\n';
++  if (write(p_counts(), line, n) != n) fprintf(stderr, "\nLABSHADERS lost=1\n");
+ }
+ 
+ static void p_setup(id<MTLDevice> device) {
+@@ -1079,6 +1124,9 @@ static struct p_row *p_row(id<MTLCommandBuffer> cmd, unsigned kind, unsigned *sa
+   t->encoder = t->pipeline = t->marked = 0;
+   t->depth = t->counts = false;
+   t->last_pso = t->last_copy = t->state = 0;
++  t->how = t->mark_how = kind == P_RENDER ? P_DEPTH_ALWAYS : 0; // what Metal starts with
++  t->mark = NULL;
++  t->after = NULL;
+   const uint32_t i = atomic_fetch_add_explicit(&s->row_count, 1, memory_order_relaxed);
+   if (i >= P_ROWS) return NULL;
+   *sample = 4 * i;
+@@ -1163,6 +1211,16 @@ static void p_bind(obj_handle_t encoder) {
+   if (p_on() && p_now.row) p_now.encoder = encoder;
+ }
+ 
++static struct p_pso *p_entry(struct p_live *t, struct p_pso entry) {
++  struct p_store *s = t->store;
++  const uint32_t i = atomic_fetch_add_explicit(&s->pso_count, 1, memory_order_relaxed);
++  if (i >= P_PSOS) return NULL;
++  s->prior_pso[i] = t->last_pso;
++  t->last_pso = i + 1;
++  entry.row = t->row - s->rows;
++  s->psos[i] = entry;
++  return &s->psos[i];
++}
+ static void p_use(struct p_live *t, obj_handle_t handle) {
+   if (handle == t->pipeline) return;
+   t->pipeline = handle;
+@@ -1178,21 +1236,32 @@ static void p_use(struct p_live *t, obj_handle_t handle) {
+   }
+   ++t->row->pipelines;
+   t->row->shaders += (uint32_t)p_mix(shader + 1ull);
+-  const uint32_t i = atomic_fetch_add_explicit(&s->pso_count, 1, memory_order_relaxed);
+-  if (i >= P_PSOS) return;
+-  s->prior_pso[i] = t->last_pso;
+-  t->last_pso = i + 1;
+-  t->pso = &s->psos[i];
+-  *t->pso = (struct p_pso){.row = t->row - s->rows, .state = t->state, .shader = shader, .pipeline = pipeline};
++  t->pso = p_entry(t, (struct p_pso){.state = t->state, .shader = shader, .pipeline = pipeline});
++}
++// The depth state and the game's own counters are only known at a draw.
++static void p_split(struct p_live *t, uint16_t state) {
++  struct p_store *s = t->store;
++  const struct p_pso now = *t->pso;
++  if (!now.draws) { t->pso->state = state; return; }
++  for (uint32_t n = t->last_pso; n; n = s->prior_pso[n - 1]) {
++    struct p_pso *p = &s->psos[n - 1];
++    if (p->pipeline == now.pipeline && p->shader == now.shader && p->state == state) { t->pso = p; return; }
++  }
++  t->pso = p_entry(t, (struct p_pso){.state = state, .shader = now.shader, .pipeline = now.pipeline});
++}
++static uint32_t p_how(obj_handle_t depth) {
++  const struct p_tag *tag = p_get(depth);
++  return tag ? (uint32_t)tag->b : P_DEPTH_ALWAYS;
+ }
+ // Every change of pipeline gets a counter of its own. Metal does not allow the
+ // same offset twice in a pass, and the worker adds them up.
+ static struct p_live *p_counting(obj_handle_t encoder) {
+   return p_on() && p_now.row && p_now.counts && p_now.encoder == encoder ? &p_now : NULL;
+ }
+-static void p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t pipeline) {
++static void p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t pipeline, const void *after) {
+   if (pipeline == t->marked) return;
+   t->marked = pipeline;
++  t->mark = NULL;
+   struct p_store *s = t->store;
+   const uint32_t i = atomic_fetch_add_explicit(&s->mark_count, 1, memory_order_relaxed);
+   if (i >= P_MARKS) {
+@@ -1200,9 +1269,23 @@ static void p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_ha
+     return;
+   }
+   const struct p_tag *tag = p_get(pipeline);
+-  s->marks[i] = (struct p_mark){t->row - s->rows, tag ? (uint32_t)tag->a : 0, tag ? (uint32_t)tag->b : 0};
++  t->mark = &s->marks[i];
++  *t->mark = (struct p_mark){t->row - s->rows, tag ? (uint32_t)tag->a : 0, tag ? (uint32_t)tag->b : 0, t->mark_how};
++  t->after = after;
+   [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * sizeof(uint64_t)];
+ }
++// DX12 sets the depth state right after the pipeline. That takes no new counter.
++static void p_mark_depth(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t depth, const void *command) {
++  const uint32_t how = p_how(depth);
++  if (how == t->mark_how) return;
++  t->mark_how = how;
++  if (t->mark && t->after == command) t->mark->how = how;
++  else if (t->marked) {
++    const obj_handle_t pipeline = t->marked;
++    t->marked = 0;
++    p_mark(t, encoder, pipeline, NULL);
++  }
++}
+ static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsigned indirect) {
+   struct p_row *r = t->row;
+   r->draws += indirect ? indirect : 1;
+@@ -1211,6 +1294,8 @@ static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsi
+   r->vertices += vertices;
+   if (t->state & 0xff) r->blended += indirect ? indirect : 1;
+   if (t->depth) r->depth_writes += indirect ? indirect : 1;
++  const uint16_t state = t->state | t->how << P_DRAW_SHIFT;
++  if (t->pso && t->pso->state != state) p_split(t, state);
+   if (!t->pso) return;
+   t->pso->draws += indirect ? indirect : 1;
+   t->pso->instances += instances;
+@@ -1227,9 +1312,12 @@ static void p_walk_render(obj_handle_t encoder, const struct wmtcmd_base *next)
+     default: break;
+     P_CASE(WMTRenderCommandSetPSO, wmtcmd_render_setpso) p_use(t, c->pso); break; }
+     P_CASE(WMTRenderCommandSetDSSO, wmtcmd_render_setdsso)
+-      const struct p_tag *d = p_get(c->dsso); t->depth = d && d->a; break; }
++      const struct p_tag *d = p_get(c->dsso); t->depth = d && d->a; t->how = (t->how & P_QUERY) | p_how(c->dsso); break; }
+     P_CASE(WMTRenderCommandSetDepthStencilState, wmtcmd_render_setdepthstencilstate)
+-      const struct p_tag *d = p_get(c->depth_stencil_state); t->depth = d && d->a; break; }
++      const struct p_tag *d = p_get(c->depth_stencil_state); t->depth = d && d->a;
++      t->how = (t->how & P_QUERY) | p_how(c->depth_stencil_state); break; }
++    P_CASE(WMTRenderCommandSetVisibilityMode, wmtcmd_render_setvisibilitymode)
++      t->how = (t->how & ~P_QUERY) | (c->mode == WMTVisibilityResultModeDisabled ? 0 : P_QUERY); break; }
+     P_CASE(WMTRenderCommandDraw, wmtcmd_render_draw)
+       p_draw(t, c->vertex_count * c->instance_count, c->instance_count, 0); break; }
+     P_CASE(WMTRenderCommandDrawIndexed, wmtcmd_render_draw_indexed)
+@@ -1408,9 +1496,15 @@ static bool p_cover(struct p_store *s, unsigned rows, unsigned psos, uint64_t *o
+   for (unsigned i = 0; i < marks; ++i) {
+     const struct p_mark *m = &s->marks[i];
+     unsigned n = m->row < rows ? first[m->row] : 0;
+-    while (n && (s->psos[n - 1].pipeline != m->pipeline || s->psos[n - 1].shader != m->shader)) n = next[n - 1];
+-    if (!n) return false;
+-    out[n - 1] += seen[i];
++    unsigned any = 0;
++    for (; n; n = next[n - 1]) {
++      const struct p_pso *p = &s->psos[n - 1];
++      if (p->pipeline != m->pipeline || p->shader != m->shader) continue;
++      any = n;
++      if (p->state >> P_DRAW_SHIFT == m->how) break;
++    }
++    if (!any) return false;
++    out[any - 1] += seen[i];
+   }
+   return true;
+ }
+@@ -2492,7 +2586,16 @@ _MTLDevice_newDepthStencilState(void *obj) {
+   }
+ 
+   params->ret = (obj_handle_t)[device newDepthStencilStateWithDescriptor:desc];
+-  if (p_tagging()) p_set(params->ret, info->depth_write_enabled, 0);
++  if (p_tagging()) {
++    const struct WMTStencilInfo *side[2] = {&info->front_stencil, &info->back_stencil};
++    uint32_t how = info->depth_compare_function | (info->depth_write_enabled ? P_DEPTH_WRITES : 0);
++    for (unsigned i = 0; i < 2; ++i)
++      if (side[i]->enabled && side[i]->write_mask &&
++          (side[i]->depth_stencil_pass_op != WMTStencilOperationKeep || side[i]->depth_fail_op != WMTStencilOperationKeep ||
++           side[i]->stencil_fail_op != WMTStencilOperationKeep))
++        how |= P_STENCIL_WRITES;
++    p_set(params->ret, info->depth_write_enabled, how);
++  }
+   [desc release];
+   return STATUS_SUCCESS;
+ }
+@@ -3297,18 +3400,20 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     case WMTRenderCommandSetPSO: {
+       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
+       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+-      if (counting) p_mark(counting, encoder, body->pso);
++      if (counting) p_mark(counting, encoder, body->pso, next->next.ptr);
+       break;
+     }
+     case WMTRenderCommandSetDSSO: {
+       struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
+       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
++      if (counting) p_mark_depth(counting, encoder, body->dsso, next);
+       [encoder setStencilReferenceValue:body->stencil_ref];
+       break;
+     }
+     case WMTRenderCommandSetDepthStencilState: {
+       struct wmtcmd_render_setdepthstencilstate *body = (struct wmtcmd_render_setdepthstencilstate *)next;
+       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->depth_stencil_state];
++      if (counting) p_mark_depth(counting, encoder, body->depth_stencil_state, next);
+       break;
+     }
+     case WMTRenderCommandSetBlendFactorAndStencilRef: {

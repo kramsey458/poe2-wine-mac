@@ -65,7 +65,11 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
 
-[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [Patch 74](patches/74-draw-state.patch) adds the fixed state around the shaders: how each pipeline blends, which depth and stencil test each draw uses and whether the game counts its pixels. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+
+## Ideas that did not make passes cheaper
+
+These looked like free savings for lit, depth and shadow passes. Offscreen fixtures on an M5 Pro ruled them out, so none of them is in the driver. **Testing depth before a shader that discards** saved time only for unblended draws after a depth pass, made no measurable difference in the game, and switches off Metal's removal of hidden layers: six overlapping cutouts then cost six times one layer instead of 1.08 times. **The missing fast-math flags of `mad()`** block nothing else. Every flag that keeps the rounding saved less than 0.5 %. **Bounds checks and loads in loops** cost about 1 % together, even if all checks are removed. **Blending with one and zero** already costs the same as no blending, also where draws overlap. **Empty pixel shaders** cost the same as none, and Metal drops vertex outputs that the pixel shader does not read. **A full-screen draw below opaque ones** is hidden for free, even if it always passes the depth test and nothing writes depth.
 
 ## Effects in many layers
 
@@ -121,7 +125,7 @@ Apple GPUs multiply and add in one step if a shader allows it. DXMT passes that 
 
 **A tiny difference can grow into a visible one** where a shader uses the result to choose a texture position or to discard a pixel. A fixture that feeds noise back into its own lookups ten times provokes this: 1.6 % of the pixels in its images changed, some of them completely. That shader is just as sensitive to how HLSL is compiled. Between its ordinary and its `-Gis` build, 16 % changed. Without the feedback, 206 of 11.6 million pixels changed, each by one step.
 
-In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
+In an offscreen fixture on an M5 Pro, a pixel shader made almost only of `mad()` took 1.55 instead of 2.44 ms. That is the upper limit, not a forecast. A shader like a lit material, with 54 `mad()` that are 12 % of its arithmetic, gained 2.6 to 2.8 % in another fixture. Shaders without `mad()` do not change at all. Nobody has measured a game with it. [Shader counts](Capture.md#see-what-the-expensive-shaders-consist-of) show whether a game uses `mad()`.
 
 ## Long frames and render setup in 0.23.0
 

@@ -101,6 +101,7 @@ static obj_handle_t buffer(uint64_t size, void **memory) {
 static obj_handle_t pipeline(const char *vs, const char *ps, const struct target *colors, unsigned count,
                              unsigned depth, bool blend) {
   struct WMTRenderPipelineInfo info = {.rasterization_enabled = true, .depth_pixel_format = depth,
+      .stencil_pixel_format = depth == WMTPixelFormatDepth32Float_Stencil8 ? depth : 0,
       .raster_sample_count = count ? colors[0].samples : 1, .vertex_function = function(vs),
       .fragment_function = ps ? function(ps) : 0, .input_primitive_topology = WMTPrimitiveTopologyClassTriangle,
       .max_tessellation_factor = 16};

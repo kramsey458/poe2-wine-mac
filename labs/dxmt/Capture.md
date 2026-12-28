@@ -96,6 +96,14 @@ It lists the most expensive passes and, for each, its shaders by their share of 
 
 **A count is not a cost.** It is taken before Apple's compiler runs. A loop counts once however often it runs, and both sides of a branch count.
 
+With [patch 74](patches/74-draw-state.patch), a second table under each pass groups its draws by their fixed state:
+
+| Column | What it shows |
+| --- | --- |
+| blending | One entry for each color target. **opaque** does not blend. Others show the factor of the new color and that of the old one, such as **srcA,1-srcA**, and after a bar those of alpha if they differ. **1,0** replaces the old color, so it blends nothing either. |
+| depth | The depth test, and whether the draw **writes** depth or can write **stencil** |
+| shader | Whether the shader discards or writes depth or memory, whether coverage or the game's own early test plays a part, and **counted** if the game counts the pixels |
+
 If **mad** is large in an expensive pass, `--option fused-mad` may help. It turns on [patch 70](README.md#fuse-explicit-multiply-adds), which rounds differently. [Read what that can change](README.md#fuse-explicit-multiply-adds) first. Its shaders are new to macOS, so record a warm-up first. If **mad** is 0, the option does nothing.
 
 ## Name the cause of a freeze

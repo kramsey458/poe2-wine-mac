@@ -109,8 +109,8 @@ OPTIONS = {
     **{name: dict(DXMT_LAB_EFFECT_TILES=value, DXMT_LAB_TILE_LAYOUTS="tested") for name, value in zip(SPRITES, ("1", "abba", "dry"))},
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
-    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. The only option here that can change a pixel.
-    "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patch 69, for shaders.py.
+    "fused-mad": dict(DXMT_LAB_FUSED_MAD="1"),  # Patch 70. Rounds once instead of twice.
+    "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patches 69 and 74, for shaders.py.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
