@@ -61,6 +61,19 @@ def split(capture, table, spans, calm=None):
     return quiet, [f for f in capture.frames if f.head.busy and inside((f.head.request - start) / 1e9)], spans
 
 
+def always_small(frames):
+    """Whether every pass that ever got small tiles had them in nearly every frame."""
+    kept = [f for f in frames if f.kept and P.complete(f.head)]
+    names = P.Signatures([f.rows() for f in kept])
+    tiled = lambda f: {names.key(r): bool(fight.tiled(r)) for r in f.rows() if r.formats[8] and r.blended}
+    seen = [tiled(f) for f in kept]
+    count = Counter(k for s in seen for k, small in s.items() if small)
+    if not count:
+        return False
+    key, small = count.most_common(1)[0]
+    return small >= .9 * sum(key in s for s in seen)
+
+
 def freeze_lines(path, capture, spans):
     if not path:
         return ["No gap log belongs to this recording, so the causes of freezes are unknown. Record with --option stalls."]
@@ -107,7 +120,7 @@ def slow_lines(capture, quiet, busy):
     if not r["counted"]:
         out.append("Without --option pixels nobody can tell whether a pass covers more or uses dearer shaders.")
     if r["late"]:
-        out.append(f"The GPU was busy the whole time in {r['late']['filled']} of the {r['late']['frames']} frames that took longest to appear."
+        out.append(f"The GPU hardly rested before {r['late']['filled']} of the {r['late']['frames']} frames that took longest to appear."
                    + (" So most of them were late for another reason. See the freezes above." if 2 * r["late"]["filled"] < r["late"]["frames"] else ""))
     if min(r["detailed"]) < fight.FEW:
         out.append("Few detailed frames in one of these groups. Read it as a hint.")
@@ -177,6 +190,9 @@ def verdict(path, spans=None, plain=None, say=print):
         say("   " + line)
     say("\n2. SMALL TILES FOR EFFECTS (patch 68)")
     try:
+        always = always_small(busy)
+        if always:
+            raise ValueError("They were on the whole time, so this recording has nothing to compare them with.")
         r = fight.alternate(capture, busy)
         say(f"   {r['pairs']} pairs of {fight.HALF} frames with and {fight.HALF} without.")
         for line in fight.words(r):

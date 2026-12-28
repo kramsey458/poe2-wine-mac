@@ -28,7 +28,9 @@ import passes as P
 BANDS = (("p50", .40, .60), ("p95", .93, .97), ("p99", .985, 1.0))
 CAP = 250
 FEW = 8
-FILLED = .8  # GPU time over the display interval from which the GPU counts as its reason.
+FILLED = .8  # Share of a display interval without rest from which the GPU counts as its reason.
+STEP_MS = 9  # macOS can show pictures in steps of 1/120 s, so an interval can be that much longer than the work.
+COUNTED = .8  # Share of the detailed frames that need pixel counts. A frame can miss them if it changes shaders too often.
 BREAK_MS = .045  # One more full-size pass break cost 0.04 to 0.05 in a synthetic fixture.
 # covered: samples on screen, past the depth test and not discarded. 0 if the recorder did not count them.
 Side = namedtuple("Side", "passes pixels draws instances vertices blended vertex_ms pixel_ms covered")
@@ -230,20 +232,32 @@ def shaders(slices, wanted, names):
     return rows
 
 
+def rested(prior, h):
+    """ms in which the GPU worked neither for this frame nor for the one before, since that one ended."""
+    inside = h.last - h.first - h.busy - max(0, prior.last - h.first)
+    return (max(0, h.first - prior.last) + max(0, inside)) / 1e6
+
+
 def late(frames):
-    """Does GPU work fill the longest 5 % of display intervals?"""
+    """In how many of the longest 5 % of display intervals did the GPU hardly rest?
+
+    Its time alone cannot tell. 18 ms of work in every frame leave no rest, but some of these pictures appear after 25 ms.
+    """
     steps, prior = [], None
     for f in frames:
         h = f.head
         if h.shown and prior and h.ticket == prior.ticket + 1 and h.shown > prior.shown:
-            steps.append(((h.shown - prior.shown) / 1e6, h))
+            step, known = (h.shown - prior.shown) / 1e6, prior.last and h.first
+            # The picture may also have waited on its way to the display while the GPU worked on.
+            waited = (h.shown - h.last - prior.shown + prior.last) / 1e6
+            steps.append((step, h, known and rested(prior, h) <= (1 - FILLED) * step and waited <= STEP_MS))
         prior = h if h.shown else None
     if len(steps) < 40:
         return None
     steps.sort(key=lambda s: -s[0])
     worst = steps[:max(1, len(steps) // 20)]
-    return dict(frames=len(worst), from_ms=worst[-1][0], longest_ms=worst[0][0], gpu_ms=statistics.median(h.busy for _, h in worst) / 1e6,
-                filled=sum(h.busy / 1e6 >= FILLED * step for step, h in worst))
+    return dict(frames=len(worst), from_ms=worst[-1][0], longest_ms=worst[0][0], gpu_ms=statistics.median(h.busy for _, h, _ in worst) / 1e6,
+                filled=sum(bool(full) for *_, full in worst))
 
 
 # kind: (what it is, what to try, how to judge it)
@@ -303,9 +317,15 @@ def analyse(capture, quiet=None, fight=None, other=None, top=24):
     for name, (picked, *_) in zip(labels, slices):
         if not picked:
             raise ValueError(f"No frame with pass details near {name}. Choose a longer range.")
+    # A few frames without counts must not hide the counts of all others.
+    having = [[(f, w) for f, w in picked if f.covered() is not None] for picked, *_ in slices]
+    counted, without = all(sum(w for _, w in v) >= COUNTED for v in having), 0
+    if counted:
+        without = sum(len(s[0]) - len(v) for s, v in zip(slices, having))
+        slices = [([(f, w / sum(w for _, w in v)) for f, w in v], *rest) for v, (_, *rest) in zip(having, slices)]
     names = P.Signatures([f.rows() for picked, *_ in slices for f, _ in picked])
     sides = [mean(picked, names) for picked, *_ in slices]
-    base, counted = sides[0], all(f.covered() is not None for picked, *_ in slices for f, _ in picked)
+    base = sides[0]
     kind, main = kinds(sides)
     speeds = [clock(base, s) for s in sides[1:]]
     rows = []
@@ -346,7 +366,7 @@ def analyse(capture, quiet=None, fight=None, other=None, top=24):
         file=capture.name, ranges=[dict(name=n, frames=len(v), clock=c.clock(v[0].head.request) and [c.clock(f.head.request) for f in (v[0], v[-1])],
                                         seconds=[(f.head.request - c.frames[0].head.request) / 1e9 for f in (v[0], v[-1])], gpu_ms=q(v),
                                         intervals=P.intervals(v)) for n, v, c in (("quiet", before, source), ("fight", after, capture))],
-        counted=counted, detailed=[len(s[0]) for s in slices], gpu_ms=gpu, gap_ms=[g - s for g, s in gaps], before_ms=[s for _, s in gaps], clock=[v[0] for v in speeds], fixed_ms=[v[1] for v in speeds],
+        counted=counted, without=without, detailed=[len(s[0]) for s in slices], gpu_ms=gpu, gap_ms=[g - s for g, s in gaps], before_ms=[s for _, s in gaps], clock=[v[0] for v in speeds], fixed_ms=[v[1] for v in speeds],
         rows=rows, late=late(after), shaders=shaders([s[0] for s in slices], wanted, names)[:top],
         targets=[dict(kind=k, title=TARGETS[k][0], ms=[v[k] for v in lists], experiment=TARGETS[k][1], judge=TARGETS[k][2],
                       passes=[r["name"] for r in rows if r["kind"] == k and r["growth"][1] > .02][:3]) for k in order[:5]],
@@ -397,7 +417,7 @@ def show(r, top, say):
         say(f"WARNING: fewer than {FEW} detailed frames in one column. Read that column as a hint.")
     if r["late"]:
         v = r["late"]
-        say(f"The {v['frames']} longest display intervals of the fight took {v['from_ms']:.1f} ms or more. GPU work filled {v['filled']} of them. "
+        say(f"The {v['frames']} longest display intervals of the fight took {v['from_ms']:.1f} ms or more. The GPU hardly rested in {v['filled']} of them. "
             f"Their median GPU time was {v['gpu_ms']:.2f} ms.")
         if 2 * v["filled"] < v["frames"]:
             say("  Most long intervals are therefore not GPU cost. Read freezes.py for them.")
@@ -435,6 +455,8 @@ def show(r, top, say):
             c = x["coverage"][1]
             say(f"{layers[0]:14.2f} {layers[1]:6.2f} {layers[2]:6.2f} {layers[3]:6.2f} | {ns[0]:10.2f} {ns[2]:6.2f} | {'':14} "
                 + (f"{c['more']:+6.2f} {c['dearer']:+6.2f} {c['clock']:+6.2f}" if c else f"{x['growth'][1]:+6.2f} {'new':>6} {'':6}") + f" | {x['name']}")
+        if r["without"]:
+            say(f"{r['without']} detailed frames have no counts. They are left out of every table.")
         say("Pixels that fail the depth test or are discarded are not counted. If a fight has more of them, the others look dearer.")
         wide = [s for s in r["shaders"] if s["covered"][2] > s["covered"][0] + 1000]
         if wide:
@@ -525,29 +547,33 @@ def points(pairs, draws=1000, seed=1):
     return out
 
 
-def switching(frames, small):
-    """Do the frames right after a switch take longer? Half of the borders between two pairs switch nothing, so they show what is normal."""
-    step = {b.head.ticket: (b.head.request - a.head.request) / 1e6 for a, b in zip(frames, frames[1:]) if b.head.ticket == a.head.ticket + 1}
+def switching(frames, shift=0):
+    """Do the frames right after a switch take longer? Half of the borders between two pairs switch nothing, so they show what is normal.
+
+    Only these borders count. The middle of a pair always switches, and a game that repeats some work every few frames would favour one kind.
+    """
+    step = {b.head.ticket - 1 + shift: (b.head.request - a.head.request) / 1e6 for a, b in zip(frames, frames[1:]) if b.head.ticket == a.head.ticket + 1}
     if len(step) < 20 * PAIR:
         return None
     usual = statistics.median(step.values())
     blocks = defaultdict(dict)
     for f in frames:
-        blocks[(f.head.ticket - 1) // HALF][(f.head.ticket - 1) % HALF] = f
+        at = f.head.ticket - 1 + shift
+        blocks[at // HALF][at % HALF] = f
     found = {}
-    for name, get in (("frame", lambda f: min(step.get(f.head.ticket, usual), 2.5 * usual)), ("gpu", lambda f: f.head.busy / 1e6)):
+    for name, get in (("frame", lambda f: min(step.get(f.head.ticket - 1 + shift, usual), 2.5 * usual)), ("gpu", lambda f: f.head.busy / 1e6)):
         sides = {True: [], False: []}
         for n, block in blocks.items():
-            if len(block) == HALF and len(blocks.get(n - 1, ())) == HALF:
+            if n * HALF % PAIR == 0 and len(block) == HALF and len(blocks.get(n - 1, ())) == HALF:
                 at = n * HALF
                 rest = statistics.fmean(get(block[i]) for i in range(LEAD, HALF - TAIL))
-                sides[small(at) != small(at - 1)].append(statistics.fmean(get(block[i]) for i in range(LEAD)) - rest)
+                sides[turn(at) != turn(at - 1)].append(statistics.fmean(get(block[i]) for i in range(LEAD)) - rest)
         if min(map(len, sides.values())) < 10:
             return None
         cost = statistics.fmean(sides[True]) - statistics.fmean(sides[False])
         error = math.sqrt(sum(statistics.variance(v) / len(v) for v in sides.values()))
         found[name] = dict(cost=cost, low=cost - 1.96 * error, high=cost + 1.96 * error, switches=len(sides[True]), others=len(sides[False]))
-    late = lambda want: [v > 2 * usual for t, v in step.items() if (at := t - 1) % HALF < LEAD and (small(at) != small(at - at % HALF - 1)) == want]
+    late = lambda want: [v > 2 * usual for at, v in step.items() if at % PAIR < LEAD and (turn(at) != turn(at - at % PAIR - 1)) == want]
     found["late"] = [(sum(v), len(v)) for v in (late(True), late(False))]
     return found
 
@@ -565,7 +591,6 @@ def alternate(capture, part=None, dry=False):
     if not dry and len(marked) < 30:
         raise ValueError(f"Only {len(marked)} detailed frames have effects with small tiles. Record with --option effect-tiles-abba, or choose a range with effects.")
     shift = 0 if dry else line_up(marked)
-    small = lambda present: turn(present + shift)
     at = lambda f: f.head.ticket - 1 + shift
     halves = defaultdict(lambda: ([], []))
     for f in frames:
@@ -597,15 +622,16 @@ def alternate(capture, part=None, dry=False):
                 own, pixels = own + total(side), pixels + side.covered
             else:
                 other += total(side)
-        groups[at(f) // (PAIR * GROUP)][turn(at(f))].append((own, other, pixels))
+        groups[at(f) // (PAIR * GROUP)][turn(at(f))].append((own, other, None if f.covered() is None else pixels))
     usable = [v for v in groups.values() if min(map(len, v)) >= 3]
     if changed and len(usable) >= abba.PAIRS:
         for name, get in (("own", lambda v: v[0]), ("other", lambda v: v[1])):
             paired(name, [tuple(statistics.fmean(map(get, side)) for side in v) for v in usable])
-        if all(f.covered() is not None for f in regular) and all(sum(x[2] for x in side) for v in usable for side in v):
-            paired("ns", [tuple(1e6 * sum(x[0] for x in side) / sum(x[2] for x in side) for side in v) for v in usable])
+        having = [[[x for x in side if x[2]] for side in v] for v in usable]
+        if sum(len(side) for v in having for side in v) >= COUNTED * sum(len(side) for v in usable for side in v) and all(map(all, having)):
+            paired("ns", [tuple(1e6 * sum(x[0] for x in side) / sum(x[2] for x in side) for side in v) for v in having])
     return dict(pairs=len(full), frames=sum(len(side) for v in full.values() for side in v), shift=shift, dry=dry,
-                passes=sorted(P.label(k) for k in changed), rows=rows, switching=switching(frames, small))
+                passes=sorted(P.label(k) for k in changed), rows=rows, switching=switching(frames, shift))
 
 
 TITLES = dict(mean="GPU time of a frame, mean", p50="GPU time, median", p95="GPU time, 95th percentile", p99="GPU time, 99th percentile",

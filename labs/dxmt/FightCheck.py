@@ -155,8 +155,16 @@ class FightCheck(unittest.TestCase):
         fight.show(r, 9, lambda *a: print(*a, file=out))
         self.assertRegex(out.getvalue(), r"1\.00   3\.00   3\.00   3\.00 \|       0\.50   1\.00 \|")
         self.assertRegex(out.getvalue(), r"2000     6000     6000     6000 \| 00000005")
-        # If the counts of any frame in the comparison are missing, none are used.
+        # A few frames without counts are left out. They must neither hide the others nor count as empty.
         c, quiet, fights = recording(lambda i: scene(), lambda i: scene(effect=6), covered=lambda i, rows: covered(i, rows) if i % 9 else None)
+        r = fight.analyse(c, quiet, fights)
+        self.assertTrue(r["counted"] and r["without"] > 0)
+        self.assertEqual([round(w["covered"] / w["pixels"], 9) for w in find(r, LARGE)["work"]], [1, 3, 3, 3])
+        out = io.StringIO()
+        fight.show(r, 9, lambda *a: print(*a, file=out))
+        self.assertRegex(out.getvalue(), r"\d+ detailed frames have no counts")
+        # Without the counts of every third frame the rest may be another kind of frame, so none are used.
+        c, quiet, fights = recording(lambda i: scene(), lambda i: scene(effect=6), covered=lambda i, rows: covered(i, rows) if i % 3 else None)
         r = fight.analyse(c, quiet, fights)
         self.assertFalse(r["counted"])
         self.assertTrue(all(v is None for x in r["rows"] for v in x["coverage"]))
@@ -189,6 +197,35 @@ class FightCheck(unittest.TestCase):
         out = io.StringIO()
         fight.show(r, 9, lambda *a: print(*a, file=out))
         self.assertIn("not GPU cost", out.getvalue())
+
+    def steps(self, ms, late=()):
+        """400 quiet frames, then frames of so much GPU work without a pause, shown in steps of 1/120 s. late: frames that wait longer for the display."""
+        frames, step, wait = [], 25 / 3, 0
+        for i in range(800):
+            rows, wait = scene(effect=1 if i < 400 else ms - 3.7), wait + 30 * (i in late)
+            done = 4.7 * min(i + 1, 400) + ms * max(i + 1 - 400, 0)
+            shown = START + int((math.ceil(done / step + .01) * step + wait) * MS)
+            frames.append(pack(i + 1, rows, START + int((done - ms) * MS), shown, busy=sum(r["ms"] for r in rows)))
+        r, out = fight.analyse(passes.read_binary(capture(frames)), "t1:t401", "t401:t801"), io.StringIO()
+        fight.show(r, 9, lambda *a: print(*a, file=out))
+        return r, out.getvalue()
+
+    def test_a_gpu_that_never_rests_is_the_reason_whatever_the_display_steps(self):
+        r, text = self.steps(18)
+        self.assertAlmostEqual(r["ranges"][1]["intervals"]["max_ms"], 25, 1)
+        self.assertEqual(r["late"]["filled"], r["late"]["frames"])
+        self.assertNotIn("not GPU cost", text)
+
+    def test_a_picture_that_waits_for_the_display_is_not_blamed_on_a_busy_gpu(self):
+        r, _ = self.steps(18, late=(500, 600, 700))
+        self.assertEqual((r["late"]["frames"] - r["late"]["filled"], round(r["late"]["longest_ms"]) > 45), (3, True))
+
+    def test_a_gpu_that_waits_within_a_frame_rests(self):
+        head = lambda first, last, busy: passes_head._replace(first=first * MS, last=last * MS, busy=busy * MS)
+        passes_head = passes.read_binary(capture([pack(1, scene(), START, START)])).frames[0].head
+        self.assertEqual(fight.rested(head(0, 10, 10), head(12, 30, 13)), 2 + 5)
+        # Two of the five were still work of the frame before.
+        self.assertEqual(fight.rested(head(0, 14, 10), head(12, 30, 13)), 3)
 
     def alternating(self, on=fight.turn, effect=(4.0, 3.5), n=6000, counted=False, late=(), seed=5):
         """A launch with a restless fight that takes turns between its tiles. The scene gets slowly dearer as well."""
@@ -263,8 +300,16 @@ class FightCheck(unittest.TestCase):
         after = {i for i in range(12, 6000, 12) if fight.turn(i) != fight.turn(i - 1)}
         r = fight.alternate(self.alternating(late=after))
         self.assertGreater(r["switching"]["frame"]["low"], 5)
-        self.assertEqual([x[0] for x in r["switching"]["late"]], [len(after), 0])
+        self.assertEqual([x[0] for x in r["switching"]["late"]], [sum(i % 24 == 0 for i in after), 0])
         self.assertIn("Switching itself COSTS TIME", self.said(r))
+
+    def test_the_rhythm_of_the_game_is_no_cost_of_switching(self):
+        # Some work every 24 frames falls on the middle of each pair, where the tiles always switch.
+        r = fight.alternate(self.alternating(late=set(range(12, 6000, 24))))
+        x = r["switching"]["frame"]
+        self.assertTrue(x["low"] <= 0 <= x["high"], x)
+        self.assertEqual([x[0] for x in r["switching"]["late"]], [0, 0])
+        self.assertAlmostEqual(r["rows"][0]["change"], -.5, 1)
 
     def test_a_scene_that_differs_between_the_halves_is_named(self):
         c = self.alternating()

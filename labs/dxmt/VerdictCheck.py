@@ -73,6 +73,13 @@ class VerdictCheck(unittest.TestCase):
         self.assertNotIn("nobody can tell", text)
         self.assertIn("nobody can tell", self.say(launch()))
 
+    def test_tiles_that_never_changed_have_nothing_to_compare(self):
+        with mock.patch.object(fight, "turn", lambda present: 1):
+            data = launch()
+        text = self.say(data)
+        self.assertIn("They were on the whole time", text)
+        self.assertRegex(text, r"3\. WHAT MADE FRAMES SLOW\n +A median quiet frame needs")
+
     def test_nothing_seen_is_not_nothing(self):
         text = self.say(launch())
         self.assertGreaterEqual(text.count("no difference SEEN, which is not the same as none"), 3)
