@@ -106,7 +106,7 @@ struct Mode {
     enum Source { APART, CLEARED, DRAWN } source;
     enum Extra { NONE, TWICE, MIP, SLICE, PLACED, COVERED, REBIND, UAV_BARRIER, ALIAS_BARRIER, SPLIT_BARRIER,
                  COMPUTE_BEFORE, COMPUTE_AFTER, COPY_AFTER, RECT, LISTS, SUBMISSIONS, RESEAL, QUERY, FOLD,
-                 NEIGHBOR, SAME_BYTES, EMPTY, EMPTY_COPY, UNWRITTEN, OLDER, REUSED } extra;
+                 NEIGHBOR, SAME_BYTES, EMPTY, EMPTY_COPY, UNWRITTEN, UNWRITTEN_COPY, OLDER, REUSED } extra;
 };
 constexpr Mode modes[] = {
     {"buffer", Mode::BUFFER, Mode::APART, Mode::NONE},
@@ -140,6 +140,7 @@ constexpr Mode modes[] = {
     {"empty", Mode::TEXTURE, Mode::APART, Mode::EMPTY},
     {"empty-copy", Mode::TEXTURE, Mode::APART, Mode::EMPTY_COPY},
     {"unwritten", Mode::TEXTURE, Mode::APART, Mode::UNWRITTEN},
+    {"unwritten-copy", Mode::TEXTURE, Mode::APART, Mode::UNWRITTEN_COPY},
     {"older", Mode::TEXTURE, Mode::DRAWN, Mode::OLDER},
     {"reused", Mode::TEXTURE, Mode::DRAWN, Mode::REUSED},
 };
@@ -268,7 +269,7 @@ struct Probe {
         h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         h.NumDescriptors = 4;
         h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&views)));  // Slot 3 is never written.
+        OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&views)));  // Nothing writes slot 3 of either heap.
         h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&staging)));
         h = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -463,6 +464,8 @@ struct Probe {
             if (copy)
                 device->CopyDescriptorsSimple(1, handle(views.Get(), 0), handle(staging.Get(), 0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
+        if (m.extra == Mode::UNWRITTEN_COPY)
+            device->CopyDescriptorsSimple(1, handle(views.Get(), 0), handle(staging.Get(), 3), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
     void record(const Mode &m, UINT f) {
@@ -551,7 +554,8 @@ struct Probe {
     // What the vertices must have read, for each pixel of the last draw.
     Words expected(const Mode &m, UINT f, UINT round) {
         Words v = data(f);
-        if (m.extra == Mode::EMPTY || m.extra == Mode::EMPTY_COPY || m.extra == Mode::UNWRITTEN) {
+        if (m.extra == Mode::EMPTY || m.extra == Mode::EMPTY_COPY || m.extra == Mode::UNWRITTEN ||
+            m.extra == Mode::UNWRITTEN_COPY) {
             v = {};
         } else if (m.read == Mode::DEPTH) {
             const float z = deep(f);

@@ -44,7 +44,7 @@ WAIT_COUNTS = {
     "alias-barrier": (0, 0, 0, 0), "split-barrier": (0, 0, 0, 0), "compute-before": (8, 8, 0, 0), "compute-after": (8, 0, 0, 0),
     "copy-after": (8, 0, 0, 0), "rect": (0, 0, 0, 0), "lists": (8, 8, 0, 0), "lists-color": (8, 0, 8, 8), "reseal": (8, 0, 8, 0),
     "submissions": (0, 0, 0, 0), "query": (0, 0, 0, 0), "fold": (0, 8, 0, 0), "neighbor": (8, 0, 8, 0), "same-bytes": (8, 0, 8, 8),
-    "empty": (8, 0, 8, 0), "empty-copy": (8, 0, 8, 0), "unwritten": (8, 0, 0, 0), "older": (8, 0, 8, 8), "reused": (1128, 0, 8, 8),
+    "empty": (8, 0, 8, 0), "empty-copy": (8, 0, 8, 0), "unwritten": (8, 0, 0, 0), "unwritten-copy": (8, 0, 0, 0), "older": (8, 0, 8, 8), "reused": (1128, 0, 8, 8),
 }
 # Target macro, tile policy, pixels per image, number of eligible passes.
 FILTERS = {

@@ -240,6 +240,8 @@ If a recording shows no gain, `--option wait-log` says why. One frame in 240 the
 | `textures`, `written` | Textures that the vertex shaders can read, and how many of them a pass wrote since the last copy or compute work. |
 | `neighbors`, `empty`, `unknown` | Textures on the same heap as a written one, empty descriptors and unwritten ones. The first two waited for everything before patch 76. |
 
+With `full=order` the overlap starts again at this pass, so no other wait hides behind it. `written` and `neighbors` then still describe the passes before the copy. Ignore them.
+
 ### Compare two tile sizes in one fight
 
 Two fights are never the same, so a difference between two recordings is not the effect of an option. An option that alternates within one launch avoids this. After a launch with `--option effect-tiles-abba`, one command says what it shows:
