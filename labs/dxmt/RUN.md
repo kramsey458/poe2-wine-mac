@@ -431,15 +431,17 @@ A second scene ran through DX12 and Wine with 125 passes and 1,797 draws, limite
 
 ## Small tiles for effects
 
-`python3 -IB labs/dxmt/tests/check68_wine.py` tests [effect tiles](README.md#effects-in-many-layers) through DX12 and Wine in a new private prefix, without a window. It needs llvm-mingw in `PATH`, a clean Wine engine and a driver build.
+`python3 -IB labs/dxmt/tests/check68_wine.py` tests [effect tiles](README.md#effects-in-many-layers) through DX12 and Wine in a new private prefix, without a visible window. It needs llvm-mingw in `PATH`, a clean Wine engine and a driver build.
 
 ```sh
 python3 -IB labs/dxmt/tests/check68_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build
 python3 -IB labs/dxmt/tests/check68_wine.py check /path/to/new-folder --name first
+python3 -IB labs/dxmt/tests/check68_wine.py packed /path/to/new-folder --name both
+python3 -IB labs/dxmt/tests/check68_wine.py turns /path/to/new-folder --name turns
 python3 -IB labs/dxmt/tests/check68_wine.py bench /path/to/new-folder --name timing
 ```
 
-`check` draws 14 kinds of pass, on both sides of every condition: with and without a depth target, too few sprites, opaque draws in between, four samples, two layers, an occlusion query, a narrow target. Both colors, depth and the query must be identical, and only the expected passes may use small tiles. `bench` reads the GPU times from the renderer's own log, in alternating processes. On an M5 Pro, medians of 8 processes each:
+`check` draws 16 kinds of pass, on both sides of every condition: with and without a depth target, too few sprites, opaque draws in between, four samples, two layers, an occlusion query, a narrow target, and raw words that come in by copy. Both colors, depth and the query must be identical, and only the expected passes may use small tiles. `packed` repeats this with [compressed targets](README.md#compressed-hdr-targets), so that both options meet on the same targets. The renderer's own counts must prove that they did, and raw words next to the sprites must keep every bit. `turns` presents a scene that gets heavier and lighter within a second to a window that is never shown. It records every frame and compares its tiles with the rule in `fight.py`. A dry run must find no difference, and switching must not make a frame later. `bench` reads the GPU times from the renderer's own log, in alternating processes. On an M5 Pro, medians of 8 processes each:
 
 | Invented pass | Default tiles | Small tiles |
 | --- | --- | --- |

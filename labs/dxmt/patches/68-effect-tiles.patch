@@ -1,19 +1,28 @@
 --- a/src/d3d12/d3d12_command_encoder.hpp
 +++ b/src/d3d12/d3d12_command_encoder.hpp
-@@ -213,6 +213,26 @@ struct TileEdges {
+@@ -213,6 +213,35 @@ struct TileEdges {
    }
  };
  
 +// Blended sprites in many layers on a small part of the screen shade faster
 +// with 16 x 16 tiles. DXMT_LAB_EFFECT_TILES=1 uses them for passes made of
-+// such draws, abba alternates every 240 presents. The pixels stay the same.
++// such draws. abba compares both within one launch, and dry does the same
++// without changing a tile. The pixels stay the same.
 +struct EffectTiles {
 +  static bool enabled() {
 +    static const bool on = [] {
 +      const auto v = env::getEnvVar("DXMT_LAB_EFFECT_TILES");
-+      return v == "1" || v == "abba";
++      return v == "1" || v == "abba" || v == "dry";
 +    }();
 +    return on;
++  }
++  // One half of every 24 presents. A fight changes within a second, so the
++  // halves are short, and the order of the two looks random, so that nothing
++  // in the game keeps step with it. fight.py repeats this rule.
++  static bool turn(uint64_t present) {
++    uint64_t h = (present / 24 + 1) * 0x9e3779b97f4a7c15ull;
++    h = (h ^ h >> 29) * 0xbf58476d1ce4e5b9ull;
++    return (present / 12 ^ h >> 63) & 1;
 +  }
 +  uint32_t blended = 0, opaque = 0; // draws
 +  uint64_t instances = 0;           // of the blended draws
@@ -27,7 +36,7 @@
  struct RenderEncoderData : EncoderData {
    VertexAccesses vertex_access;
    // Record each target once, including packed depth/stencil. The view
-@@ -246,6 +266,7 @@ struct RenderEncoderData : EncoderData {
+@@ -246,6 +275,7 @@ struct RenderEncoderData : EncoderData {
    std::array<uint32_t, 5> color_count{};
    std::array<uint64_t, 5> color_pixels{};
    TileEdges leading, trailing;
@@ -74,12 +83,12 @@
      return cols > 1 && rows > 1 && cols * rows <= limit;
    }
  
-+  bool effect_tiles_ = false, effect_tiles_abba_ = false;
++  bool effect_tiles_ = false, effect_turns_ = false, effect_dry_ = false;
 +
 +  // Loading and storing more tiles has a fixed price that grows with the
 +  // size of the pass. A large pass needs many sprites to be worth it.
 +  bool crowded(const RenderEncoderData &pass) const {
-+    if (!effect_tiles_ || (effect_tiles_abba_ && !((presents_ / 240 + 1) & 2))) return false;
++    if (!effect_tiles_ || (effect_turns_ && !EffectTiles::turn(presents_))) return false;
 +    if (!pass.effects.blended || 4ull * pass.effects.opaque > pass.effects.blended || !pass.depth.attachment ||
 +        !pass.render_target_count || !pass.single_sample || pass.default_raster_sample_count ||
 +        pass.render_target_array_length > 1 || pass.use_visibility_result || !pass.outputs_only ||
@@ -125,22 +134,24 @@
        if (TrackVertexTextures())
          Logger::info(str::format("LABTEXTURES ", texture_inputs));
        if (buffer_fence_)
-@@ -652,6 +672,9 @@ public:
+@@ -652,6 +672,11 @@ public:
      distribute_abba_ = grid == "abba" || grid == "wide-abba";
      distribute_ = (wider_grid_ || distribute_abba_ || grid == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
                    metal_device.supportsFamily(WMTGPUFamilyApple9);
-+    effect_tiles_abba_ = env::getEnvVar("DXMT_LAB_EFFECT_TILES") == "abba";
++    const auto effects = env::getEnvVar("DXMT_LAB_EFFECT_TILES");
++    effect_dry_ = effects == "dry";
++    effect_turns_ = effect_dry_ || effects == "abba";
 +    effect_tiles_ = EffectTiles::enabled() && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
 +                    metal_device.supportsFamily(WMTGPUFamilyApple9);
      queue_ = metal_device.newCommandQueue(kCommandQueueSize);
      if (!queue_)
        return E_FAIL;
-@@ -875,6 +898,9 @@ public:
+@@ -875,6 +900,9 @@ public:
              if (unsigned limit = gridLimit(); limit && underfilled(*data, limit)) {
                render_pass_info.tile_width = render_pass_info.tile_height = 16;
                if (timing_) ++scope.inflight.stats.distributed;
 +            } else if (crowded(*data)) {
-+              render_pass_info.tile_width = render_pass_info.tile_height = 16;
++              if (!effect_dry_) render_pass_info.tile_width = render_pass_info.tile_height = 16;
 +              if (timing_) ++scope.inflight.stats.effects;
              }
              if (data->use_visibility_result)

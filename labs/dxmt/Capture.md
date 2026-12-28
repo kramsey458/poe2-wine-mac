@@ -183,7 +183,8 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
 | `effect-tiles` | Experiment, patch 68. Smaller GPU tiles for passes made of blended effects. [What it does](README.md#effects-in-many-layers) |
-| `effect-tiles-abba` | The same, switched on and off every 240 frames, so that one launch compares both. It cannot be combined with `effect-tiles`. |
+| `effect-tiles-abba` | The same, switched on and off in halves of 12 frames, so that [one fight compares both](#compare-two-tile-sizes-in-one-fight). |
+| `effect-tiles-dry` | Does everything that `effect-tiles-abba` does, except changing a tile. Any difference it shows is an error of the comparison. Use one of these three at a time. |
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 
@@ -217,13 +218,29 @@ Add `--option pixels` when you record. **Without it, nobody can tell whether eff
 | Counts explain … % | Whether a pass follows its draws, instances and vertices from frame to frame. A low value points to layers and covered pixels. |
 | Most likely targets | Up to five, by growth at p95, each with an experiment and how to judge it. |
 
-Two fights are never the same, so a difference between two recordings is not the effect of an option. An option that alternates within one launch avoids this. After a launch with `--option effect-tiles-abba`, compare its two halves:
+### Compare two tile sizes in one fight
+
+Two fights are never the same, so a difference between two recordings is not the effect of an option. An option that alternates within one launch avoids this. After a launch with `--option effect-tiles-abba`, one command says what it shows:
+
+```sh
+python3 -IB labs/dxmt/verdict.py ~/PoE2Session/Logs/Passes-….bin
+```
+
+It finds the fight, lists the freezes and what they waited for, says whether small tiles helped, and names what made the slow frames slow. With `--option pixels` it also says whether a pass grew because it covers more or because its pixels got dearer. If it picks the wrong part, give the seconds with `--fight 70-150`. `--plain FILE` adds a comparison of [compressed color targets](README.md#compressed-hdr-targets) with a recording that did not use them. This prints all numbers for the tiles:
 
 ```sh
 python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 70:150
 ```
 
-This pairs neighbouring blocks of 240 frames, which see nearly the same scene. It prints the change of the passes that can get small tiles, of all other passes and of the whole frame, each with its uncertainty. It needs at least 45 seconds with effects.
+- A fight changes within a second, so the driver switches every 12 frames. Each comparison uses one half with small tiles and the half next to it without.
+- Which half comes first looks random. Nothing in the game can keep step with it.
+- The first two frames and the last frame of each half do not count. GPU work of a frame can overlap the frame before it, so these can run beside the other half.
+- **detects** is the smallest change that such a recording shows in four of five cases. If no difference is seen, a smaller one can still be there.
+- Intervals can miss the truth. In 240 simulated fights without any difference, 35 showed one in some line, and in 18 of these the average did not. The command then says that the line may be chance. Record again before you believe it.
+- All other passes should not change. If they do, the two halves saw different scenes, and the command says so.
+- It also checks whether the frames right after a switch take longer. Half of the borders between two pairs switch nothing, and they show what is normal.
+
+Three minutes of fighting are a good amount. The slowest frames are rare, so p99 needs a much larger change than the median. `--dry` reads a launch with `--option effect-tiles-dry`. The checks are in `python3 -IB labs/dxmt/FightCheck.py` and `python3 -IB labs/dxmt/VerdictCheck.py`.
 
 ## Compare on and off within one launch
 

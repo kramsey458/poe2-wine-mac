@@ -8,15 +8,20 @@ frames that the recorder kept, weighted so that frames kept for being slow do
 not count twice.
 """
 import argparse
+import bisect
 from collections import Counter, defaultdict, namedtuple
+import itertools
 import json
 import math
+import operator
 from pathlib import Path
+import random
 import statistics
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import abba
 import passes as P
 
 # Slices of the frames, sorted by GPU time, that stand for each percentile.
@@ -280,12 +285,17 @@ TARGETS = {
 }
 
 
+def chosen(capture, part):
+    """A range as text, or the frames themselves."""
+    return P.pick(capture, part) if isinstance(part, str) else part or capture.frames
+
+
 def analyse(capture, quiet=None, fight=None, other=None, top=24):
     source = other or capture
     if quiet or fight or other:
         if not fight or not (quiet or other):
             raise ValueError("Give both --quiet and --fight.")
-        before, after = P.pick(source, quiet) if quiet else source.frames, P.pick(capture, fight)
+        before, after = chosen(source, quiet), chosen(capture, fight)
     else:
         before, after = P.divide(capture)
     slices = [band(before, *BANDS[0][1:])] + [band(after, *b[1:]) for b in BANDS]
@@ -452,7 +462,21 @@ def show(r, top, say):
         say("Smaller: " + ", ".join(f"{name.lower()} {ms:+.2f}" for name, ms in r["smaller"]))
 
 
-BLOCK, SETTLE = 240, 60  # Presents between two changes of an abba option, and those left out after a change.
+# The driver gives small tiles to one half of every 24 presents. GPU work of a frame can overlap the frame before it,
+# but none earlier. So the first frame of a half may have run beside the other half, and so may the last one.
+# One more is left out at the start.
+PAIR, HALF, LEAD, TAIL = 24, 12, 2, 1
+GROUP = 8  # Pairs that share one comparison of the detailed frames, which are too rare for one pair.
+POINTS = (("mean", None), ("p50", .5), ("p95", .95), ("p99", .99))
+POWER = 1.96 + .84  # Standard errors that a real change needs to show in four of five recordings.
+
+
+def turn(present):
+    """The driver's own rule, EffectTiles::turn in patch 68. present counts from 0."""
+    mask = (1 << 64) - 1
+    h = (present // PAIR + 1) * 0x9e3779b97f4a7c15 & mask
+    h = (h ^ h >> 29) * 0xbf58476d1ce4e5b9 & mask
+    return bool((present // HALF ^ h >> 63) & 1)
 
 
 def tiled(row):
@@ -460,72 +484,180 @@ def tiled(row):
     return row.kind == 0 and row.formats[8] and row.flags & P.SMALL_TILES
 
 
-def alternate(capture, text=None):
-    """Compare the two halves of a launch in which patch 68 alternated its tiles: default, small, small, default.
+def line_up(marked):
+    """How far the driver's count of presents is from the recorder's, from the frames that have small tiles."""
+    fit = lambda shift, some: sum(turn(f.head.ticket - 1 + shift) for f in some) / len(some)
+    if fit(0, marked) >= .98:
+        return 0
+    few = marked[::max(1, len(marked) // 200)]  # Another count, for example after a second swap chain.
+    best = max(range(-4 * PAIR * 60, 4 * PAIR * 60 + 1), key=lambda s: (fit(s, few), -abs(s)))
+    if fit(best, marked) < .98:
+        raise ValueError("The small tiles do not follow the order of patch 68. This recording did not alternate them, or an older build made it.")
+    return best
 
-    Fights change all the time. A pair of neighbouring blocks sees nearly the same scene, and the order cancels a steady change.
+
+def points(pairs, draws=1000, seed=1):
+    """(off, on, low, high, standard error) for the mean and each percentile, from [(off, on)] lists of frames.
+
+    Whole pairs are drawn again, never single frames. Those are not independent.
     """
-    frames = [f for f in (P.pick(capture, text) if text else capture.frames) if f.head.busy]
-    block = lambda f: (f.head.ticket - 1) // BLOCK
-    small = lambda f: bool((block(f) + 1) & 2)
+    rng, n = random.Random(seed), len(pairs)
+    sides = []
+    for k in (0, 1):
+        ranked = sorted((v, i) for i, pair in enumerate(pairs) for v in pair[k])
+        sides.append(([v for v, _ in ranked], [i for _, i in ranked], [sum(pair[k]) for pair in pairs]))
+    def read(side, weights):
+        values, owner, sums = side
+        until = list(itertools.accumulate(map(weights.__getitem__, owner)))
+        size = until[-1]
+        return [sum(map(operator.mul, sums, weights)) / size] + [values[bisect.bisect_right(until, q * (size - 1))] for _, q in POINTS[1:]]
+    level = [read(side, [1] * n) for side in sides]
+    drawn = []
+    for _ in range(draws):
+        weights = [0] * n
+        for i in rng.choices(range(n), k=n):
+            weights[i] += 1
+        drawn.append([b - a for a, b in zip(*(read(side, weights) for side in sides))])
+    out = []
+    for a, b, d in zip(*level, zip(*drawn)):
+        d, error, cut = sorted(d), statistics.stdev(d), int(.025 * draws)
+        out.append((a, b, min(b - a - 1.96 * error, d[cut]), max(b - a + 1.96 * error, d[-1 - cut]), error))
+    return out
+
+
+def switching(frames, small):
+    """Do the frames right after a switch take longer? Half of the borders between two pairs switch nothing, so they show what is normal."""
+    step = {b.head.ticket: (b.head.request - a.head.request) / 1e6 for a, b in zip(frames, frames[1:]) if b.head.ticket == a.head.ticket + 1}
+    if len(step) < 20 * PAIR:
+        return None
+    usual = statistics.median(step.values())
+    blocks = defaultdict(dict)
+    for f in frames:
+        blocks[(f.head.ticket - 1) // HALF][(f.head.ticket - 1) % HALF] = f
+    found = {}
+    for name, get in (("frame", lambda f: min(step.get(f.head.ticket, usual), 2.5 * usual)), ("gpu", lambda f: f.head.busy / 1e6)):
+        sides = {True: [], False: []}
+        for n, block in blocks.items():
+            if len(block) == HALF and len(blocks.get(n - 1, ())) == HALF:
+                at = n * HALF
+                rest = statistics.fmean(get(block[i]) for i in range(LEAD, HALF - TAIL))
+                sides[small(at) != small(at - 1)].append(statistics.fmean(get(block[i]) for i in range(LEAD)) - rest)
+        if min(map(len, sides.values())) < 10:
+            return None
+        cost = statistics.fmean(sides[True]) - statistics.fmean(sides[False])
+        error = math.sqrt(sum(statistics.variance(v) / len(v) for v in sides.values()))
+        found[name] = dict(cost=cost, low=cost - 1.96 * error, high=cost + 1.96 * error, switches=len(sides[True]), others=len(sides[False]))
+    late = lambda want: [v > 2 * usual for t, v in step.items() if (at := t - 1) % HALF < LEAD and (small(at) != small(at - at % HALF - 1)) == want]
+    found["late"] = [(sum(v), len(v)) for v in (late(True), late(False))]
+    return found
+
+
+def alternate(capture, part=None, dry=False):
+    """Compare the two halves of a launch in which patch 68 took turns between its tiles.
+
+    A fight changes within a second. The halves are so short that neighbours see nearly the same scene.
+    """
+    frames = [f for f in chosen(capture, part) if f.head.busy]
     kept = [f for f in frames if f.kept and P.complete(f.head)]
     marked = [f for f in kept if any(map(tiled, f.rows()))]
-    if len(marked) < 30:
-        raise ValueError(f"Only {len(marked)} frames have effects with small tiles. Record with --option effect-tiles-abba, or choose a range with effects.")
-    if sum(map(small, marked)) < .98 * len(marked):
-        raise ValueError("The small tiles do not follow blocks of 240 frames. This recording did not alternate them.")
-    settled = lambda f: (f.head.ticket - 1) % BLOCK >= SETTLE
-    frames, kept = [f for f in frames if settled(f)], [f for f in kept if settled(f)]
-    names = P.Signatures([f.rows() for f in kept])
+    if dry and marked:
+        raise ValueError("This recording has small tiles, so it is no dry run.")
+    if not dry and len(marked) < 30:
+        raise ValueError(f"Only {len(marked)} detailed frames have effects with small tiles. Record with --option effect-tiles-abba, or choose a range with effects.")
+    shift = 0 if dry else line_up(marked)
+    small = lambda present: turn(present + shift)
+    at = lambda f: f.head.ticket - 1 + shift
+    halves = defaultdict(lambda: ([], []))
+    for f in frames:
+        if LEAD <= at(f) % HALF < HALF - TAIL:
+            halves[at(f) // PAIR][turn(at(f))].append(f)
+    full = {n: v for n, v in halves.items() if min(map(len, v)) >= (HALF - LEAD - TAIL) * 2 / 3}
+    if len(full) < 40:
+        raise ValueError(f"Only {len(full)} complete pairs of {PAIR} frames. Choose a range of 20 seconds or more.")
+    ms = {n: tuple([f.head.busy / 1e6 for f in side] for side in v) for n, v in full.items()}
+    rows = [dict(name=name, default=a, small=b, change=b - a, low=low, high=high, limit=POWER * error)
+            for (name, _), (a, b, low, high, error) in zip(POINTS, points(list(ms.values())))]
+    def paired(name, sides):
+        change, low, high = abba.interval([b - a for a, b in sides])
+        rows.append(dict(name=name, default=statistics.fmean(a for a, _ in sides), small=statistics.fmean(b for _, b in sides),
+                         change=change, low=low, high=high, limit=POWER * statistics.stdev([b - a for a, b in sides]) / math.sqrt(len(sides))))
+    means = sorted((tuple(map(statistics.fmean, v)) for v in ms.values()), key=lambda v: -sum(v))
+    # Ranked by both halves together, so neither tile size can choose its own moments.
+    paired("heavy", means[:max(8, len(means) // 10)])
+
+    # Frames kept for being slow would favour the slower side. Only the regular sample is fair.
+    regular = [f for v in full.values() for side in v for f in side if f.kept and P.complete(f.head) and f.head.ticket % capture.every == 0]
+    names = P.Signatures([f.rows() for f in regular + marked])
     changed = {names.key(r) for f in marked for r in f.rows() if tiled(r)}
-    parts = {}
-    for f in kept:
+    groups = defaultdict(lambda: ([], []))
+    for f in regular:
         own = other = pixels = 0.0
         for key, side in tally(f, names).items():
             if key in changed:
                 own, pixels = own + total(side), pixels + side.covered
             else:
                 other += total(side)
-        parts[f.head.ticket] = own, other, pixels
-    blocks = defaultdict(list)
-    for f in frames:
-        blocks[block(f)].append(f)
-    whole = {}
-    for n, fs in blocks.items():
-        ms = sorted(f.head.busy / 1e6 for f in fs)
-        seen = [parts[f.head.ticket] for f in fs if f.head.ticket in parts]
-        if 2 * len(ms) >= BLOCK - SETTLE and len(seen) >= 5:
-            own, other, pixels = (statistics.fmean(c) for c in zip(*seen))
-            whole[n] = dict(mean=statistics.fmean(ms), p95=P.quantile(ms, .95), own=own, other=other, **({"ns": own * 1e6 / pixels} if pixels else {}))
-    # Blocks 0 1 2 3 of a cycle are default, small, small, default.
-    pairs = [(whole[a], whole[b]) for n in range(min(whole, default=0) // 4, max(whole, default=0) // 4 + 1)
-             for a, b in ((4 * n, 4 * n + 1), (4 * n + 3, 4 * n + 2)) if a in whole and b in whole]
-    if len(pairs) < 4:
-        raise ValueError(f"Only {len(pairs)} pairs of neighbouring blocks. Choose a range of 45 seconds or more.")
-    out = dict(pairs=len(pairs), passes=sorted(P.label(k) for k in changed), rows=[])
-    for field, title in (("own", "passes that can get small tiles"), ("ns", "  their ns for each covered pixel"), ("other", "all other passes"),
-                         ("mean", "GPU time of a frame"), ("p95", "GPU time, 95th percentile of a block")):
-        if not all(field in side for pair in pairs for side in pair):
-            continue
-        steps = [b[field] - a[field] for a, b in pairs]
-        out["rows"].append(dict(name=title, default=statistics.fmean(a[field] for a, _ in pairs), small=statistics.fmean(b[field] for _, b in pairs),
-                                change=statistics.fmean(steps), error=statistics.stdev(steps) / math.sqrt(len(steps)), lower=sum(x < 0 for x in steps)))
-    out["gpu_ms"] = {name: [P.quantile(sorted(f.head.busy for f in frames if small(f) == on), q) / 1e6 for q in (.5, .95, .99)]
-                     for name, on in (("default", False), ("small", True))}
+        groups[at(f) // (PAIR * GROUP)][turn(at(f))].append((own, other, pixels))
+    usable = [v for v in groups.values() if min(map(len, v)) >= 3]
+    if changed and len(usable) >= abba.PAIRS:
+        for name, get in (("own", lambda v: v[0]), ("other", lambda v: v[1])):
+            paired(name, [tuple(statistics.fmean(map(get, side)) for side in v) for v in usable])
+        if all(f.covered() is not None for f in regular) and all(sum(x[2] for x in side) for v in usable for side in v):
+            paired("ns", [tuple(1e6 * sum(x[0] for x in side) / sum(x[2] for x in side) for side in v) for v in usable])
+    return dict(pairs=len(full), frames=sum(len(side) for v in full.values() for side in v), shift=shift, dry=dry,
+                passes=sorted(P.label(k) for k in changed), rows=rows, switching=switching(frames, small))
+
+
+TITLES = dict(mean="GPU time of a frame, mean", p50="GPU time, median", p95="GPU time, 95th percentile", p99="GPU time, 99th percentile",
+              heavy="the heaviest tenth of the moments", own="passes that can get small tiles", other="all other passes",
+              ns="ns for each covered pixel of those passes")
+
+
+def judge(row):
+    return "faster" if row["high"] < 0 else "slower" if row["low"] > 0 else None
+
+
+def words(r):
+    """The result in plain words. A result that shows nothing always says what it could have shown."""
+    rows = {x["name"]: x for x in r["rows"]}
+    out = []
+    for name, title in (("mean", "On average"), ("p50", "Median frames"), ("heavy", "The heaviest tenth of the moments"), ("p95", "Slow frames (p95)"), ("p99", "The slowest frames (p99)")):
+        x, seen = rows[name], judge(rows[name])
+        if seen:
+            out.append(f"{title}: small tiles were {seen}, by {abs(x['change']):.2f} ms of {x['default']:.2f} "
+                       f"(95 % interval {x['low']:+.2f} to {x['high']:+.2f})."
+                       + ("" if seen == judge(rows["mean"]) else " The average does not agree, so this line alone may be CHANCE. Believe it only if a second recording shows it too."))
+        else:
+            out.append(f"{title}: no difference SEEN, which is not the same as none. The change is between {x['low']:+.2f} and {x['high']:+.2f} ms.")
+    other = rows.get("other")
+    if other and judge(other) and abs(other["change"]) > rows["mean"]["limit"] / 4:  # Less than that decides nothing.
+        out.append("CAUTION: passes that this option cannot change differed as well. The two halves did not see the same scene, so trust nothing above.")
+    out.append("What this recording could detect, in four of five cases: a change of "
+               + ", ".join(f"{rows[k]['limit']:.2f} ms at {k}" for k in ("mean", "p50", "p95", "p99")).replace(" at mean", " on average") + ". Anything smaller can hide.")
+    s = r["switching"]
+    if not s:
+        out.append("Too few complete blocks to tell whether switching itself costs time.")
+    else:
+        x, late = s["frame"], s["late"]
+        out.append(("Switching itself COSTS TIME: " if x["low"] > 0 else "Switching itself showed no cost: ")
+                   + f"the {LEAD} frames after a switch took {x['cost']:+.2f} ms ({x['low']:+.2f} to {x['high']:+.2f}) compared with borders where nothing switched. "
+                   f"Late frames there: {late[0][0]} of {late[0][1]} with a switch, {late[1][0]} of {late[1][1]} without.")
     return out
 
 
 def show_alternate(r, say):
-    say(f"{r['pairs']} pairs of neighbouring blocks, one with default tiles and one with small tiles for these passes:")
+    say(f"{r['pairs']} pairs of {HALF} + {HALF} frames, one half with default and one with small tiles. "
+        f"{r['frames']} frames count. The first {LEAD} and the last {TAIL} of each half do not, because their GPU work can overlap the other half.")
+    if r["dry"]:
+        say("DRY RUN: nothing changed between the halves. Every difference below is an error of the method.")
     for name in r["passes"]:
         say(f"  {name}")
-    say(f"{'default':>8} {'small':>8} {'change':>8} {'+-':>6} {'lower in':>9} | ms, unless named")
+    say(f"{'default':>8} {'small':>8} {'change':>8} {'95 % interval':>17} {'detects':>8} | ms, unless named")
     for x in r["rows"]:
-        say(f"{x['default']:8.3f} {x['small']:8.3f} {x['change']:+8.3f} {2 * x['error']:6.3f} {x['lower']:4d} of {r['pairs']:<2d} | {x['name']}")
-    a, b = r["gpu_ms"]["default"], r["gpu_ms"]["small"]
-    say("GPU ms p50, p95, p99 of all frames: " + ", ".join(f"{v:.2f}" for v in a) + " with default tiles, " + ", ".join(f"{v:.2f}" for v in b) + " with small tiles.")
-    say("+- is twice the standard error of the change. A change smaller than that is no result.")
-    say("All other passes should not change. If they do, the scene differed between the blocks, and so may the first row.")
+        say(f"{x['default']:8.3f} {x['small']:8.3f} {x['change']:+8.3f} {x['low']:+8.3f} {x['high']:+8.3f} {x['limit']:8.3f} | {TITLES[x['name']]}")
+    say("")
+    for line in words(r):
+        say(line)
 
 
 def longest(path):
@@ -545,6 +677,7 @@ def main():
     p.add_argument("--other", type=Path, help="read the quiet side from a second recording")
     p.add_argument("--timeline", action="store_true", help="only list the recording in steps of 5 seconds, to choose ranges")
     p.add_argument("--abba", action="store_true", help="compare the tile sizes of a recording made with --option effect-tiles-abba. Use --fight for the range")
+    p.add_argument("--dry", action="store_true", help="with --abba: read a recording made with --option effect-tiles-dry, in which nothing changed")
     p.add_argument("--top", type=int, default=18, help="rows of the pass table")
     p.add_argument("--json", type=Path, help="also write every number to a new file")
     a = p.parse_args()
@@ -554,7 +687,7 @@ def main():
             show_timeline(timeline(capture), print)
             return
         if a.abba:
-            r = alternate(capture, a.fight)
+            r = alternate(capture, a.fight, a.dry)
             show_alternate(r, print)
         else:
             r = analyse(capture, a.quiet, a.fight, longest(a.other) if a.other else None)

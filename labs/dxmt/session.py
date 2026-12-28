@@ -10,6 +10,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -91,7 +92,7 @@ OVERLAY = "overlay"
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
-SPRITES, SPRITES_ABBA = "effect-tiles", "effect-tiles-abba"
+SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -104,13 +105,12 @@ OPTIONS = {
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
     "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),
-    SPRITES: dict(DXMT_LAB_EFFECT_TILES="1"),
-    SPRITES_ABBA: dict(DXMT_LAB_EFFECT_TILES="abba"),
+    **{name: dict(DXMT_LAB_EFFECT_TILES=value) for name, value in zip(SPRITES, ("1", "abba", "dry"))},
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), (SPRITES, SPRITES_ABBA))
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), *itertools.combinations(SPRITES, 2))
 
 
 def require(ok, message):

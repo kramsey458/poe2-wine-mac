@@ -134,9 +134,6 @@ struct Clear {
     void end() { ended++; }
 };
 struct Sink { Clear clear_uav_; };
-// Patch 61 times the clear methods.
-enum { WMT_STALL_API_RECORD };
-struct StallScope { explicit StallScope(int) {} ~StallScope() {} };
 struct List {
     int device_ = 0;
     Sink *allocator_;

@@ -735,7 +735,7 @@ class Record(Case):
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
-                              ("pixels", "PASSES_PIXELS"), ("effect-tiles", "EFFECT_TILES"), ("effect-tiles-abba", "EFFECT_TILES")):
+                              ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES)):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -750,11 +750,13 @@ class Record(Case):
         self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
         self.assertEqual(snapshot(self.top), before)
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
-        self.refused("effect-tiles or effect-tiles-abba, not both", "record", "idle", "--option", "effect-tiles-abba", "--option", "effect-tiles")
+        for a, b in (("effect-tiles", "effect-tiles-abba"), ("effect-tiles", "effect-tiles-dry"), ("effect-tiles-abba", "effect-tiles-dry")):
+            self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
         for mode, other, reads, setting, off, tiles, value in (
-                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-abba", "1"),
-                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles", "abba")):
-            left_out = {"stage-store-" + other, reads, tiles}
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1"),
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry"),
+                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
+            left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES")],
                              ["1", None, "1", "1", "abba", "1", value])

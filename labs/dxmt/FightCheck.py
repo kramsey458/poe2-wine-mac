@@ -3,6 +3,7 @@ import io
 import json
 import math
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import passes
 from PassCheck import MS, START, capture, pack, row
 
 DEPTH = 252
+ORDER = "10011010100101100110101010100110"  # Halves of 12 frames that get small tiles, from the first present on.
 SHADOW, SCENE, LARGE, SMALL, FILTER = "D32F", "RGBA8/D32F", "RGBA16F/D32F", "500x500 RGBA16F", "#"
 
 
@@ -188,43 +190,102 @@ class FightCheck(unittest.TestCase):
         fight.show(r, 9, lambda *a: print(*a, file=out))
         self.assertIn("not GPU cost", out.getvalue())
 
-    def alternating(self, on, effect=(4.0, 3.5), n=16 * 240, counted=False):
-        """A launch that changes the tiles of the effects every 240 frames, while the whole scene gets slowly dearer."""
-        frames = []
+    def alternating(self, on=fight.turn, effect=(4.0, 3.5), n=6000, counted=False, late=(), seed=5):
+        """A launch with a restless fight that takes turns between its tiles. The scene gets slowly dearer as well."""
+        frames, rng, level, at = [], random.Random(seed), 0.0, START
         for i in range(n):
-            tiles, drift = on(i // 240), i / n
-            rows = scene(draws=100 + 50 * drift, effect=effect[tiles] + drift)
-            rows = [dict(r, draws=int(r["draws"]), small=tiles and r["shader"] == 5) for r in rows]
-            at = START + i * 20 * MS
-            frames.append(pack(i + 1, rows, at, at + 15 * MS, passes.KEPT if i % 6 == 0 else 0, busy=sum(r["ms"] for r in rows),
+            tiles, drift = on(i), i / n
+            level = .99 * level + rng.gauss(0, .2)  # Moves by a millisecond within a second.
+            rows = scene(draws=int(100 + 50 * drift), effect=max(.2, effect[tiles] + drift + level + rng.gauss(0, .05)))
+            rows = [dict(r, small=tiles and r["shader"] == 5) for r in rows]
+            at += (60 if i in late else 20) * MS
+            frames.append(pack(i + 1, rows, at, at + 15 * MS, passes.KEPT if (i + 1) % 7 == 0 else 0, busy=sum(r["ms"] for r in rows),
                                covered=[2_000_000] * len(rows) if counted else None))
-        return passes.read_binary(capture(frames, every=6))
+        return passes.read_binary(capture(frames, every=7))
 
-    def test_alternating_tiles_are_compared_block_by_block(self):
-        order = lambda block: bool((block + 1) & 2)  # default, small, small, default
-        r = fight.alternate(self.alternating(order, counted=True))
-        self.assertEqual((r["pairs"], len(r["passes"])), (8, 1))
-        rows = {x["name"].strip(): x for x in r["rows"]}
-        own, ns, other, whole, _ = rows.values()
-        self.assertAlmostEqual(own["change"], -.5, 2)
-        self.assertAlmostEqual(ns["change"], -.25, 2)
-        self.assertAlmostEqual(other["change"], 0, 2)  # The drift cancels.
-        self.assertAlmostEqual(whole["change"], -.5, 2)
-        self.assertEqual(own["lower"], 8)
+    def said(self, r):
         out = io.StringIO()
         fight.show_alternate(r, lambda *a: print(*a, file=out))
-        self.assertRegex(out.getvalue(), r"-0\.5\d\d +0\.\d+ +8 of 8 ")
-        # Without counts there is no cost for each pixel. Equal tiles give no change.
-        r = fight.alternate(self.alternating(order, (4, 4)))
-        self.assertEqual([x["name"] for x in r["rows"]][1], "all other passes")
-        self.assertLess(abs(r["rows"][0]["change"]), 2 * r["rows"][0]["error"])
+        return out.getvalue()
+
+    def test_the_order_of_the_halves_is_balanced_and_the_same_as_in_the_driver(self):
+        # The driver's patch holds the rule in C++. check68_wine.py turns compares both on every frame.
+        self.assertEqual("".join(str(int(fight.turn(i * 12))) for i in range(32)), ORDER)
+        first = [fight.turn(24 * k) for k in range(4000)]
+        for k in range(4000):
+            self.assertEqual([fight.turn(24 * k + i) for i in range(24)], [first[k]] * 12 + [not first[k]] * 12)
+        self.assertLess(abs(sum(first) - 2000), 100)
+        self.assertLess(abs(sum(a == b for a, b in zip(first, first[1:])) - 2000), 100)
+
+    def test_short_halves_find_a_small_change_in_a_restless_fight(self):
+        r = fight.alternate(self.alternating(counted=True))
+        self.assertEqual((r["pairs"], r["frames"], r["shift"], len(r["passes"])), (250, 250 * 18, 0, 1))
+        rows = {x["name"]: x for x in r["rows"]}
+        for name in ("mean", "p50", "heavy", "own"):
+            self.assertLess(rows[name]["low"], -.5, name)
+            self.assertGreater(rows[name]["high"], -.5, name)
+            self.assertLess(rows[name]["high"], 0, name)
+        self.assertAlmostEqual(rows["other"]["change"], 0, 2)
+        self.assertLess(rows["mean"]["limit"], .1)
+        self.assertLess(rows["ns"]["change"], 0)
+        text = self.said(r)
+        self.assertRegex(text, r"Median frames: small tiles were faster, by 0\.\d\d ms")
+        self.assertRegex(text, r"could detect.*ms on average, .*ms at p50, .*ms at p95, .*ms at p99\. Anything smaller can hide")
+        self.assertIn("Switching itself showed no cost", text)
+        self.assertNotIn("CAUTION", text)
+
+    def test_no_difference_is_never_called_none(self):
+        r = fight.alternate(self.alternating(effect=(4, 4), seed=1))
+        self.assertNotIn("ns", [x["name"] for x in r["rows"]])  # Nothing was counted.
+        self.assertFalse([x["name"] for x in r["rows"] if fight.judge(x)])
+        text = self.said(r)
+        self.assertEqual(text.count("no difference SEEN, which is not the same as none"), 5)
+        self.assertRegex(text, r"could detect.*ms on average, .*ms at p50, .*ms at p95, .*ms at p99")
+
+    def test_a_difference_that_only_the_slow_frames_show_may_be_chance(self):
+        # Both halves cost the same here. One of twenty intervals misses the truth, and this seed is such a case.
+        r = fight.alternate(self.alternating(effect=(4, 4)))
+        self.assertEqual([x["name"] for x in r["rows"] if fight.judge(x)], ["p95"])
+        self.assertEqual([("CHANCE" in x) for x in fight.words(r)[:5]], [False, False, False, True, False])
+        real = fight.words(fight.alternate(self.alternating()))
+        self.assertIn("small tiles were faster", real[0])
+        self.assertNotIn("CHANCE", " ".join(real))
+
+    def test_a_dry_run_reads_the_same_halves(self):
+        c = self.alternating(on=lambda i: False)
+        r = fight.alternate(c, dry=True)
+        self.assertEqual((r["pairs"], r["passes"], [x["name"] for x in r["rows"]]), (250, [], ["mean", "p50", "p95", "p99", "heavy"]))
+        self.assertIn("DRY RUN", self.said(r))
+        with self.assertRaisesRegex(ValueError, "no dry run"):
+            fight.alternate(self.alternating(n=600), dry=True)
+
+    def test_a_cost_of_switching_is_found(self):
+        after = {i for i in range(12, 6000, 12) if fight.turn(i) != fight.turn(i - 1)}
+        r = fight.alternate(self.alternating(late=after))
+        self.assertGreater(r["switching"]["frame"]["low"], 5)
+        self.assertEqual([x[0] for x in r["switching"]["late"]], [len(after), 0])
+        self.assertIn("Switching itself COSTS TIME", self.said(r))
+
+    def test_a_scene_that_differs_between_the_halves_is_named(self):
+        c = self.alternating()
+        for f in c.frames:
+            if f.kept and fight.turn(f.head.ticket - 1):
+                f._rows = [r if r.formats[8] and r.flags & passes.SMALL_TILES else r._replace(times=tuple(
+                    r.times[0] + (t - r.times[0]) * 13 // 10 for t in r.times)) for r in f.rows()]
+        self.assertIn("CAUTION", self.said(fight.alternate(c)))
+
+    def test_another_count_of_presents_is_found(self):
+        r = fight.alternate(self.alternating(on=lambda i: fight.turn(i + 777)))
+        self.assertEqual((r["shift"], r["pairs"]), (777, 249))
+        self.assertLess(r["rows"][0]["high"], 0)
 
     def test_tiles_that_did_not_alternate_are_refused(self):
-        for on, text in ((lambda b: False, "Only 0 frames"), (lambda b: True, "did not alternate"), (lambda b: b % 2 == 1, "did not alternate")):
+        old = lambda i: bool((i // 240 + 1) & 2)
+        for on, text in ((lambda i: False, "Only 0 detailed frames"), (lambda i: True, "do not follow"), (old, "do not follow")):
             with self.assertRaisesRegex(ValueError, text):
-                fight.alternate(self.alternating(on, n=8 * 240))
-        with self.assertRaisesRegex(ValueError, "pairs of neighbouring blocks"):
-            fight.alternate(self.alternating(lambda b: bool((b + 1) & 2), n=4 * 240))
+                fight.alternate(self.alternating(on, n=2400))
+        with self.assertRaisesRegex(ValueError, "complete pairs"):
+            fight.alternate(self.alternating(n=700))
 
     def test_command_and_errors(self):
         c, quiet, fights = recording(lambda i: scene(), lambda i: scene(effect=3, more=2))
