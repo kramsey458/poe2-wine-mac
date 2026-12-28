@@ -69,7 +69,7 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 A fight stacks blended sprites on a small part of the screen. The GPU divides a pass into tiles, and with its default size a few tiles then hold most of the work. [Patch 68](patches/68-effect-tiles.patch) can split such passes into 16 × 16 tiles, so that more cores share it. The shaders, samples, blending order and pixels stay the same.
 
-Set `DXMT_LAB_EFFECT_TILES=1`. `abba` takes turns between both tile sizes in halves of 12 presents, and `dry` does the same without changing a tile. [Compare them in one fight](Capture.md#compare-two-tile-sizes-in-one-fight). The option is off by default and needs Apple GPU family 9 or newer. A pass qualifies if it has a depth target, one sample and one layer, at most one opaque draw for every four blended ones, and no resolve, query or shader that writes memory. A target with more than 512 default tiles also needs 128 blended instances, because small tiles add a fixed price to large passes. The [small filters](#small-filters-in-050) below cover passes without depth.
+Set `DXMT_LAB_EFFECT_TILES=1`. `abba` takes turns between both tile sizes in halves of 12 presents, and `dry` does the same without changing a tile. [Compare them in one fight](Capture.md#compare-two-tile-sizes-in-one-fight). The option is off by default and needs Apple GPU family 9 or newer. A pass qualifies if it has a depth target, one sample and one layer, at most one opaque draw for every four blended ones, and no resolve, query or shader that writes memory. A target with more than 512 default tiles also needs 128 blended instances, because small tiles add a fixed price to large passes. By default, a pass that [stores its depth target or draws into a compressible one](#wrong-blocks-in-compressed-targets) keeps the default tiles. `DXMT_LAB_TILE_LAYOUTS=tested` allows those that only test depth. The [small filters](#small-filters-in-050) below cover passes without depth.
 
 In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster by about a sixth and passes at reduced size by a tenth to a third. A large pass with little to shade got slower, by up to a tenth of a millisecond. The effect in a real fight has not been measured.
 
@@ -88,6 +88,18 @@ Drawing, sampling and unordered access give the same bits either way. The except
 The driver compiles the one shader this needs while it creates the device, so no submission waits for it. If that fails, it logs one error and every target keeps the original layout.
 
 Compression reduces memory traffic, not memory use. On the M5 Pro, Metal allocates about 2 % more for a compressible target of 2432 × 1368 pixels, and relatively more for small ones.
+
+## Wrong blocks in compressed targets
+
+*Pending review. Not in a released build.*
+
+Metal compresses a target in blocks of 16 × 16 pixels. On an M5 Pro with macOS 27, some copies and draws leave a block unready. The next pass then reads NaN or magenta from it, although the same block is correct a moment later. A Metal program without DXMT shows the same fault with fences, with events and with Metal's own hazard tracking. It affects every format that `DXMT_LAB_COLOR=1` or `DXMT_LAB_PACKED_COLOR=1` makes compressible, and copies into depth targets with any setting. Three patches avoid the cases we found:
+
+- [Patch 71](patches/71-copy-blocks.patch) cuts a copy that fills some blocks and covers others only in part, so that each part treats all of its blocks alike. Copies of a whole mip level, copies at multiples of 16 pixels and targets that Metal does not compress keep their single copy. `DXMT_LAB_COPY_BLOCKS=off` turns it off.
+- [Patch 72](patches/72-tile-layouts.patch) keeps the default tiles for a pass with a compressible color target. Only 16 × 16 tiles showed the fault, so this limits the [small filters](#small-filters-in-050) and [effect tiles](#effects-in-many-layers). `DXMT_LAB_TILE_LAYOUTS=off` turns it off.
+- [Patch 73](patches/73-effect-depth.patch) does the same for effect passes that store a depth target. No test has seen a wrong depth value after a draw, but Metal documents no guarantee. `DXMT_LAB_TILE_LAYOUTS=tested` allows small tiles when the pass cannot change depth or stencil.
+
+Blending alone does not make a pass safe. If the shader always returns an alpha of 1, Metal treats the draw as opaque. [Run the tests](RUN.md#wrong-blocks-in-compressed-targets).
 
 A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
 
