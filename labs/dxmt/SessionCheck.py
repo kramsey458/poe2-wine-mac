@@ -733,7 +733,8 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
+                              ("color-log", "COLOR_LOG")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -888,6 +889,16 @@ class Record(Case):
         self.assertEqual(said("Passes-a-2.bin"),
                          ["LABSTORE verify lookups=7 checked=7 mismatches=1", "LABSTORE mismatch in stage, store disabled"])
         self.assertEqual(said("Passes-a-3.bin") + said("Passes-a-4.bin"), [])
+
+    def test_raw_copies_of_packed_targets_are_reported(self):
+        log = self.p.logs / "Game.log"
+        line = "info:  LABCOLOR 60 native 9 99 placed 0 0 typeless 0 0 castable 0 0 other 0 0 copies {} exact {} casts 0 discards 1 ahead 0\n"
+        log.write_text("\nLABRUN Passes-d-1.bin DXMT_LAB_PACKED_COLOR=1 x=1\n" + line.format(12, 3) + line.format(9, 9) + "x " + line.format(99, 99)
+                       + "\nLABRUN Passes-d-2.bin DXMT_LAB_PACKED_COLOR=1 x=1\n\nLABRUN Passes-d-3.bin x=1\n" + line.format(0, 0))
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Packed")]
+        self.assertEqual([x.partition(". ")[0] for x in said("Passes-d-1.bin")], ["Packed HDR targets: 12 raw copies, 3 of them kept the raw words"])
+        self.assertIn("--option color-log", said("Passes-d-2.bin")[0])
+        self.assertEqual(said("Passes-d-3.bin"), [])
 
     def test_full_screen_is_reported(self):
         log = self.p.logs / "Game.log"

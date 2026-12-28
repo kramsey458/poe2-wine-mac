@@ -99,6 +99,7 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
+    "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
@@ -876,6 +877,11 @@ def remarks(log, name):
     if any("Not proven" in x for x in told):
         out.append(f"After the second launch, at least {CLOSE:.0%} should be found and compared. Checks alone prove little, "
                    "because shaders repeat within one launch.")
+    if b"DXMT_LAB_PACKED_COLOR=1" in data.partition(b"\n")[0].split():
+        # Running totals of the queue that wrote the line, so the largest pair is the latest one of the busiest queue.
+        copies = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABCOLOR .* copies (\d+) exact (\d+) ", data, re.M)]
+        out.append("Packed HDR targets: " + ("{} raw copies, {} of them kept the raw words. The first one for each target adds a "
+                   "second texture of its size.".format(*max(copies)) if copies else "copies unknown. Add --option color-log to count them."))
     if not told and b" DXMT_LAB_STAGE_STORE=" in data.partition(b"\n")[0]:
         out.append("Shader store: the log has no result, so assume that every shader was converted as usual.")
     return out

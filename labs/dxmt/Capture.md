@@ -117,7 +117,8 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
-| `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. The layout is fixed when the game creates a target, so it cannot change within a launch. Compare separate launches. |
+| `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. The layout is fixed when the game creates a target, so it cannot change within a launch. Compare separate launches. It takes slightly more memory, and much more for a target that receives raw data from a buffer. |
+| `color-log` | Counts how often each kind of color target is attached, and the raw copies of packed ones. With `packed-color`, `record` and `report` print those copies. It writes a line to the log every 60 frames, so use it in both launches of a comparison or in neither. |
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 
 This branch has patch 56 but not 53 and 57. For those, use a build that has them and the recorder.
