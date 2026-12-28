@@ -317,7 +317,7 @@ class Synthetic(unittest.TestCase):
 
     def test_stray_coverage(self):
         path = self.path
-        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2 besides=72"
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2 besides=72 counts=8"
         refusal = "err:   D3D12Buffer: no 32-bit reach across 17179869184 bytes\n"
         counts = "LABCONVERT shaders ps 5.0=4 6.0=1 6.2=4 vs 5.0=6 6.2=7 gs 5.0=4 6.2=4 cs 5.0=1 6.2=2 raw loads=25\n"
         raw = "LABNEAR 5 1\n" + refusal + expected + "\n" + counts

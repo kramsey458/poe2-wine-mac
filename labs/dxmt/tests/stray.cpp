@@ -4,7 +4,7 @@
 // there a load past the end of a live view is not judged. Both shader formats
 // run the same program in every stage that this driver can compile. It has no
 // tessellation. The last part drops stores on one queue while a pixel shader
-// on another reads null, empty and live views.
+// on another reads null, empty and live views, and counts through null views.
 // run.py generates stray.dxil.h from the program below.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -77,6 +77,9 @@ uint4 ps_act(V v):SV_Target0 { act(uint(v.p.y)*256+uint(v.p.x)); return 1; }
 [maxvertexcount(1)] void gs(point N n[1],inout PointStream<V> s) { V v; v.p=outside; s.Append(v); }
 [maxvertexcount(1)] void gs_act(point N n[1],inout PointStream<V> s) { act(n[0].id); V v; v.p=outside; s.Append(v); }
 [numthreads(64,1,1)] void cs_act(uint id:SV_DispatchThreadID) { act(id); }
+#ifndef LEGACY // Wine's compiler knows no counters either. The driver finds both kinds in one place.
+[numthreads(64,1,1)] void cs_count() { if (words.IncrementCounter()==~0u) words[0]=1; }
+#endif
 // What a pixel shader finds behind the view: a record of every word of the
 // zeros at fixed offsets, one word at a changing offset, and a short record.
 uint4 ps_look(V v):SV_Target0 {
@@ -342,6 +345,25 @@ static UINT look(ID3D12PipelineState *pso, ID3D12DescriptorHeap *h, UINT past, U
     return bad;
 }
 
+static void readRecords(ID3D12GraphicsCommandList *cmd, ID3D12PipelineState *pso, ID3D12DescriptorHeap *h, UINT total, UINT live) {
+    const FLOAT zeros[4]{};
+    for (UINT i = 0; i < 40; ++i) {
+        const UINT k[]{0,total,live,i};
+        bind(cmd,h,k,false);
+        if (!i) cmd->ClearRenderTargetView(targets->GetCPUDescriptorHandleForHeapStart(),zeros,0,nullptr);
+        cmd->SetPipelineState(pso);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->DrawInstanced(3,1,0,0);
+    }
+    copyTarget(cmd);
+}
+static UINT nonzero(UINT (&lit)[4]) {
+    UINT bad = 0;
+    const UINT *p = map(image.Get());
+    for (UINT i = 0; i < W*H*4; ++i) if (p[i]) { ++bad; ++lit[i % 4]; }
+    image->Unmap(0,nullptr);
+    return bad;
+}
 // Read three views while stores and atomics miss theirs. Returns how many
 // pixels found something else than zeros behind the end and their own records.
 static UINT beside(ID3D12PipelineState *pso, ID3D12DescriptorHeap *h, const Stage &writer, ID3D12DescriptorHeap *out,
@@ -354,23 +376,8 @@ static UINT beside(ID3D12PipelineState *pso, ID3D12DescriptorHeap *h, const Stag
             cmd->SetPipelineState(writer.pso.Get());
             cmd->Dispatch(ids/64,1,1);
         }
-    },[&](auto *cmd) {
-        const FLOAT zeros[4]{};
-        for (UINT i = 0; i < 40; ++i) {
-            const UINT k[]{0,total,live,i};
-            bind(cmd,h,k,false);
-            if (!i) cmd->ClearRenderTargetView(targets->GetCPUDescriptorHandleForHeapStart(),zeros,0,nullptr);
-            cmd->SetPipelineState(pso);
-            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            cmd->DrawInstanced(3,1,0,0);
-        }
-        copyTarget(cmd);
-    });
-    UINT bad = 0;
-    const UINT *p = map(image.Get());
-    for (UINT i = 0; i < W*H*4; ++i) if (p[i]) { ++bad; ++lit[i % 4]; }
-    image->Unmap(0,nullptr);
-    return bad;
+    },[&](auto *cmd) { readRecords(cmd,pso,h,total,live); });
+    return nonzero(lit);
 }
 
 int main() {
@@ -586,6 +593,60 @@ int main() {
                 }
             }
     }
+    // A shader changes the counter of a writable view, null or not. A null view
+    // has none, so nothing may change that the null views for reading return.
+    // Bring the writable view into their heap in the same four ways.
+    UINT counts = 0;
+    {
+        const auto reads = graphics(lookVS,nullptr,DXIL(m_ps_beside),D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        const auto counter = kernel({m_count,sizeof(m_count)});
+        constexpr UINT groups = 256;
+        const auto own = buffer(D3D12_HEAP_TYPE_DEFAULT,4096,true);
+        for (UINT route = 0; route < 4; ++route)
+            for (UINT null = 0; null < 2; ++null) {
+                auto fill = [&](ID3D12DescriptorHeap *to) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    u.Buffer = {0,1,4,0,D3D12_BUFFER_UAV_FLAG_NONE};
+                    d->CreateUnorderedAccessView(null ? nullptr : own.Get(),null ? nullptr : tally.Get(),&u,slot(to,3));
+                };
+                auto views = table(rowsAt,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,true);
+                for (UINT i = 0; i < 4; ++i) view(views.Get(),i,nullptr,0,1,i == 1 ? 0 : i == 2 ? 2048 : 16);
+                ComPtr<ID3D12DescriptorHeap> from[2];
+                if (!route) {
+                    fill(views.Get());
+                } else {
+                    from[0] = table(rowsAt,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,route > 1);
+                    fill(from[0].Get());
+                    auto *last = from[0].Get();
+                    if (route == 3) {
+                        from[1] = table(rowsAt,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,false);
+                        d->CopyDescriptorsSimple(1,slot(from[1].Get(),3),slot(last,3),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        last = from[1].Get();
+                    }
+                    d->CopyDescriptorsSimple(1,slot(views.Get(),3),slot(last,3),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                run([&](auto *cmd) { cmd->CopyBufferRegion(tally.Get(),0,zero.Get(),0,16); });
+                run([&](auto *cmd) {
+                    const UINT k[4]{};
+                    bind(cmd,views.Get(),k,true);
+                    cmd->SetPipelineState(counter.Get());
+                    cmd->Dispatch(groups,1,1);
+                });
+                UINT lit[4]{};
+                run([&](auto *cmd) { readRecords(cmd,reads.Get(),views.Get(),0,0); });
+                const UINT bad = nonzero(lit);
+                run([&](auto *cmd) { cmd->CopyBufferRegion(readback.Get(),0,tally.Get(),0,16); });
+                const UINT counted = *map(readback.Get());
+                readback->Unmap(0,nullptr);
+                ++counts;
+                if (bad || counted != (null ? 0 : groups*64)) {
+                    ++failed;
+                    std::fprintf(stderr,"stray count route=%u null=%u counted=%u constant=%u computed=%u\n",route,null,
+                                 counted,lit[0],lit[1]);
+                }
+            }
+    }
     // The zeros behind this one are out of a 32-bit index's reach. run.py looks
     // for the message that says why it was refused.
     {
@@ -598,10 +659,11 @@ int main() {
     }
     CloseHandle(event);
     if (failed) {
-        std::fprintf(stderr,"FAIL stray failed=%u of %u\n",failed,writers + readers + overruns + besides);
+        std::fprintf(stderr,"FAIL stray failed=%u of %u\n",failed,
+                     writers + readers + overruns + besides + counts);
         return 2;
     }
-    std::printf("PASS stray stages=%u writers=%u readers=%u overruns=%u besides=%u\n",UINT(stages.size()),writers,readers,overruns,
-                besides);
+    std::printf("PASS stray stages=%u writers=%u readers=%u overruns=%u besides=%u counts=%u\n",UINT(stages.size()),writers,readers,
+                overruns,besides,counts);
     return 0;
 }

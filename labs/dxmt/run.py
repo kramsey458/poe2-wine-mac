@@ -275,6 +275,7 @@ def make_stray(src, drive, env):
     # Shader model 6.2 compiles structured accesses to raw ones. ps_look and ps_beside need the grouped reads of 6.0.
     programs = {entry: (entry, entry[:2] + ("_6_0" if entry in ("ps_look", "ps_beside") else "_6_2")) for entry in
                 ("vs", "vs_act", "vs_pass", "vs_pass_act", "ps", "ps_act", "ps_look", "ps_beside", "gs", "gs_act", "cs_act")}
+    programs["count"] = ("cs_count", "cs_6_0")
     programs["half"] = ("cs_act", "cs_6_2", "-enable-16bit-types", "-D", "HALF=1")
     with (src / "stray.dxil.h").open("x") as header:
         for name, (entry, target, *extra) in programs.items():
@@ -626,7 +627,7 @@ def evaluate(case, log, report):
         require(reads == [("27", "2")] and "LABRECORD" not in text, f"Missing near-zero reads in {log}")
         return expected
     if case == "stray":
-        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2 besides=72"
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2 besides=72 counts=8"
         require(text.splitlines().count(expected) == 1, f"Missing stray access verdict in {log}")
         require(re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text), f"Missing near-zero reads in {log}")
         # Both formats in every stage.

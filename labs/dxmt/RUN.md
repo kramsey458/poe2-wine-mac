@@ -239,9 +239,13 @@ nonzero memory around them. The driver does not check the loads of shader model
 6.2, so past the end of a live view those are not judged. In another 72 runs a
 compute queue drops stores and atomics while a pixel shader reads null, empty
 and live views, written in place or copied from heaps that are gone by then.
+8 runs count through a null and a live writable view that came into the heap
+in the same ways. The live counter must have the right value, and the null views
+next to it must still read zero.
 The case also writes a little too much into two mapped buffers and requires a
 logged refusal of a 16 GiB buffer. Wine's HLSL compiler has no atomics on raw
-buffers, so shader model 5 uses structured ones.
+buffers, so shader model 5 uses structured ones. It has no counters at all, so
+only shader model 6 counts.
 
 `--case near-store` needs patch 59. It runs the `near` program with grouped
 reads, with `DXMT_LAB_RECORDS` and with `DXMT_LAB_NEAR_ZERO`, and gives all
