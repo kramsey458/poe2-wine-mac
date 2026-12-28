@@ -88,7 +88,7 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels and effect tiles patch 68.
+# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
@@ -105,7 +105,8 @@ OPTIONS = {
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
     "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),
-    **{name: dict(DXMT_LAB_EFFECT_TILES=value) for name, value in zip(SPRITES, ("1", "abba", "dry"))},
+    # Without tested, patch 73 keeps the default tiles in every pass that stores depth, and that is nearly all of them.
+    **{name: dict(DXMT_LAB_EFFECT_TILES=value, DXMT_LAB_TILE_LAYOUTS="tested") for name, value in zip(SPRITES, ("1", "abba", "dry"))},
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }

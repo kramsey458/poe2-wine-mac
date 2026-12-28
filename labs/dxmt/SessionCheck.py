@@ -758,8 +758,8 @@ class Record(Case):
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
             left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES")],
-                             ["1", None, "1", "1", "abba", "1", value])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS")],
+                             ["1", None, "1", "1", "abba", "1", value, "tested"])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -770,7 +770,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS"} & set(self.env))
         names = {"record-reads": "DXMT_LAB_RECORDS", "near-zero-reads": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
         self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
         for option, name in names.items():

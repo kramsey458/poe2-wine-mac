@@ -182,7 +182,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `color-log` | Counts how often each kind of color target is attached, and the raw copies of packed ones. With `packed-color`, `record` and `report` print those copies. It writes a line to the log every 60 frames, so use it in both launches of a comparison or in neither. |
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
-| `effect-tiles` | Experiment, patch 68. Smaller GPU tiles for passes made of blended effects. [What it does](README.md#effects-in-many-layers) |
+| `effect-tiles` | Experiment, patches 68 and 73. Smaller GPU tiles for passes made of blended effects that only test depth. [What it does](README.md#effects-in-many-layers). It changes nothing on targets that `packed-color` compresses, so [use one of the two](README.md#wrong-blocks-in-compressed-targets). |
 | `effect-tiles-abba` | The same, switched on and off in halves of 12 frames, so that [one fight compares both](#compare-two-tile-sizes-in-one-fight). |
 | `effect-tiles-dry` | Does everything that `effect-tiles-abba` does, except changing a tile. Any difference it shows is an error of the comparison. Use one of these three at a time. |
 
