@@ -45,7 +45,7 @@ WAYS = {COPY: "partial copy from a texture", UPLOAD: "partial copy from a buffer
         COVER: "sprites below an opaque one"}
 FLAT = (COPY, UPLOAD, FILTER, WHOLE)
 # With --set DXMT_LAB_COPY_BLOCKS=off the partial copies have to fail, and with DXMT_LAB_TILE_LAYOUTS=off the small filters. The two kinds of
-# sprites pass either way, so they only show that the rule does no harm. Their fault needs the action play or check_ready.py.
+# sprites pass either way, and so does the action play. They only show that the rule does no harm. check_ready.py shows the fault in Metal alone.
 # DXGI format, name, arm, settings, ways. "plain" keeps the viewable layout of every color target, "narrow" the default tiles.
 EDGE = [(26, "RG11B10F", "packed", PACKED, FLAT), (26, "RG11B10F", "off", {}, FLAT), (26, "RG11B10F", "both", {**PACKED, **TILES}, (SPRITES,)),
         *((code, what, arm, extra, ways) for code, what in ((10, "RGBA16F"), (87, "BGRA8"), (91, "BGRA8_SRGB"), (34, "RG16F"), (41, "R32F"))
