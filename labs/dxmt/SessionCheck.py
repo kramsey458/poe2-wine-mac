@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,7 @@ import play  # noqa: E402
 import session  # noqa: E402
 
 play.bind(session.HERE.parents[1])
+PROGRAMS, STRFTIME = session.programs, session.time.strftime
 SECRET = "PRIVATE-SIGN-IN"
 RECEIPT = dict(wow64=False, tree=play.receipt.LAB_GRID_TREES[0])
 # Stands in for Wine: setup installs the engine's modules, everything else succeeds.
@@ -31,9 +33,18 @@ if [ "$1" = wineboot.exe ]; then
   [ -e "$WINEPREFIX/../../fail-boot" ] && exit 3
   mkdir -p "$WINEPREFIX/drive_c/windows/system32" && echo registry > "$WINEPREFIX/system.reg"
   cp "$(dirname "$0")"/../lib/wine/x86_64-windows/*.dll "$WINEPREFIX/drive_c/windows/system32/"
+  [ "$2" = -e ] && rm -f "$WINEPREFIX/../../stuck"
 fi
+exit 0
 """
-SERVER = '#!/bin/sh\necho "server $@" >> "$WINEPREFIX/../Logs/calls"\n'
+# The server ends at once, unless a file named stuck or stubborn exists. Ending the session or -k removes them.
+SERVER = """#!/bin/sh
+echo "server $@" >> "$WINEPREFIX/../Logs/calls"
+top="$WINEPREFIX/../.."
+[ "$1" = -k ] && rm -f "$top/stuck" "$top/stubborn"
+while [ "$1" = -w ] && { [ -e "$top/stuck" ] || [ -e "$top/stubborn" ]; }; do sleep .02; done
+exit 0
+"""
 
 
 # The shape of a real file. Every line that must stay behind says so.
@@ -69,6 +80,17 @@ def pe(text):
     return b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + b"\x64\x86" + bytes(20) + text
 
 
+def moved(info, field=2):
+    """The same file on another device number."""
+    more = ("st_mtime_ns", "st_atime_ns", "st_ctime_ns", "st_birthtime", "st_flags")
+    return os.stat_result([v + (i == field) for i, v in enumerate(info[:10])], {k: getattr(info, k) for k in more})
+
+
+def foreign(info):
+    """The same file with another owner."""
+    return moved(info, 4)
+
+
 def snapshot(top):
     """Everything a write could change below a folder."""
     out = {}
@@ -89,12 +111,13 @@ class Case(unittest.TestCase):
         self.home.mkdir()
         self.cache.mkdir()
         self.p = session.places(self.home)
-        self.running, self.tools, self.writes = [], [], ["Passes-{run}.bin"]
+        self.running, self.tools, self.writes, self.programs = [], [], ["Passes-{run}.bin"], lambda: []
         self.make_build()
         self.make_home()
         self.source = self.home / "Library"
         for target, name, new in (
                 (session, "processes", lambda: list(self.running)), (session, "tool", self.tool),
+                (session, "programs", lambda: self.programs()), (session, "LOOK", .01), (session, "QUIET", .3), (session, "CLOSING", .3),
                 (session, "user_cache", lambda: self.cache), (play, "bind", lambda root: None),
                 (play, "display_ok", lambda: None), (play.receipt, "verify_build", self.verify),
                 (session.time, "strftime", self.stamp)):
@@ -103,7 +126,9 @@ class Case(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.clock = 0
 
-    def stamp(self, form):
+    def stamp(self, form, *at):
+        if at:
+            return STRFTIME(form, *at)
         self.clock += 1
         return f"-20270101-{self.clock:06d}"
 
@@ -160,6 +185,8 @@ class Case(unittest.TestCase):
         if "/usr/bin/open" in args:
             args = self.tools[-1]
             self.env = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "--env")
+            with (self.p.logs / "calls").open("a") as out:
+                out.write("open\n")
             run = Path(self.env["DXMT_LAB_PASSES"]).name[7:-4]
             for name in self.writes:
                 (self.p.logs / name.format(run=run)).write_text("recording")
@@ -337,6 +364,17 @@ class Prepare(Case):
         at = made.index("[SOUND]")
         self.assertEqual(made[at:at + 4], ["[SOUND]", "master_volume2=100", "chat_alert_sound_volume=0", "[LOGIN]"])
 
+    def test_mounts_and_other_owners_are_refused(self):
+        real = os.lstat
+        for folder, name in ((self.p.engine, "poe-wine.json"), (self.p.local, "data.mdb"), (self.p.game, "sl.dlss.dll")):
+            for change in (moved, foreign):
+                def lstat(path, *a, **k):
+                    info = real(path, *a, **k)
+                    return change(info) if os.path.basename(path) == name and str(folder) in str(path) else info
+                with self.subTest(name, change=change.__name__), mock.patch.object(os, "lstat", lstat):
+                    self.prepare_refused("Foreign or mounted: .*" + re.escape(name))
+                self.assertFalse(self.p.root.exists())
+
     def test_an_existing_target_is_never_touched(self):
         victim = self.top / "victim"
         victim.mkdir()
@@ -461,13 +499,142 @@ class Record(Case):
         path = Path(env["DXMT_LAB_PASSES"])
         self.assertEqual(path.parent, self.p.logs)
         self.assertIn(f"Recorded {path}", out)
-        self.assertEqual(self.calls()[-1], "server -w")
+        self.assertEqual(self.calls()[-2:], ["open", "server -w"])
         log = self.p.logs / "Game.log"
         import passes
         runs = passes.launches(log)
         self.assertEqual(list(runs), [path.name])
         self.assertIn("DXMT_LAB_EDGE=1", runs[path.name])
         self.assertNotIn(root, log.read_text())
+
+    def test_settings_come_from_the_launcher_source(self):
+        """The list above is copied. With KESTREL_SOURCE, a git checkout of the launcher, read the release's own code."""
+        top, tag = os.environ.get("KESTREL_SOURCE"), "v" + session.APP_INFO["CFBundleShortVersionString"]
+        if not top:
+            self.skipTest("Set KESTREL_SOURCE to compare with the launcher's source. The other test compares with a copied list.")
+        def source(name):
+            return subprocess.run(["/usr/bin/git", "-C", top, "show", f"{tag}:tools/mac-wine/{name}.swift"], check=True,
+                                  stdout=subprocess.PIPE).stdout.decode()
+        def between(text, a, b):
+            self.assertEqual(text.count(a), 1, a)
+            return text.partition(a)[2].partition(b)[0]
+        root = self.p.root
+        names = {"home.path": f"{root}/Home", "prefix.path": f"{root}/Prefix", "engine.path": f"{root}/Wine", "lib": f"{root}/Wine/lib",
+                 "NSUserName()": session.account(), "directory.path": str(self.p.client),
+                 'home.appendingPathComponent("cache").path': f"{root}/Home/cache"}
+        def value(code):
+            if code in names:
+                return names[code]
+            return "".join(names[x] if x in names else x[1:-1].replace("\\(lib)", names["lib"]) for x in code.split(" + "))
+        text = r'"(?:[^"\\]|\\.)*"'
+        found = {}
+        for k, v in re.findall(rf'"([A-Z][A-Z0-9_a-z]+)": ((?:{text}|[A-Za-z.()]+)(?: \+ {text})*)',
+                               between(source("Wine"), "var environment: [String: String] {", "if let dxmt {")):
+            found[k] = value(v)
+        profile = source("DXMTProfile")
+        common = between(profile, "func configureRuntime(", "func configureGame(")
+        game = between(profile, "func configureGame(", "if trace {")
+        for code in (common, game):
+            for k, v in re.findall(r'env\["(\w+)"\] = (.+?)(?: \})?$', code, re.M):
+                found[k] = value(v)
+        self.assertIn("if scaled { env[Self.gridKey] = Self.grid }", common)
+        found[re.search(r'gridKey = "(\w+)"', profile)[1]] = re.search(r'grid = "([\d/]+)"', profile)[1]
+        for name in re.findall(r'"(\w+)"', between(game, "for option in [", "]")):
+            found["DXMT_LAB_" + name] = "1"
+        # The user's launcher settings are the defaults: two drawables, no trace and not the conservative paths.
+        asked = {"twoSlots && !conservative": True, "conservative": False, "trace": False}
+        for k, how, yes, no in re.findall(r'"(\w+)": ([\w &!]+) \? "(\d)" : "(\d)"', between(source("Session"), "var options = [", "]\n")):
+            found[k] = yes if asked[how] else no
+        client = (session.HERE.parents[1] / "launcher/WineClient.swift").read_text()  # This repository's part of the launcher.
+        for k, v in re.findall(r'config\.environment\["(\w+)"\] = (.+)', client):
+            found[k] = value(v)
+        self.run_tool("record", "idle")
+        ours = {"CFFIXED_USER_HOME", "DIRHELPER_USER_DIR_SUFFIX", *session.RECORDER}
+        self.assertEqual({k: v for k, v in self.env.items() if k not in ours}, found)
+        self.assertGreater(len(found), 35)
+
+    def busy(self, *names, wine=None):
+        """Programs of one Wine. The copy's by default."""
+        return [(n, f"{wine or self.p.wine}/lib/wine/x86_64-unix/wine") for n in names]
+
+    def test_a_dead_start_is_ended_and_only_in_the_copy(self):
+        stuck, stubborn = self.home / "stuck", self.home / "stubborn"
+        services = self.busy("services.exe", "explorer.exe", "wineserver", "winedevice.exe")
+        elsewhere = self.busy("pathofexile.exe", wine=self.p.engine)  # Another Wine's game is neither waited for nor touched.
+        self.programs = lambda: (services if self.tools else []) + elsewhere
+        for name, end in ((stuck, ["wineboot.exe -e -s"]), (stubborn, ["wineboot.exe -e -s", "server -k"])):
+            name.write_text("x")
+            self.tools.clear()
+            began = session.time.monotonic()
+            out = self.run_tool("record", "idle")
+            self.assertGreaterEqual(session.time.monotonic() - began, session.QUIET)
+            calls = self.calls()
+            self.assertEqual(calls[len(calls) - 1 - calls[::-1].index("open"):], ["open", "server -w", *end])
+            self.assertIn("Ending them", out)
+            self.assertIn("Recorded", out)
+
+    def test_a_patched_game_that_starts_again_is_waited_for(self):
+        stuck, looks = self.home / "stuck", []
+        services = self.busy("services.exe", "explorer.exe")
+        def programs():
+            looks.append(session.time.monotonic())
+            age = looks[-1] - looks[0]
+            if age > 1.2:
+                stuck.unlink(missing_ok=True)
+            # The game ends, nothing for less than QUIET, the patcher, a gap again, and the second game.
+            name = "pathofexile.tmp" if .2 < age < .5 else "pathofexile.exe" if .7 < age < 1.1 else None
+            return services + (self.busy(name) if name else [])
+        self.programs = programs
+        stuck.write_text("x")
+        self.assertNotIn("Ending", self.run_tool("record", "idle"))
+        self.assertGreater(looks[-1] - looks[0], 1.1)
+        self.assertEqual(self.calls()[-2:], ["open", "server -w"])
+
+    def test_a_game_that_comes_back_while_ending_is_never_killed(self):
+        (self.home / "stubborn").write_text("x")
+        self.programs = lambda: self.busy("services.exe", *(["pathofexile.exe"] if "wineboot.exe -e -s" in self.calls() else []))
+        self.refused("Still running in the copy: pathofexile.exe", "record", "idle")
+        self.assertNotIn("server -k", self.calls())
+        (self.home / "stubborn").unlink()
+
+    def test_services_left_after_ctrl_c(self):
+        stuck = self.home / "stuck"
+        patch = mock.patch.object(session, "processes", lambda: ["/x/wineserver"] if stuck.exists() else [])
+        patch.start()
+        self.addCleanup(patch.stop)
+        for args in (("record", "idle"), ("remove",)):
+            stuck.write_text("x")
+            ours = lambda: self.busy("services.exe", "wineserver") if stuck.exists() else []
+            for programs, extra in ((ours, ["--dry-run"]), (lambda: self.busy("services.exe", "client.exe"), []),
+                                    (lambda: self.busy("services.exe", wine=self.p.engine), [])):
+                self.programs = programs
+                self.refused("Still running", *args, *extra)
+                self.assertTrue(stuck.exists())
+            self.programs = ours
+            self.assertIn("Ending them", self.run_tool(*args))
+        self.assertFalse(self.p.root.exists())
+
+    def test_the_process_list_itself(self):
+        real = subprocess.run(["/bin/ps", "-xww", "-o", "pid="], stdout=subprocess.PIPE, check=True).stdout.split()
+        found = PROGRAMS()
+        self.assertGreater(len(found), len(real) // 2)
+        self.assertIn(os.path.realpath(sys.executable).rsplit("/", 1)[-1].lower()[:6], " ".join(n for n, _ in found))
+        self.assertTrue(all(path.startswith("/") for _, path in found))
+
+    def test_a_restart_that_renumbers_the_disk(self):
+        """macOS gave this volume another device number after a restart. The copy must stay usable and removable."""
+        real = {name: getattr(os, name) for name in ("lstat", "stat", "fstat")}
+        rmtree = shutil.rmtree
+        def delete(path):  # It compares fstat with what the folder listing says, which is not replaced here.
+            with mock.patch.multiple(os, **real):
+                rmtree(path)
+        with contextlib.ExitStack() as patches:
+            for name, call in real.items():
+                patches.enter_context(mock.patch.object(os, name, lambda *a, call=call, **k: moved(call(*a, **k))))
+            patches.enter_context(mock.patch.object(session.shutil, "rmtree", delete))
+            for args in (("record", "idle"), ("remove",)):
+                self.run_tool(*args)
+        self.assertFalse(self.p.root.exists())
 
     def test_each_launch_gets_its_own_name(self):
         self.writes = ["Passes-{run}.bin", "Passes-{run}.bin.1"]
@@ -591,10 +758,45 @@ class Record(Case):
         log.write_text("\nLABRUN Passes-a-1.bin x=1\nLABSTORE verify lookups=1 checked=0\nother\nLABSTORE verify lookups=9 checked=0\n"
                        "LABSTALLS on\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
                        "LABSTORE mismatch in stage, store disabled\nnot LABSTORE bad\n\nLABRUN Passes-a-3.bin x=1\n")
-        self.assertEqual(session.remarks(log, "Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on"])
-        self.assertEqual(session.remarks(log, "Passes-a-2.bin"),
+        said = lambda name: [x.removeprefix("Renderer: ") for x in session.remarks(log, name)[1:]]
+        self.assertEqual(said("Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on"])
+        self.assertEqual(said("Passes-a-2.bin"),
                          ["LABSTORE verify lookups=7 checked=7 mismatches=1", "LABSTORE mismatch in stage, store disabled"])
-        self.assertEqual(session.remarks(log, "Passes-a-3.bin") + session.remarks(log, "Passes-a-4.bin"), [])
+        self.assertEqual(said("Passes-a-3.bin") + said("Passes-a-4.bin"), [])
+
+    def test_full_screen_is_reported(self):
+        log = self.p.logs / "Game.log"
+        for lines, want in ((["requested trigger=display", "entered"], "Full screen: yes."), (["windowed"], "Full screen: NO. The game stayed"),
+                            (["requested trigger=timeout", "unavailable"], "Full screen: NO. macOS refused"),
+                            (["entered", "exited"], "yes, and the game left it"), (["windowed", "requested", "entered"], "Full screen: yes."),
+                            (["requested"], "Full screen: unknown"), ([], "Full screen: unknown"), (["windowed?"], "Full screen: NO")):
+            log.write_text("\nLABRUN Passes-b-0.bin x=1\n[POE2] space=entered\n\nLABRUN Passes-b-1.bin x=1\nx [POE2] space=exited\n"
+                           + "".join(f"[POE2] space={x}\n" for x in lines) + "\nLABRUN Passes-b-2.bin x=1\n[POE2] space=windowed\n")
+            self.assertIn(want, session.remarks(log, "Passes-b-1.bin")[0])
+        log.unlink()
+        self.assertIn("Full screen: unknown", self.run_tool("record", "idle"))
+        with log.open("a") as out:
+            out.write("[POE2] space=entered\n")
+        with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))):
+            self.assertIn("Full screen: yes.", self.run_tool("report"))
+
+    def test_a_store_needs_hits_and_not_only_checks(self):
+        def verdict(lookups, hits, checked, mismatches, bad=0, mode="verify"):
+            return session.store(f"LABSTORE {mode} lookups={lookups} hits={hits} stored=0 checked={checked} bad={bad} "
+                                 f"mismatches={mismatches} unwritten=0")
+        for row, want in (((70, 70, 70, 0), "Good."), ((1000, 960, 930, 0), "Good."), ((70, 41, 41, 0), "Not proven"),  # a first launch
+                          ((70, 70, 41, 0), "Not proven"), ((0, 0, 0, 0), "Not proven"), ((70, 70, 70, 1), "Do NOT reuse"),
+                          ((70, 41, 41, 2), "Do NOT reuse"), ((70, 69, 69, 0, 1), "Good.")):
+            self.assertIn(want, verdict(*row)[0], row)
+        self.assertIn("41 of 70 (59%) lookups found, 41 of 41 (100%) of those compared, 0 mismatches", verdict(70, 41, 41, 0)[0])
+        self.assertEqual(verdict(1, 1, 1, 0, mode="reuse") + session.store("LABSTORE verify lookups=1"), [])
+
+    def test_folders_in_the_log_are_not_shown(self):
+        log = self.p.logs / "Game.log"
+        log.write_text(f"\nLABRUN Passes-c-1.bin x=1\nLABSTORE distrusted, converting normally. A check of this build found a wrong entry. "
+                       f"Delete /Users/é {SECRET}/Stages to start again\nLABSTORE /{SECRET}\n")
+        self.assertEqual(session.remarks(log, "Passes-c-1.bin")[1:],
+                         ["Renderer: LABSTORE distrusted, converting normally. A check of this build found a wrong entry."])
 
 
 class Remove(Case):
@@ -656,8 +858,12 @@ class Remove(Case):
         swap(lambda: folder("[]"))
         swap(lambda: p.root.symlink_to(saved))
         swap(lambda: p.root.write_text("a file"))
-        for change in (dict(format="other"), dict(id="../../x"), dict(id=5), dict(state="x"), dict(modules={}), dict(extra=1)):
+        for change in (dict(format="other"), dict(id="../../x"), dict(id=5), dict(state="x"), dict(modules={}), dict(extra=1), dict(ino=1)):
             p.marker.write_text(json.dumps(dict(self.mark, **change)))
+            self.refused("not made by this tool", "remove")
+        real = os.stat  # The right inode, but on another volume than the home folder.
+        with mock.patch.object(os, "stat", lambda path, *a, **k: moved(real(path, *a, **k)) if path == p.home else real(path, *a, **k)):
+            p.marker.write_text(text)
             self.refused("not made by this tool", "remove")
         p.marker.unlink()
         p.marker.symlink_to(self.top / "text")
@@ -672,6 +878,81 @@ class Remove(Case):
         self.refused("private folder", "remove")
         p.root.chmod(0o700)
         self.run_tool("remove")
+
+    def test_mounts_and_other_owners_are_refused_and_kept(self):
+        real, place = os.lstat, self.p.root / "Home/Desktop"
+        (place / "mine").write_text("mine")
+        for change in (moved, foreign):
+            def lstat(path, *a, **k):
+                info = real(path, *a, **k)
+                return change(info) if os.path.basename(path) == "mine" else info
+            with mock.patch.object(os, "lstat", lstat):
+                for args in (("remove", "--dry-run"), ("remove",)):
+                    self.refused("Foreign or mounted", *args)
+            self.assertEqual((place / "mine").read_text(), "mine")
+            self.assertTrue((self.p.client / "Content.ggpk").exists())
+
+    def test_screenshots_are_kept_and_the_rest_is_named(self):
+        for name, data in (("Home/Documents/My Games/Path of Exile 2/Screenshots/Shot_2027-01-01 12.00 (1).png", "one"),
+                           ("Home/Documents/My Games/Path of Exile 2/Screenshots/notes.txt", "text"),
+                           (f"Prefix/drive_c/{session.GAME}/Screenshots/second.JPG", "two"),
+                           (f"Prefix/drive_c/{session.GAME}/Screenshots/Shot_2027-01-01 12.00 (1).png", "same name")):
+            path = self.p.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+        shown = self.run_tool("remove", "--dry-run")
+        self.assertIn("Screenshots/Shot_2027", shown)
+        out = self.run_tool("remove")
+        self.assertIn(shown.replace("Dry run. Nothing was removed.\n", ""), out)
+        self.assertEqual({x.name: x.read_text() for x in (self.keep / "Screenshots").iterdir()},
+                         {"Shot_2027-01-01 12.00 (1).png": "one", "second.JPG": "two"})
+        deleted = [x for x in out.splitlines() if x.startswith("Deletes")]
+        self.assertTrue(any(x.endswith("Screenshots/notes.txt") for x in deleted))
+        self.assertTrue(any(x.endswith("(1).png") for x in deleted))
+
+    def test_a_linked_screenshot_folder_is_refused(self):
+        outside = self.top / "outside"
+        outside.mkdir()
+        (outside / "private.png").write_text("mine")
+        (self.p.root / session.SHOTS[0]).symlink_to(outside)
+        self.refused("Linked", "remove")
+        self.assertEqual((outside / "private.png").read_text(), "mine")
+
+    def test_finder_writes_its_file_at_the_last_moment(self):
+        real = os.rmdir
+        for times in (1, 2, 9):
+            left = [times]
+            def rmdir(path, *a, **k):
+                if Path(path) == self.p.root and left[0]:
+                    left[0] -= 1
+                    (self.p.root / ".DS_Store").write_text("x")
+                return real(path, *a, **k)
+            with mock.patch.object(session.os, "rmdir", rmdir):
+                if times < 3:
+                    self.run_tool("remove")
+                else:
+                    self.refused("not empty", "remove")
+            if times > 2:
+                self.assertEqual(os.listdir(self.p.root), [".DS_Store"])
+                self.run_tool("remove")
+            self.assertFalse(self.p.root.exists())
+            self.prepare()
+
+    def test_preferences_are_named_and_never_touched(self):
+        out = self.run_tool("remove", "--dry-run")
+        self.assertNotIn("Leaves", out)
+        self.run_tool("remove")
+        game = self.home / session.PREFERENCES[0]
+        for exists in (False, True):
+            if exists:
+                game.parent.mkdir()
+                game.write_text(SECRET)
+            out = self.prepare("--dry-run")
+            self.assertEqual(out.count("(not there)"), 2 - exists)
+            self.assertIn(f"{game}  ({'there since' if exists else 'not there'}", out)
+        self.prepare()
+        self.assertIn(f"Leaves {game}  (there since", self.run_tool("remove"))
+        self.assertEqual(game.read_text(), SECRET)
 
     def test_unsafe_states_are_refused(self):
         p, victim = self.p, self.top / "victim"

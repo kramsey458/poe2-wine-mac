@@ -70,7 +70,7 @@ If companion tools or other windows sit above the game, try `--early-handoff` wi
 
 For a source build that includes patch 59, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
 
-After the second session exits normally, find the last `LABSTORE` line in the local log. Use `reuse` only if `checked` is above 0 and `mismatches` is 0. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
+After the second session exits normally, find the last `LABSTORE verify` line in the local log. Use `reuse` only if `hits` is close to `lookups`, `checked` is close to `hits`, and `mismatches` is 0. A few checks alone prove little, because shaders repeat within one session. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
 
 A mismatch removes the wrong entry and turns the store off for that renderer build. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
 

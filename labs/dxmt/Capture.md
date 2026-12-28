@@ -39,13 +39,19 @@ python3 -IB labs/dxmt/session.py record fight --option stalls
 3. Change to one more area and stand still for a moment.
 4. Close the game from its own menu. Leave Terminal open until it prints **Recorded**.
 
-Note the clock time when you see a freeze.
+Keep the game in front while it starts. If it is not in front about a second after its first picture, it stays in a window for that launch. `record` and `report` print which one happened.
+
+Note the clock time when you see a freeze. Do not let the Mac sleep during a recording. The recorder's clock stops then, and later clock times in the report are too early.
+
+If the game dies while it starts, leave Terminal open. `record` ends the leftover Wine session of the copy after 30 seconds without a game.
 
 **4. Read it.**
 
 ```sh
 python3 -IB labs/dxmt/session.py report
 ```
+
+**A smooth recording does not prove that your normal game is smooth.** You normally play under the Kestrel HUD and guide. The copy runs neither, and under Rosetta frames can arrive late only while another window covers part of the game. [Test results](README.md#early-frame-handoff). A freeze that does show up here is real.
 
 This reads the newest recording. Add a name such as `warm-up` to read another one. If you noted the time, add `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`.
 
@@ -61,7 +67,7 @@ A cause is named only if it covers at least half of the extra time. Everything e
 python3 -IB labs/dxmt/session.py remove
 ```
 
-Recordings and `Game.log` move to `PoE2Recordings` in your home folder. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
+Recordings, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
 
 ## What is made
 
@@ -69,7 +75,8 @@ Recordings and `Game.log` move to `PoE2Recordings` in your home folder. Everythi
 | --- | --- | --- |
 | `~/PoE2Session` | Cloned engine with the new driver, a new Wine prefix, the cloned game and its own shader caches, recordings | Deleted |
 | `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
-| `~/PoE2Recordings/<id>` | Recordings and `Game.log` | Made by `remove` and kept |
+| `~/PoE2Recordings/<id>` | Recordings, screenshots and `Game.log` | Made by `remove` and kept |
+| `org.poe2-wine-mac.game.plist` and `org.winehq.wine.plist` in `~/Library/Preferences` | macOS keeps preferences by app name, so the copy cannot have its own. It may create or change these small files, as your normal launcher's Wine can. | Left alone, and named by `prepare` and `remove` |
 
 The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes only display settings, both sets of key bindings, sound volumes and the WASD switch. Each line must match a known section, name and plain value. `prepare` prints how many lines were carried over and left out. **Other interface settings start at the game's defaults.** Kestrel's HUD, the guide and other helpers do not run.
 
@@ -81,8 +88,8 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 
 | Name | Effect |
 | --- | --- |
-| `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. [Test results](README.md#early-frame-handoff) |
-| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` prints the counts. From the second launch on, `checked` should be above 0 and `mismatches` 0. It makes nothing faster. |
+| `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. Nothing covers the game in the copy, so it may change nothing there. [Test results](README.md#early-frame-handoff) |
+| `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
 
 ## Read the result

@@ -5,7 +5,7 @@ The installed profile, engine and app are only read. Game files are APFS clones,
 so they use no extra space until the copy changes them. Sign-in data stays behind.
 """
 import argparse
-from contextlib import contextmanager
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -50,6 +50,17 @@ MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n i
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
 KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Game\.log")
+SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
+SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
+# macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
+# is the app that shows the game, the second is Wine's other programs. The installed launcher's Wine uses both too.
+PREFERENCES = ("Library/Preferences/org.poe2-wine-mac.game.plist", "Library/Preferences/org.winehq.wine.plist")
+# What Wine itself keeps running. Any other program of the copy counts as the game, its patcher or a crash report.
+SERVICES = {"wineserver", "services.exe", "explorer.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
+            "conhost.exe", "wineboot.exe"}
+# Seconds: how often to look, how long without a game before its Wine session is ended (a patcher restarts the
+# game well within it), and how long that session may take to close. The launcher waits as long.
+LOOK, QUIET, CLOSING = 1, 30, 45
 GIB = 1 << 30
 WIDTH, HEIGHT = 2432, 1368
 # The only lines of Config.ini that reach the copy: exact section, known kind of name, plain value.
@@ -58,7 +69,7 @@ BINDING = (re.compile("(move|use|attack|weapon|direct|detonate|highlight|chat|op
                       "toggle|show|compare|skip|ritual|ultimatum|expedition|scourge|sanctum|gamepad)(_[a-z0-9]{1,16}){0,5}"),
            re.compile("[0-9]{1,3}( [0-9]{1,3}){0,2}"))
 CARRIED = {
-    "DISPLAY": (re.compile("(?!adapter)[a-z][a-z0-9_]{1,63}"), re.compile("[A-Za-z0-9.+-]{1,24}")),
+    "DISPLAY": (re.compile("(?!.*(adapter|name|user|account|mail|login|pass|token))[a-z][a-z0-9_]{1,63}"), re.compile("[A-Za-z0-9.+-]{1,24}")),
     "ACTION_KEYS": BINDING, "WASD_ACTION_KEYS": BINDING,
     "SOUND": (re.compile("([a-z]{1,16}_){1,4}volume2?"), re.compile("[0-9]{1,3}")),
 }
@@ -120,6 +131,18 @@ def processes():
                           env={}).stdout.decode("utf-8", "replace").splitlines()
 
 
+def programs():
+    """[(name, executable)] of this user's processes. The launcher finds its game the same way."""
+    path, found = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath, []
+    for line in subprocess.run(["/bin/ps", "-xww", "-o", "pid=,comm="], check=True, stdout=subprocess.PIPE,
+                               env={}).stdout.decode("utf-8", "replace").splitlines():
+        pid, _, name = line.strip().partition(" ")
+        buffer = ctypes.create_string_buffer(4096)
+        if path(int(pid), buffer, len(buffer)) > 0:
+            found.append((re.split(r"[/\\]", name.strip())[-1].lower(), os.fsdecode(buffer.value)))
+    return found
+
+
 def tool(*args, env=None):
     subprocess.run([str(a) for a in args], env=env or {"PATH": play.probe.SYSTEM}, check=True,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
@@ -148,6 +171,56 @@ def idle():
     require(not found, "Close the game, its launcher and Wine first. Still running: " + ", ".join(found))
 
 
+def alive(p):
+    """Programs in the copy's own Wine, never those of another one."""
+    return sorted({name for name, path in programs() if Path(path).is_relative_to(p.wine)})
+
+
+def settle(p, env):
+    """Wait for the copy's Wine to end. A game killed during startup leaves its services running forever."""
+    quiet_output = dict(env=env, cwd=p.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    waiter = subprocess.Popen([env["WINESERVER"], "-w"], **quiet_output)
+
+    def ended(seconds):
+        try:
+            require(waiter.wait(seconds) == 0, "Wine's server could not be watched.")
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    try:
+        last = time.monotonic()
+        while not ended(LOOK):
+            if set(alive(p)) - SERVICES:
+                last = time.monotonic()
+            elif time.monotonic() - last >= QUIET:
+                break
+        else:
+            return
+        print(f"No game has run in the copy for {QUIET} seconds, but its Wine services are still there. Ending them.", flush=True)
+        # WINEPREFIX selects the server, so these reach the copy only.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run([env["WINELOADER"], "wineboot.exe", "-e", "-s"], timeout=15, **quiet_output)
+        if ended(CLOSING):
+            return
+        found = set(alive(p)) - SERVICES
+        require(not found, "Still running in the copy: " + ", ".join(sorted(found)))
+        subprocess.run([env["WINESERVER"], "-k"], timeout=15, **quiet_output)
+        require(ended(15), "Wine in the copy does not close. Restart the Mac before you go on.")
+    finally:
+        if waiter.poll() is None:  # Only the waiting command.
+            waiter.terminate()
+            waiter.wait()
+
+
+def leftover(p, mark):
+    """After Ctrl-C, the copy's Wine services can be all that is left. End those, and refuse anything else."""
+    names = alive(p)
+    if names and not set(names) - SERVICES and mark["state"] == "ready":
+        settle(p, base_environment(p, mark))
+    idle()
+
+
 def plain(path, kind=stat.S_ISREG, label=None):
     """A file or folder of this user that no symlink leads to."""
     label = label or str(path)
@@ -170,8 +243,8 @@ def listing(top, links=False):
     base, found, todo = folder(top), [], [Path()]
     while todo:
         at = todo.pop()
-        for entry in sorted(os.scandir(top / at), key=lambda e: e.name):
-            info, name = entry.stat(follow_symlinks=False), at / entry.name
+        for name in (at / n for n in sorted(os.listdir(top / at))):
+            info = os.lstat(top / name)
             require(info.st_dev == base.st_dev and info.st_uid == os.getuid(), f"Foreign or mounted: {top / name}")
             if stat.S_ISDIR(info.st_mode):
                 todo.append(name)
@@ -189,7 +262,7 @@ def same(before, after):
     return (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
 
 
-@contextmanager
+@contextlib.contextmanager
 def held(path, how):
     """A lock on something that exists. It is opened for reading only."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -253,9 +326,10 @@ def read_marker(p):
         data = json.loads(p.marker.read_bytes())
     except ValueError:
         data = None
-    require(isinstance(data, dict) and set(data) == {"format", "id", "dev", "ino", "state", "modules"}
+    require(isinstance(data, dict) and set(data) == {"format", "id", "ino", "state", "modules"}
             and data["format"] == FORMAT and re.fullmatch("[0-9a-f]{12}", str(data["id"]))
-            and (data["dev"], data["ino"]) == (info.st_dev, info.st_ino) and data["state"] in STATES
+            # macOS can give a volume another device number at the next start, so none is stored.
+            and data["ino"] == info.st_ino and info.st_dev == os.stat(p.home).st_dev and data["state"] in STATES
             and isinstance(data["modules"], dict) and set(data["modules"]) == set(MODULES.values()),
             f"This folder was not made by this tool, or it was moved: {p.root}")
     extra = set(os.listdir(p.root)) - {*PARTS, MARKER, MARKER + ".part", ".DS_Store"}
@@ -270,7 +344,7 @@ def suffix(mark):
 # ---- Environment ----
 
 def base_environment(p, mark):
-    """What the Preview launcher gives every Wine process, plus two settings that keep macOS files apart."""
+    """What the Preview launcher gives every Wine process, plus two settings that keep most macOS files apart."""
     home, lib, name = p.root / "Home", p.wine / "lib", account()
     return dict(
         HOME=str(home), USER=name, LOGNAME=name, LANG="en_US.UTF-8", PATH=f"{p.wine}/bin:{play.probe.SYSTEM}",
@@ -283,8 +357,9 @@ def base_environment(p, mark):
         DYLD_FALLBACK_LIBRARY_PATH=f"{lib}:{lib}/external:/usr/lib",
         GST_PLUGIN_SYSTEM_PATH_1_0=f"{lib}/gstreamer-1.0", GST_REGISTRY_FORK="no",
         DXMT_LOG_LEVEL="info", DXMT_SHADER_CACHE_PATH=f"{home}/cache", POE_WINE_PIXEL_GRID=LAUNCHER["POE_WINE_PIXEL_GRID"],
-        # Ours. Without them the copy shares macOS preferences and, because
-        # DXMT names it after PathOfExile.exe only, Metal's shader cache.
+        # Ours. The first moves the folders that AppKit and Foundation look up below the home folder, but not
+        # preferences, see PREFERENCES. Without the second the copy would share Metal's shader cache, because
+        # DXMT names that after PathOfExile.exe only.
         CFFIXED_USER_HOME=str(home), DIRHELPER_USER_DIR_SUFFIX=suffix(mark))
 
 
@@ -499,6 +574,9 @@ def prepare(p, build, dry):
         print(f"  {p.logs}  (recordings)")
         print(f"  {user_cache() / suffix(mark) if not dry else user_cache() / 'poe2-session-<new id>'}  "
               "(macOS makes it for Metal's shader cache)")
+        print("May change, because macOS keeps preferences by app name")
+        for path, state in preferences(p):
+            print(f"  {path}  ({state})")
         print("Leaves out: sign-in, account and shop data, other game settings, filters, the old registry "
               "and Metal's own shader cache. You sign in once inside the copy.")
         print(f"Settings in {p.config.name}")
@@ -510,7 +588,7 @@ def prepare(p, build, dry):
         free = shutil.disk_usage(p.home).free
         p.root.mkdir(mode=0o700)
         info = os.lstat(p.root)
-        mark.update(dev=info.st_dev, ino=info.st_ino)
+        mark.update(ino=info.st_ino)
         write_marker(p, mark)
         with held(p.root, fcntl.LOCK_EX):
             # Time Machine would store a clone as a second full-size game.
@@ -539,6 +617,16 @@ def prepare(p, build, dry):
     print(COLD)
 
 
+def preferences(p):
+    """The preference files a launch could create or change, without opening them."""
+    for name in PREFERENCES:
+        try:
+            made = time.strftime("there since %Y-%m-%d", time.localtime(os.lstat(p.home / name).st_birthtime))
+        except FileNotFoundError:
+            made = "not there"
+        yield p.home / name, made
+
+
 COLD = ("Metal's shader cache is empty in the copy, while your normal install has a warm one. The first launch will "
         "freeze in places where your normal game does not. Make a warm-up recording in the same areas first and judge "
         "only the later ones.")
@@ -564,10 +652,10 @@ def record(p, name, chosen, dry):
     require(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?", name), "Use a short name such as warm-up, idle or fight.")
     require(len(set(chosen)) == len(chosen), "Give each option once.")
     mark = ready(p)
-    idle()
     folder(p.source)
     plain(p.lock)
     with held(p.root, fcntl.LOCK_EX), held(p.lock, fcntl.LOCK_SH):
+        idle() if dry else leftover(p, mark)
         check_modules(p, mark)
         check_links(p)
         folder(p.client)
@@ -600,13 +688,13 @@ def record(p, name, chosen, dry):
         # The launcher also starts the game through Launch Services, which native full screen needs.
         tool("/usr/bin/caffeinate", "-di", "/usr/bin/open", "-n", "-W", app,
              *(x for k in sorted(env) for x in ("--env", f"{k}={env[k]}")), "--args", program)
-        play.wait_idle(p.root, env, None)  # The patcher may have started a second game.
+        settle(p, base_environment(p, mark))  # The patcher may have started a second game.
         files = [x for x in written(p, run) if plain(x).st_size]
         require(any(x.name.startswith("Passes-") for x in files), f"The game closed without a recording. See {log}")
         for path in files:
             print(f"Recorded {path}  ({path.stat().st_size / 1e6:.1f} MB)")
         for line in remarks(log, f"Passes-{run}.bin"):
-            print("Renderer:", line)
+            print(line)
         for option in chosen:
             for value in OPTIONS[option].values():
                 name = Path(value.replace("{run}", run)).name
@@ -614,13 +702,45 @@ def record(p, name, chosen, dry):
                     print(f"WARNING: option {option} wrote no file.")
 
 
+SPACE = {
+    b"entered": "Full screen: yes.",
+    b"exited": "Full screen: yes, and the game left it later or when it closed.",
+    b"windowed": "Full screen: NO. The game stayed in a window, because it was not in front about a second after its first picture. "
+                 "Frames can reach the display differently there. Record again and keep the game in front while it starts.",
+    b"unavailable": "Full screen: NO. macOS refused it, so the game stayed in a window. Frames can reach the display differently there.",
+}
+
+
 def remarks(log, name):
-    """The last line of each kind that the shader store and the gap log wrote during one launch."""
+    """What the log says about one launch: full screen, the shader store and the gap log. No path is shown."""
     data = log.read_bytes().partition(b"\nLABRUN " + name.encode() + b" ")[2].partition(b"\nLABRUN ")[0]
-    last = {}
-    for line in re.findall(rb"^(?:LABSTORE|LABSTALLS) [ -~]{1,400}$", data, re.M):
-        last[tuple(line.split()[:2])] = line.decode()
-    return list(last.values())
+    states = [s for s in re.findall(rb"^\[POE2\] space=([a-z]+)", data, re.M) if s in SPACE]
+    out, last = [SPACE[states[-1]] if states else "Full screen: unknown. The log does not say whether the game entered it."], {}
+    for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
+        if "/" in line:  # A sentence with a folder in it stays in the log.
+            line = line[:line.index("/")].rpartition(". ")[0] + "."
+        if re.fullmatch("[ -~]{9,400}", line):
+            last[tuple(line.split()[:2])] = line
+    for line in last.values():
+        out += ["Renderer: " + line, *store(line)]
+    return out
+
+
+CLOSE = .95
+
+
+def store(line):
+    """How much one launch proved about the kept shaders."""
+    n = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+    if not line.startswith("LABSTORE verify ") or not {"lookups", "hits", "checked", "mismatches", "bad"} <= set(n):
+        return []
+    part = lambda a, b: f"{n[a]} of {n[b]}" + (f" ({n[a] / n[b]:.0%})" if n[b] else "")
+    good = n["lookups"] and n["hits"] >= CLOSE * n["lookups"] and n["checked"] >= CLOSE * n["hits"]
+    verdict = ("Do NOT reuse it, because kept shaders were wrong." if n["mismatches"] else "Good." if good else
+               f"Not proven yet. After the second launch both shares should be at least {CLOSE:.0%}. "
+               "Shaders repeat within one launch, so compared entries alone prove little.")
+    return [f"Shader store: {part('hits', 'lookups')} lookups found, {part('checked', 'hits')} of those compared, "
+            f"{n['mismatches']} mismatches, {n['bad']} damaged. {verdict}"]
 
 
 # ---- report ----
@@ -634,7 +754,10 @@ def report(p, name, extra):
     plain(path)
     log = p.logs / "Game.log"
     plain(log)
-    print("Reading", path, flush=True)
+    print("Reading", path)
+    for line in remarks(log, path.name):
+        print(line)
+    print(flush=True)
     code = subprocess.run([sys.executable, "-IB", HERE / "passes.py", path, "--log", log, *extra]).returncode
     # The analyser of patch 61 lists the longest gaps, what each waited for, and the time it cannot explain.
     causes = [x for x in written(p, path.name[7:-4]) if x.name.startswith("Stalls-")]
@@ -652,54 +775,73 @@ def report(p, name, extra):
 
 def remove(p, dry):
     require(os.path.lexists(p.root), f"Nothing to remove at {p.root}.")
-    idle()
     folder(p.root)
     with held(p.root, fcntl.LOCK_EX):
-        names = set(os.listdir(p.root))
-        if names <= {MARKER + ".part"}:  # prepare stopped before it made anything.
+        if set(os.listdir(p.root)) <= {MARKER + ".part", ".DS_Store"}:  # prepare or remove stopped at its first or last step.
+            idle()
             print("Deletes", p.root)
             if not dry:
-                for name in names:
-                    os.unlink(p.root / name)
-                os.rmdir(p.root)
+                last_step(p)
             return
         mark = read_marker(p)
+        idle() if dry else leftover(p, mark)
         keep = p.kept / mark["id"]
         logs = sorted(p.logs.iterdir()) if os.path.lexists(p.logs) and folder(p.logs) else []
-        saved = [x for x in logs if KEPT.fullmatch(x.name) and plain(x).st_size]
+        saved, other = [], []
+        for path in logs:
+            (saved if KEPT.fullmatch(path.name) and plain(path).st_size else other).append((path, keep / path.name))
+        for name in SHOTS:
+            shots = p.root / name
+            for path in sorted(shots.iterdir()) if os.path.lexists(shots) and folder(shots) else ():
+                target = keep / "Screenshots" / path.name
+                known = SHOT.fullmatch(path.name) and plain(path).st_size and target not in [x for _, x in saved]
+                (saved if known else other).append((path, target))
         cache = user_cache() / suffix(mark)
-        for path in saved:
-            require(not os.path.lexists(keep / path.name), f"Already kept: {keep / path.name}")
-            print(f"Keeps {keep / path.name}")
+        for _, path in saved:
+            require(not os.path.lexists(path), f"Already kept: {path}")
+            print(f"Keeps {path}")
         for path in (*(p.root / n for n in PARTS), cache):
             if os.path.lexists(path):
                 print(f"Deletes {path}  ({audit(path)} entries)")
-        for path in logs:
-            if path not in saved:
-                print(f"Deletes {path}")
+        for path, _ in other:
+            print(f"Deletes {path}")
         print(f"Deletes {p.root}  (with any sign-in saved inside it)")
+        for path, state in preferences(p):
+            if state != "not there":
+                print(f"Leaves {path}  ({state}, your normal launcher's Wine uses it too)")
         if dry:
             print("Dry run. Nothing was removed.")
             return
         write_marker(p, dict(mark, state="removing"))
-        if saved:
-            for path in (p.kept, keep):
-                if not os.path.lexists(path):
-                    path.mkdir(mode=0o700)
-                folder(path)
-            for path in saved:
-                os.rename(path, keep / path.name)
+        for path, target in saved:
+            for at in (p.kept, keep, target.parent):
+                if not os.path.lexists(at):
+                    at.mkdir(mode=0o700)
+                folder(at)
+            os.rename(path, target)
         for path in (*(p.root / n for n in PARTS), cache):
             if os.path.lexists(path):
                 shutil.rmtree(path)
-        for name in (".DS_Store", MARKER + ".part", MARKER):
-            if os.path.lexists(p.root / name):
-                os.unlink(p.root / name)
-        os.rmdir(p.root)
+        last_step(p)
     print("Removed the copy." + (f" Recordings are in {keep}." if os.path.lexists(keep) else ""))
     left = user_cache().parent / "T" / suffix(mark)
     if os.path.lexists(left):
         print(f"macOS keeps {left}. Only macOS can delete that folder, and it is temporary.")
+
+
+def last_step(p):
+    """Finder may write its .DS_Store at any moment, also just before the folder goes."""
+    for name in (MARKER + ".part", MARKER):
+        if os.path.lexists(p.root / name):
+            os.unlink(p.root / name)
+    for again in (True, True, False):
+        if os.path.lexists(p.root / ".DS_Store"):
+            os.unlink(p.root / ".DS_Store")
+        try:
+            return os.rmdir(p.root)
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or not again:
+                raise
 
 
 def audit(top):

@@ -332,7 +332,7 @@ With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dx
 
 `python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. [Record freezes and what a fight costs](Capture.md) explains how to use it.
 
-`session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, failed clones and links that lead elsewhere. It starts no Wine and opens no window.
+`session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, a game that dies while it starts, a restarted Mac, failed clones and links that lead elsewhere. It starts no Wine and opens no window. One test compares the copy's settings with the launcher's own source. It is skipped unless `KESTREL_SOURCE` names a git checkout of the launcher with its release tags. A copied list is always compared.
 
 ### What the recorder keeps
 
