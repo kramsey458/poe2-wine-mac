@@ -2,9 +2,13 @@
 // writes every input it can observe into its output, by its own code. A key that
 // misses an input therefore returns the wrong text instead of passing quietly.
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "airconv_thunks.h"
 
 typedef int NTSTATUS;
@@ -141,7 +145,32 @@ void SM50GetArgumentsInfo(sm50_shader_t s, struct MTL_SM50_SHADER_ARGUMENT *c, s
   a->SM50BindingSlot = (uint32_t)((struct mock_shader *)s)->size;
 }
 
+// Calls that can wait for the disk are watched. Threads that ask for stages may
+// open and read entries, but updating a timestamp belongs to the writer queue.
+static __thread bool asking;
+static int watched_futimens(int fd, const struct timespec *times) {
+  need(!asking, "timestamp written by a thread that asked for a stage");
+  return futimens(fd, times);
+}
+static int watched_openat(int dir, const char *name, int flags, ...) {
+  int mode = 0;
+  if (flags & O_CREAT) {
+    va_list a;
+    va_start(a, flags);
+    mode = va_arg(a, int);
+    va_end(a);
+    if (getenv("MOCK_NO_MARKER") && strncmp(name, "new-", 4)) {
+      errno = ENOSPC;
+      return -1;
+    }
+  }
+  return openat(dir, name, flags, mode);
+}
+#define futimens watched_futimens
+#define openat watched_openat
 #include "thunks.inc"
+#undef openat
+#undef futimens
 
 // Every variant changes one input of a shared base.
 enum { STAGE, GSV, GSG };
@@ -367,6 +396,7 @@ static void pair(int vertex, int pixel, bool scribble) {
 struct job { struct run r; unsigned seed; int first, count; };
 static void *work(void *p) {
   struct job *j = p;
+  asking = true;
   int order[VARIANTS];
   for (int i = 0; i < VARIANTS; ++i) order[i] = i;
   for (int i = VARIANTS; i > 1; --i) {
@@ -432,10 +462,77 @@ static void damage(void) {
   printf("rejected=%u\n", rejected);
 }
 
+// What a delayed timestamp may touch, with the writer held back until the end.
+static void touches(void) {
+  need(ss_mode() == SS_REUSE, "store");
+  dispatch_sync(ss.writer, ^{});
+  enum { USED, GONE, REPLACED, LINKED, FOLDER, REFRESHED, CASES };
+  char data[40] = "converted", name[CASES][SS_HEX + 1];
+  struct ss_digest key[CASES];
+  const struct timespec old[2] = {{1000, 5}, {1000, 5}}, newer[2] = {{2000, 7}, {2000, 7}};
+  for (int i = 0; i < CASES; ++i) {
+    memset(key + i, 11 + i, sizeof(*key));
+    ss_name(name[i], key + i);
+    ss_save(key + i, SS_STAGE, NULL, data, sizeof(data));
+  }
+  dispatch_sync(ss.writer, ^{});
+  for (int i = 0; i < CASES; ++i) need(!utimensat(ss.dir, name[i], old, 0), "age");
+  int fd = openat(ss.dir, "outside", O_WRONLY | O_CREAT, 0600);
+  need(fd >= 0 && !futimens(fd, old) && !close(fd), "outside");
+  dispatch_suspend(ss.writer);
+  asking = true;
+  for (int i = 0; i < CASES; ++i) {
+    struct ss_file *f = ss_load(key + i, SS_STAGE);
+    need(f != NULL, "aged entry");
+    free(f);
+  }
+  for (int i = 0; i < 2 * SS_MAX_TOUCHES; ++i) free(ss_load(key + USED, SS_STAGE));
+  need(atomic_load(&ss_touching) == SS_MAX_TOUCHES, "waiting timestamps are bounded");
+  asking = false;
+  need(!unlinkat(ss.dir, name[GONE], 0) && !unlinkat(ss.dir, name[LINKED], 0) && !unlinkat(ss.dir, name[FOLDER], 0), "remove");
+  need(!symlinkat("outside", ss.dir, name[LINKED]) && !mkdirat(ss.dir, name[FOLDER], 0700), "in place of an entry");
+  need(!utimensat(ss.dir, name[FOLDER], old, 0), "age folder");
+  // Another process renamed its own copy into place. It even has the same age.
+  fd = openat(ss.dir, "new-1-1", O_WRONLY | O_CREAT, 0600);
+  need(fd >= 0 && !futimens(fd, old) && !close(fd) && !renameat(ss.dir, "new-1-1", ss.dir, name[REPLACED]), "replace");
+  need(!utimensat(ss.dir, name[REFRESHED], newer, 0), "refresh elsewhere");
+  dispatch_resume(ss.writer);
+  dispatch_sync(ss.writer, ^{});
+  struct stat st;
+  need(!fstatat(ss.dir, name[USED], &st, 0) && time(NULL) - st.st_mtime < 600, "use refreshes an entry");
+  need(fstatat(ss.dir, name[GONE], &st, 0) && errno == ENOENT, "a removed entry stays removed");
+  need(!fstatat(ss.dir, name[REPLACED], &st, 0) && st.st_mtime == 1000, "a replaced entry keeps its time");
+  need(!fstatat(ss.dir, "outside", &st, 0) && st.st_mtime == 1000, "nothing is touched through a link");
+  need(!fstatat(ss.dir, name[FOLDER], &st, 0) && st.st_mtime == 1000, "a folder keeps its time");
+  need(!fstatat(ss.dir, name[REFRESHED], &st, 0) && st.st_mtime == 2000, "a refreshed entry keeps its time");
+  need(!atomic_load(&ss_touching), "every timestamp was accounted for");
+  puts("touched=1");
+}
+
+// Another process leaves its marker between this one's start and its own mismatch.
+static void marked(void) {
+  need(ss_mode() == SS_VERIFY, "store");
+  int fd = openat(ss.dir, ss.marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  need(fd >= 0 && !close(fd), "marker");
+  struct ss_digest key;
+  memset(&key, 3, sizeof(key));
+  ss_mismatch("this test", &key);
+  need(ss_mode() == SS_OFF, "closed");
+  puts("marked=1");
+}
+
 int main(int argc, char **argv) {
   need(argc > 1, "command");
+  if (!strcmp(argv[1], "marked")) {
+    marked();
+    return 0;
+  }
   if (!strcmp(argv[1], "damage")) {
     damage();
+    return 0;
+  }
+  if (!strcmp(argv[1], "touches")) {
+    touches();
     return 0;
   }
   struct job jobs[16];

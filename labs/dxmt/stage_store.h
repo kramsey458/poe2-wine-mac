@@ -16,6 +16,10 @@
 // Every failure means an ordinary conversion. An entry is one immutable file,
 // renamed into place when complete. Its name is the key and its contents carry
 // the key and a checksum, so writers in several processes need no lock.
+//
+// If a stored conversion ever disagrees with a fresh one, the key is incomplete.
+// That entry is removed and a marker keeps this build away from the folder, in
+// every process and later launch, until the folder is deleted.
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
@@ -23,6 +27,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -37,7 +42,7 @@
 
 enum { SS_OFF, SS_VERIFY, SS_REUSE };
 enum { SS_REFLECTION = 1, SS_STAGE, SS_GEOMETRY_VERTEX, SS_GEOMETRY };
-enum { SS_HEX = 2 * CC_SHA256_DIGEST_LENGTH, SS_MAX_SHADER = 4 << 20, SS_MAX_CODE = 32 << 20, SS_MAX_QUEUED = 64 << 20 };
+enum { SS_HEX = 2 * CC_SHA256_DIGEST_LENGTH, SS_MAX_SHADER = 4 << 20, SS_MAX_CODE = 32 << 20, SS_MAX_QUEUED = 64 << 20, SS_MAX_TOUCHES = 4096 };
 
 static const char ss_magic[8] = {'D', 'X', 'S', 'T', 'A', 'G', 'E', '1'};
 struct ss_digest { unsigned char b[CC_SHA256_DIGEST_LENGTH]; };
@@ -66,13 +71,14 @@ struct ss_file { struct ss_head head; unsigned char data[]; };
 static struct {
   int mode, dir;
   struct ss_digest base; // converter build, OS build, hardware model and layout
+  char marker[9 + 2 * 16 + 1]; // names the converter build alone
   uint64_t limit;
   dispatch_queue_t writer;
   // Writer queue only.
   uint64_t used;
   unsigned failures;
 } ss = {.dir = -1};
-static _Atomic(uint64_t) ss_lookups, ss_hits, ss_stored, ss_checked, ss_bad, ss_mismatches, ss_unwritten, ss_queued;
+static _Atomic(uint64_t) ss_lookups, ss_hits, ss_stored, ss_checked, ss_bad, ss_mismatches, ss_unwritten, ss_queued, ss_touching;
 static atomic_bool ss_closed;
 
 static void ss_report(void) {
@@ -84,15 +90,6 @@ static void ss_report(void) {
 __attribute__((destructor)) static void ss_exit(void) {
   if (atomic_load(&ss_lookups))
     ss_report();
-}
-
-// A disagreement means the key is incomplete. Stop trusting it at once.
-static void ss_mismatch(const char *what) {
-  atomic_store(&ss_closed, true);
-  if (!atomic_fetch_add(&ss_mismatches, 1)) {
-    fprintf(stderr, "\nLABSTORE mismatch in %s, store disabled\n", what);
-    ss_report();
-  }
 }
 
 static void ss_put(CC_SHA256_CTX *h, const void *p, size_t n) {
@@ -114,6 +111,71 @@ static bool ss_is_partial(const char *name) { return !strncmp(name, "new-", 4) &
 static void ss_name(char out[SS_HEX + 1], const struct ss_digest *key) {
   for (unsigned i = 0; i < sizeof(key->b); ++i)
     snprintf(out + 2 * i, 3, "%02x", key->b[i]);
+}
+
+// Anything but a clear "no such file" counts as distrust.
+static bool ss_distrusted(void) { return !faccessat(ss.dir, ss.marker, F_OK, AT_SYMLINK_NOFOLLOW) || errno != ENOENT; }
+static void ss_tell_distrusted(void) {
+  char folder[PATH_MAX];
+  if (fcntl(ss.dir, F_GETPATH, folder))
+    strcpy(folder, "the stage folder");
+  fprintf(stderr, "\nLABSTORE distrusted, converting normally. A check of this build found a wrong entry. Delete %s to start again\n", folder);
+}
+// Writer queue, now and then. Another process may have found the mismatch.
+static void ss_recheck(void *unused) {
+  if (ss_distrusted() && !atomic_exchange(&ss_closed, true))
+    ss_tell_distrusted();
+}
+
+// A disagreement means the key is incomplete, so no entry of this build can be
+// trusted. Only verification gets here, and it has already converted. Remove the
+// entry first: that must happen even if the marker cannot be created. Creating
+// an empty file is atomic, and it does not matter which process or thread wins.
+static void ss_mismatch(const char *what, const struct ss_digest *key) {
+  atomic_store(&ss_closed, true);
+  char name[SS_HEX + 1];
+  ss_name(name, key);
+  const bool removed = !unlinkat(ss.dir, name, 0) || errno == ENOENT;
+  int fd = openat(ss.dir, ss.marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  const bool marked = fd >= 0 || errno == EEXIST;
+  if (fd >= 0)
+    close(fd);
+  if (!atomic_fetch_add(&ss_mismatches, 1)) {
+    fprintf(stderr, "\nLABSTORE mismatch in %s, store disabled %s. The entry %s\n", what,
+            marked ? "for this build" : "for this session only, because the marker could not be written",
+            removed ? "was removed" : "could not be removed");
+    ss_report();
+    if (marked)
+      ss_tell_distrusted();
+  }
+}
+
+// Recency for ss_trim, on the writer queue because it can wait for the disk.
+struct ss_touch { ino_t file; struct timespec used; char name[SS_HEX + 1]; };
+static void ss_refresh(void *context) {
+  struct ss_touch *t = context;
+  struct stat st;
+  int fd = openat(ss.dir, t->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd >= 0) {
+    // Only the file that was read. It may be gone, replaced or refreshed by now.
+    if (!fstat(fd, &st) && st.st_ino == t->file && !memcmp(&st.st_mtimespec, &t->used, sizeof(t->used)))
+      futimens(fd, NULL);
+    close(fd);
+  }
+  atomic_fetch_sub(&ss_touching, 1);
+  free(t);
+}
+static void ss_used(const char *name, const struct stat *st) {
+  struct ss_touch *t = NULL;
+  // Skipping one is harmless. The next use tries again.
+  if (atomic_fetch_add(&ss_touching, 1) >= SS_MAX_TOUCHES || !(t = malloc(sizeof(*t)))) {
+    atomic_fetch_sub(&ss_touching, 1);
+    return;
+  }
+  t->file = st->st_ino;
+  t->used = st->st_mtimespec;
+  memcpy(t->name, name, sizeof(t->name));
+  dispatch_async_f(ss.writer, t, ss_refresh);
 }
 
 struct ss_old { time_t used; uint64_t size; char name[SS_HEX + 1]; };
@@ -193,6 +255,9 @@ static bool ss_identity(struct ss_digest *out) {
   ss_u32(&h, AIRCONV_VERSION);
   ss_u32(&h, sizeof(struct MTL_SHADER_REFLECTION));
   CC_SHA256_Final(out->b, &h);
+  strcpy(ss.marker, "distrust-");
+  for (unsigned i = 0; i < 16; ++i)
+    snprintf(ss.marker + 9 + 2 * i, 3, "%02x", uuid[i]);
   return true;
 }
 
@@ -226,6 +291,10 @@ static void ss_open(void) {
   }
   if (ss.dir < 0 || !ss_identity(&ss.base)) {
     fprintf(stderr, "\nLABSTORE unavailable, converting normally\n");
+    return;
+  }
+  if (ss_distrusted()) {
+    ss_tell_distrusted();
     return;
   }
   long mb = size ? strtol(size, NULL, 10) : 512;
@@ -271,10 +340,10 @@ static struct ss_file *ss_load(const struct ss_digest *key, uint32_t kind) {
       good = !memcmp(&sum, &f->head.sum, sizeof(sum));
     }
   }
-  // Recency for ss_trim. Once a day is enough and keeps hits free of writes.
-  if (good && time(NULL) - st.st_mtime > 86400)
-    futimens(fd, NULL);
   close(fd);
+  // Once a day is enough for ss_trim.
+  if (good && time(NULL) - st.st_mtime > 86400)
+    ss_used(name, &st);
   if (good)
     return f;
   // Truncated, damaged or foreign. Removing it lets this process replace it.
@@ -399,7 +468,7 @@ static int ss_initialize(struct sm50_initialize_params *p) {
       if (!f)
         ss_save(&key, SS_REFLECTION, NULL, &fresh, sizeof(fresh));
       else if (memcmp(f->data, &fresh, sizeof(fresh)))
-        ss_mismatch("reflection");
+        ss_mismatch("reflection", &key);
       memcpy(p->reflection, &fresh, sizeof(fresh));
     }
   }
@@ -540,8 +609,10 @@ static bool ss_find(struct ss_ticket *t, uint32_t kind, sm50_shader_t a, sm50_sh
   const uint64_t n = atomic_fetch_add(&ss_lookups, 1) + 1;
   if (f)
     atomic_fetch_add(&ss_hits, 1);
-  if (n == 16 || n % 256 == 0)
+  if (n == 16 || n % 256 == 0) {
     ss_report();
+    dispatch_async_f(ss.writer, NULL, ss_recheck);
+  }
   if (!f)
     return false;
   if (mode == SS_VERIFY) {
@@ -573,7 +644,7 @@ static void ss_finish(struct ss_ticket *t, int ret, const sm50_bitcode_t *code) 
   if (old) {
     // Only successful conversions are stored, so a failure is a mismatch too.
     if (!out.Data || out.Size != old->head.size || memcmp(out.Data, old->data, out.Size) || memcmp(&reads, &old->head.reads, sizeof(reads)))
-      ss_mismatch("converted code");
+      ss_mismatch("converted code", &t->key);
     else
       atomic_fetch_add(&ss_checked, 1);
     free(old);

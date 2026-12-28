@@ -298,6 +298,13 @@ def profile_files(root, data, account, ready):
     return drive
 
 
+def distrusted(root):
+    # The renderer leaves this marker after a stored stage disagreed with a fresh conversion.
+    if any((root / "Home/Shaders/stages").glob("distrust-*")):
+        print("The stage store held a wrong entry and stays off for that renderer build. "
+              "Delete Home/Shaders/stages in this profile to start again.")
+
+
 def wait_idle(root, env, timeout):
     # Never terminate a game or an update. A subsequent launch checks again.
     subprocess.run([env["WINESERVER"], "-w"], env=env, cwd=root, timeout=timeout, check=True)
@@ -400,6 +407,8 @@ def launch(args, account):
                   f"Shader mode {shaders}. Stage store {stage_store}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
                   f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. No launch.")
+            if stage_store != "off":
+                distrusted(root)
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -412,6 +421,8 @@ def launch(args, account):
             child = subprocess.run([env["WINELOADER"], exe], cwd=game, env=env,
                                    stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait_idle(root, env, None)  # Include a patcher handoff under this prefix.
+        if stage_store != "off":
+            distrusted(root)
         require(child.returncode == 0, "Client exited with an error. Inspect the private Logs/Game.log.")
 
 

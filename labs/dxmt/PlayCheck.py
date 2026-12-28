@@ -181,6 +181,20 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 play.environment(Path("trial"), "tester", True, game=True, stage_store="1")
 
+    def test_a_distrusted_stage_store_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print") as shown:
+            root = Path(tmp)
+            play.distrusted(root)
+            stages = root / "Home/Shaders/stages"
+            stages.mkdir(parents=True)
+            (stages / ("0" * 64)).touch()
+            play.distrusted(root)
+            shown.assert_not_called()
+            (stages / ("distrust-" + "0" * 32)).touch()
+            play.distrusted(root)
+            shown.assert_called_once()
+            self.assertIn("Home/Shaders/stages", shown.call_args[0][0])
+
     def test_stable_filter_is_only_for_scaled_gameplay(self):
         name = "DXMT_LAB_STABLE"
         with patch.dict(os.environ, {name: "1"}):

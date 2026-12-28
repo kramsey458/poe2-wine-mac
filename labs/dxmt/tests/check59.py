@@ -3,6 +3,7 @@
 
 The patched thunks are taken from the source tree, not copied into the test."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import random
@@ -76,6 +77,19 @@ def entries(folder):
     return sorted(p for p in folder.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name))
 
 
+def markers(folder):
+    return [p for p in folder.iterdir() if re.fullmatch("distrust-[0-9a-f]{32}", p.name)]
+
+
+def forge(path):
+    # Wrong data with a valid checksum, as an incomplete key would leave behind.
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 1
+    data[40:72] = bytes(32)
+    data[40:72] = hashlib.sha256(data).digest()
+    path.write_bytes(data)
+
+
 def kind(path):
     return int.from_bytes(path.read_bytes()[72:76], "little")
 
@@ -128,12 +142,84 @@ def builds(lab):
     warm(lab.run(store, "reuse", exe=lab.second))
     # Same build, different result. Only verification can see this.
     for env, what in ((dict(MOCK_SALT="1"), "converted code"), (dict(MOCK_REFLECT="1"), "reflection")):
+        store = lab.folder("builds")
+        cold(lab.run(store, "reuse"))
         process = lab.start(store, "verify", "x", **env)
         out, err = process.communicate(timeout=100)
         # MOCK_SALT also changes the test's own expectation, so a fresh result passes.
         require(process.returncode == 0 and "mismatch in " + what in err and "mode=1" in out, f"verify must report {what} {out}{err}")
         require(int(re.search(r"compiled=(\d+)", out)[1]) == VARIANTS, "verify returns fresh conversions")
     print("builds ok")
+
+
+def distrust(lab):
+    def off(row, message):
+        require(row["compiled"] == VARIANTS and row["mode"] == row["hits"] == row["stored"] == 0
+                and row["log"].count("LABSTORE distrusted") == 1 and str(store) in row["log"], f"{message}: {row}")
+
+    for wanted in (1, 2, 4):  # reflection, stage, geometry
+        store = lab.folder("distrust")
+        cold(lab.run(store, "reuse"))
+        cold(lab.run(store, "reuse", exe=lab.second))
+        ours = lab.folder("ours")
+        cold(lab.run(ours, "reuse"))
+        ours = {p.name for p in entries(ours)}
+        before = {p.name: p.read_bytes() for p in entries(store)}
+        bad = next(p for p in entries(store) if p.name in ours and kind(p) == wanted)
+        forge(bad)
+        row = lab.run(store, "verify")
+        require(row["compiled"] == VARIANTS and row["mismatches"] == 1, f"mismatch {row}")
+        require(not bad.exists(), "a later launch would be given the wrong entry")
+        require("disabled for this build. The entry was removed" in row["log"], f"mismatch report {row}")
+        del before[bad.name]
+        require({p.name: p.read_bytes() for p in entries(store)} == before and len(markers(store)) == 1, "only the wrong entry leaves")
+        for mode in ("reuse", "verify", "reuse"):
+            off(lab.run(store, mode), "a later launch must not trust this build")
+        require({p.name: p.read_bytes() for p in entries(store)} == before, "a distrusted store is left alone")
+        warm(lab.run(store, "reuse", exe=lab.second), "another build stays trusted")
+        shutil.rmtree(store)
+        cold(lab.run(store, "reuse"), "a new folder starts again")
+        warm(lab.run(store, "reuse"), "after starting again")
+    # Without room for the marker, the wrong entry must still go.
+    store = lab.folder("unmarked")
+    cold(lab.run(store, "reuse"))
+    bad = next(p for p in entries(store) if kind(p) == 2)
+    forge(bad)
+    row = lab.run(store, "verify", MOCK_NO_MARKER="1")
+    require(row["mismatches"] == 1 and not bad.exists() and not markers(store) and "this session only" in row["log"]
+            and "The entry was removed" in row["log"], f"unwritable marker {row}")
+    row = lab.run(store, "reuse")
+    require(row["compiled"] == VARIANTS - STORED + 1 and row["hits"] == STORED - 1 and bad.exists(), f"after an unwritable marker {row}")
+    warm(lab.run(store, "reuse"), "the removed entry was converted again")
+    # Many processes may find mismatches at the same time.
+    for p in entries(store):
+        forge(p)
+    count = len(entries(store))
+    rows = [lab.finish(p) for p in [lab.start(store, "verify", "x", 4) for _ in range(6)]]
+    require(any(r["mismatches"] for r in rows) and all("could not" not in r["log"] for r in rows), f"concurrent mismatches {rows}")
+    require(len(markers(store)) == 1 and len(entries(store)) < count
+            and len(list(store.iterdir())) == len(entries(store)) + 1, "one marker and no partial files")
+    off(lab.run(store, "reuse"), "after concurrent mismatches")
+    row = lab.run(lab.folder("marked"), "verify", "marked")
+    require("disabled for this build" in row["log"], f"a marker from another process is as good {row}")
+    # A process that is already running notices the marker of another one.
+    name = markers(store)[0].name
+    store = lab.folder("running")
+    cold(lab.run(store, "reuse"))
+    process = lab.start(store, "reuse", "x", 1, 1 << 30)
+    try:
+        time.sleep(.5)
+        require(process.poll() is None, "still running")
+        (store / name).touch()
+        found = ""
+        deadline = time.time() + 30
+        while "distrusted" not in found and time.time() < deadline:
+            found = process.stderr.readline()
+        require("LABSTORE distrusted" in found, "a running process must notice the marker")
+    finally:
+        process.kill()
+        process.communicate()
+    print("distrust ok")
 
 
 def damage(lab):
@@ -197,7 +283,7 @@ def writers(lab):
 def bound(lab):
     store = lab.folder("bound")
     store.mkdir(mode=0o700)
-    keep = [store / name for name in ("notes.txt", "new-notes", "A" * 64, "0" * 63)]
+    keep = [store / name for name in ("notes.txt", "new-notes", "A" * 64, "0" * 63, "distrust-" + "0" * 32)]
     for p in keep:
         p.write_bytes(b"x" * 5000)
     stale, recent = store / "new-1-1", store / "new-1-2"
@@ -227,6 +313,7 @@ def bound(lab):
         os.utime(p, (old, old))
     warm(lab.run(store, "reuse"))
     require(all(p.stat().st_mtime > old + 86400 for p in entries(store)), "use refreshes an entry")
+    require(lab.run(lab.folder("touches"), "reuse", "touches")["touched"] == 1, "delayed timestamps")
     print("bound ok")
 
 
@@ -312,9 +399,10 @@ def main():
                 print(arch, sanitize, flush=True)
                 if sanitize == "thread":
                     writers(lab)
+                    distrust(lab)
                     pairs(lab)
                     continue
-                for step in (keys, builds, damage, writers, bound, refusals, pairs):
+                for step in (keys, builds, distrust, damage, writers, bound, refusals, pairs):
                     step(lab)
                 if args.full_disk:
                     full_disk(lab)

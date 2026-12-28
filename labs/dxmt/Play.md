@@ -64,9 +64,13 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 
 ## Stages kept between launches
 
-For a source build that includes patch 59, add `--stage-store verify` to `play` for one session, then `--stage-store reuse`. Verification converts every shader as usual and compares it with the stored copy, so it is never faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
+For a source build that includes patch 59, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
 
-The first session with a new build fills the store. Any savings start with the second. After a normal exit, look for `LABSTORE` in the local log. Do not use `reuse` if `mismatches` is nonzero.
+After the second session exits normally, find the last `LABSTORE` line in the local log. Use `reuse` only if `checked` is above 0 and `mismatches` is 0. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
+
+A mismatch removes the wrong entry and turns the store off for that renderer build. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
+
+Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translation would come from the store, so the comparison would prove nothing.
 
 | Count | Meaning |
 | --- | --- |
