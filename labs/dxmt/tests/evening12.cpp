@@ -16,11 +16,23 @@
 //   such stores. At the same time a pixel shader reads null views and records behind live views. All of that has to be zero.
 // routes FRAMES  the same stores next to null and empty views that came into the heap in different ways.
 // edge FRAMES WAYS [FORMAT]  one pass writes a target and the next pass reads it. The target is read again when the GPU has
-//   been done with it for long. Both reads have to agree. WAYS adds up: 1 a copy out of a target, 2 out of a texture that is
-//   none, 4 raw words from a buffer, 8 a draw instead of a copy, 16 copies of whole targets, 32 copies at multiples of 32
-//   pixels, 64 a compute queue uploads packed words at the same time, 128 the CPU waits before the second pass, 256 targets of
-//   633 x 355 instead of 640 x 360, 512 the copies go through a buffer, 1024 targets of 2432 x 1368, 2048 a
-//   draw changes only a part, 4096 a compute pass writes that part instead of a draw. FORMAT is the DXGI number of a color or depth format, 26 is the packed one.
+//   been done with it for long. Both reads have to agree. FORMAT is the DXGI number of a color or depth format, 26 is the
+//   packed one. The printed "same" counts writes that changed nothing, so it has to be 0 unless the depth is not written.
+//   "old" counts the wrong pixels that show what the target held before. The others show NaN, magenta or noise.
+//   WAYS adds up one or more ways to write:
+//        1 a copy out of a target               2 a copy out of a texture that is no target (not for depth)
+//        4 small uploads of raw packed words    8 a draw
+//   and any of these:
+//       16 copies of whole targets             32 copies at multiples of 32 pixels
+//       64 a compute queue uploads beside it  128 the CPU waits before the second pass
+//      256 targets of 633 x 355 and not 640 x 360, 1024 of 2432 x 1368, 8192 of 380 x 250. DXMT_LAB_DISTRIBUTE=wide draws
+//          the last size with 16 x 16 tiles
+//      512 the copies go through a buffer    2048 the draw changes only a part
+//     4096 a compute pass writes that part instead
+//    16384 the draw is a pass of blended sprites with depth, which gets 16 x 16 tiles from effect-tiles. For such a pass:
+//          32768 the shape of a real one: 128 instances, stencil and, for packed targets, two of them
+//          65536 the depth is tested but not written   131072 one draw instead of four
+//         262144 no depth at all                       524288 the last draw is opaque
 // memory CYCLES EARLY  makes, uses and releases the same areas again and again and prints the memory of the device.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -97,7 +109,7 @@ struct Game {
   ComPtr<ID3D12CommandQueue> queue, side;
   ComPtr<ID3D12Fence> fence, gate;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, edgeFx;
+  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, edgeFx, edgeCrowd, edgeLast;
   ComPtr<ID3D12DescriptorHeap> views, staging, rtvs, dsvs;
   ComPtr<ID3D12CommandAllocator> alloc[Slots][3];
   ComPtr<ID3D12GraphicsCommandList> list[2], async;
@@ -126,7 +138,7 @@ struct Game {
     std::fclose(f);
     return v;
   }
-  ComPtr<ID3D12PipelineState> draws(const char *vs, const char *ps, std::initializer_list<DXGI_FORMAT> to, bool blend = false, UINT samples = 1, bool depth = false, DXGI_FORMAT z = Z) {
+  ComPtr<ID3D12PipelineState> draws(const char *vs, const char *ps, std::initializer_list<DXGI_FORMAT> to, bool blend = false, UINT samples = 1, bool depth = false, DXGI_FORMAT z = Z, bool writes = false) {
     const auto v = load(vs), p = load(ps);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g{};
     g.pRootSignature = root.Get();
@@ -143,10 +155,11 @@ struct Game {
       b.RenderTargetWriteMask = 15;
       g.RTVFormats[g.NumRenderTargets++] = f;
     }
-    if (blend || depth) {
+    if ((blend || depth) && z != N) {
       g.DSVFormat = z;
       g.DepthStencilState.DepthEnable = TRUE;
-      g.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+      g.DepthStencilState.DepthFunc = writes ? D3D12_COMPARISON_FUNC_ALWAYS : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+      g.DepthStencilState.DepthWriteMask = writes ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
     }
     ComPtr<ID3D12PipelineState> o;
     OK(d->CreateGraphicsPipelineState(&g, IID_PPV_ARGS(&o)));
@@ -195,8 +208,13 @@ struct Game {
     mixer = draws("vs_full", "ps_mix", {P}); halver = draws("vs_full", "ps_half", {P}); edge = draws("vs_full", "ps_edge", {P}, false, 4);
     sum = draws("vs_full", "ps_sum", {U2}); show = draws("vs_full", "ps_show", {DXGI_FORMAT_R8G8B8A8_UNORM});
     look = draws("vs_full", "ps_look", {U1});
-    if (ed) edgeDepth = draws("vs_full", "ps_depth", {}, false, 1, true, ed);
+    if (ed) edgeDepth = draws("vs_full", "ps_depth", {}, false, 1, true, ed, true);
     else edgeOne = draws("vs_full", ef == P ? "ps_edge" : "ps_edge4", {ef});
+    const bool writes = !(flavor & NoDepth), two = flavor & Shape && (ed || ef == P);
+    deepFormat = ed ? ed : flavor & Shape ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : Z;
+    edgeCrowd = two ? draws("vs_full", "ps_edge2", {P, P}, true, 1, true, deepFormat, writes)
+                    : draws("vs_full", "ps_edge4", {ed ? P : ef}, true, 1, true, flavor & NoTest ? N : deepFormat, writes);
+    if (flavor & Opaque) edgeLast = draws("vs_full", "ps_edge4", {ed ? P : ef}, false, 1, !(flavor & NoTest), deepFormat, writes);
     make = computes("cs_make"); fx = computes("cs_fx"); edgeFx = computes("cs_edge");
     auto heap = [&](D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n, bool visible) {
       D3D12_DESCRIPTOR_HEAP_DESC h{t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -815,20 +833,24 @@ struct Game {
     return table;
   }
   // ---- A write to a packed target and a read right behind it ----
-  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Through = 512, Large = 1024, Inside = 2048, Compute = 4096, Pairs = 8 };
+  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Through = 512, Large = 1024, Inside = 2048, Compute = 4096, Small = 8192, Crowd = 16384, Shape = 32768, NoDepth = 65536, Single = 131072, NoTest = 262144, Opaque = 524288, Pairs = 8 };
+  UINT flavor = 0;
   UINT EW = 640, EH = 360;
   DXGI_FORMAT er = P, ef = P, ed = N; // resource, view and depth format
   void format(UINT n) {
     ef = er = DXGI_FORMAT(n);
     if (n == DXGI_FORMAT_D32_FLOAT) { ed = ef; er = DXGI_FORMAT_R32_TYPELESS; ef = DXGI_FORMAT_R32_FLOAT; }
     if (n == DXGI_FORMAT_D16_UNORM) { ed = ef; er = DXGI_FORMAT_R16_TYPELESS; ef = DXGI_FORMAT_R16_UNORM; }
+    if (n == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) { ed = ef; er = DXGI_FORMAT_R32G8X24_TYPELESS; ef = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; }
     if (n == DXGI_FORMAT_D24_UNORM_S8_UINT) { ed = ef; er = DXGI_FORMAT_R24G8_TYPELESS; ef = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; }
   }
-  struct Pair { Tex from, plain, into, soon, later; Buf carry; D3D12_BOX box{}; UINT way = 0; UINT64 frame = 0; };
+  struct Pair { Tex from, plain, into, soon, later; Buf carry; std::vector<UINT> old; D3D12_BOX box{}; UINT way = 0; UINT64 frame = 0; };
   Pair pairs[Slots][Pairs];
   Tex beside[Slots];
   Buf proof[Slots];
-  UINT64 checked = 0, blocks = 0;
+  UINT64 checked = 0, blocks = 0, same = 0, wrongPixels = 0, oldPixels = 0;
+  DXGI_FORMAT deepFormat = Z;
+  Tex paint[Slots][2], deep[Slots]; // what a crowded pass needs besides the target
   UINT one(Tex &t) {
     at += 1;
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
@@ -881,15 +903,49 @@ struct Game {
     constants(seed, 0, t.w, t.h);
     c->DrawInstanced(3, 1, 0, 0);
   }
+  // Blended layers with depth over a part of the target. A depth target gets one new value there.
+  void sprites(Pair &x, UINT slot, UINT ways, Random &rnd) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE h{dsvs->GetCPUDescriptorHandleForHeapStart().ptr};
+    D3D12_DEPTH_STENCIL_VIEW_DESC v{deepFormat, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_FLAG_NONE, {}};
+    Tex &t = x.into, &z = ed ? t : deep[slot];
+    d->CreateDepthStencilView(z.r.Get(), &v, h);
+    to(z, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (ways & Shape && (ed || ef == P)) begin(edgeCrowd.Get(), {ed ? &paint[slot][0] : &t, &paint[slot][1]}, &h);
+    else begin(edgeCrowd.Get(), {ed ? &paint[slot][0] : &t}, ways & NoTest ? nullptr : &h);
+    for (UINT i = 0; i < (ways & Single ? 1u : ways & Opaque ? 5u : 4u); ++i) {
+      if (ways & Shape) { // four crowds of 32 sprites each
+        const UINT w = 40 + rnd(260), h2 = 40 + rnd(260), l = rnd(EW - w + 1), t2 = rnd(EH - h2 + 1);
+        x.box = {l, t2, 0, l + w, t2 + h2, 1};
+      }
+      const D3D12_RECT s{LONG(x.box.left), LONG(x.box.top), LONG(x.box.right), LONG(x.box.bottom)};
+      c->RSSetScissorRects(1, &s);
+      if (ways & Opaque && i == (ways & Single ? 0u : 4u)) c->SetPipelineState(edgeLast.Get());
+      const float at = (1 + rnd(65000)) / 65535.f;
+      const D3D12_VIEWPORT all{0, 0, float(t.w), float(t.h), at, at};
+      c->RSSetViewports(1, &all);
+      constants(rnd(), 0, t.w, t.h);
+      c->DrawInstanced(3, ways & Shape ? ways & Single ? 128 : 32 : 1, 0, 0);
+    }
+  }
   void compare(UINT slot) {
     const BYTE *p;
     OK(proof[slot]->Map(0, nullptr, (void **)&p));
     const UINT64 each = UINT64(pitch(EW, 4)) * EH;
     for (UINT i = 0; i < Pairs; ++i) {
-      const Pair &x = pairs[slot][i];
+      Pair &x = pairs[slot][i];
       if (!x.way) continue;
       ++checked;
       const auto row = [&](UINT y, UINT k) { return (const UINT *)(p + (i * 2 + k) * each + UINT64(y) * pitch(EW, 4)); };
+      // A test whose writes change nothing would always pass.
+      x.old.resize(size_t(EW) * EH);
+      UINT news = 0;
+      for (UINT y = 0; y < EH; ++y) for (UINT u = 0; u < EW; ++u) {
+        UINT &o = x.old[size_t(y) * EW + u];
+        if (y >= x.box.top && y < x.box.bottom && u >= x.box.left && u < x.box.right) news += o != row(y, 1)[u];
+        if (row(y, 0)[u] != row(y, 1)[u]) { ++wrongPixels; oldPixels += row(y, 0)[u] == o; }
+        o = row(y, 1)[u];
+      }
+      same += news < (x.box.right - x.box.left) * (x.box.bottom - x.box.top) / 2;
       std::set<std::pair<UINT, UINT>> bad;
       UINT pixels = 0;
       for (UINT y = 0; y < EH; ++y) if (std::memcmp(row(y, 0), row(y, 1), EW * 4))
@@ -905,6 +961,7 @@ struct Game {
     const auto C = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, T = ed ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : ways & Compute ? C | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : C;
     if (ways & Odd) { EW = 633; EH = 355; }
     if (ways & Large) { EW = 2432; EH = 1368; }
+    if (ways & Small) { EW = 380; EH = 250; }
     const UINT count = ways & Large ? 2 : Pairs, bytes = er == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : er == DXGI_FORMAT_R16_TYPELESS ? 2 : 4;
     const UINT64 each = UINT64(pitch(EW, 4)) * EH;
     if (!proof[slot]) {
@@ -916,6 +973,8 @@ struct Game {
         x.way = 0;
       }
       beside[slot] = texture(EW, EH, P, C);
+      for (Tex &t : paint[slot]) t = texture(EW, EH, P, C);
+      deep[slot] = texture(EW, EH, deepFormat == Z ? Z : DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
       proof[slot] = buffer(D3D12_HEAP_TYPE_READBACK, each * 2 * count);
     }
     if (done[slot]) waitFor(done[slot]);
@@ -968,7 +1027,8 @@ struct Game {
       if (way == Draws) {
         const UINT w = 40 + rnd(EW - 40), h = 40 + rnd(EH - 40), l = rnd(EW - w + 1), t = rnd(EH - h + 1);
         x.box = ways & Inside ? D3D12_BOX{l, t, 0, l + w, t + h, 1} : D3D12_BOX{0, 0, 0, EW, EH, 1};
-        fill(x.into, rnd(), ways & Inside ? &x.box : nullptr, ways & Compute);
+        if (ways & Crowd) sprites(x, slot, ways, rnd);
+        else fill(x.into, rnd(), ways & Inside ? &x.box : nullptr, ways & Compute);
       }
       else {
         fill(x.from, rnd());
@@ -1141,6 +1201,7 @@ int main(int argc, char **argv) {
     Game g;
     if (mode == "edge") {
       if (argc > 4) g.format(UINT(std::atoi(argv[4])));
+      g.flavor = early;
       if (!(early & 15) || (g.er != P && early & Game::FromWords)) fail("ways");
     } else if (argc > 4) g.label = argv[4];
     for (int i = 5; i < argc; ++i) g.wanted.insert(UINT(std::atoi(argv[i])));
@@ -1153,7 +1214,8 @@ int main(int argc, char **argv) {
     if (mode == "edge") {
       for (UINT f = 0; f < count; ++f) g.neighbours(early);
       g.waitFor(g.serial);
-      std::printf("EDGE format %u ways %u pairs %llu wrong blocks %llu\n", UINT(g.ed ? g.ed : g.ef), early, (unsigned long long)g.checked, (unsigned long long)g.blocks);
+      std::printf("EDGE format %u ways %u pairs %llu wrong blocks %llu same %llu pixels %llu old %llu\n", UINT(g.ed ? g.ed : g.ef), early, (unsigned long long)g.checked, (unsigned long long)g.blocks,
+                  (unsigned long long)g.same, (unsigned long long)g.wrongPixels, (unsigned long long)g.oldPixels);
       for (auto &x : g.done) x = 0;
     } else if (mode == "stray" || mode == "routes") {
       g.byWay = mode == "routes";

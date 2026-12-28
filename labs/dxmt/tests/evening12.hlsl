@@ -164,6 +164,8 @@ float3 ps_mix(V v) : SV_Target0 { // the next history
 float3 ps_half(V v) : SV_Target0 { return finite(Cur.SampleLevel(Linear, v.p.xy / float2(size), 0)) * .5 + colorOf(B[uint(v.p.y) & 63].x) * .1; }
 float3 ps_edge(V v) : SV_Target0 { return colorOf(hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed)); }
 float4 ps_edge4(V v) : SV_Target0 { const uint h = hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed); return float4(h & 255, h >> 8 & 255, h >> 16 & 255, h >> 24) / 255; }
+struct Pair2 { float4 a : SV_Target0, b : SV_Target1; };
+Pair2 ps_edge2(V v) { Pair2 o; o.a = ps_edge4(v); o.b = o.a.wzyx; return o; }
 float ps_depth(V v) : SV_Depth { return (hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed) & 0xffff) / 65535.0; }
 
 uint fold(uint h, float3 v) { const uint3 w = asuint(v); return hash(hash(hash(h ^ w.x) + w.y) ^ w.z); }

@@ -34,12 +34,19 @@ LAUNCHER = {k: v for k, v in session.LAUNCHER.items() if k.startswith("DXMT_LAB_
 NEAR, PACKED, TILES = (session.OPTIONS[n] for n in ("near-zero-reads", "packed-color", "effect-tiles"))
 THREE = {**NEAR, **PACKED, **TILES}
 CANDIDATE = ("stage-store-reuse", "stalls", "pixels", "packed-color", "effect-tiles")
-# DXGI format, name, arm, settings. Without color every target keeps the viewable layout.
-EDGE = [(26, "RG11B10F", "packed", PACKED), (26, "RG11B10F", "off", {}),
-        *((code, what, arm, extra) for code, what in ((10, "RGBA16F"), (87, "BGRA8"), (91, "BGRA8_SRGB"), (34, "RG16F"), (41, "R32F"))
-          for arm, extra in (("off", {}), ("plain", {"DXMT_LAB_COLOR": "0"}))),
-        (28, "RGBA8", "off", {}), (40, "D32F", "off", {}), (55, "D16", "off", {}), (45, "D24S8", "off", {})]
-SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
+# How a part of a target is written, as WAYS in evening12.cpp.
+COPY, UPLOAD, FILTER, WHOLE, SPRITES = 1, 513, 10248, 8200, 50184
+WAYS = {COPY: "partial copy from a texture", UPLOAD: "partial copy from a buffer", FILTER: "small filter over a part", WHOLE: "small filter over all",
+        SPRITES: "blended sprites with depth"}
+FLAT = (COPY, UPLOAD, FILTER, WHOLE)
+# DXGI format, name, arm, settings, ways. "plain" keeps the viewable layout of every color target, "narrow" the default tiles.
+EDGE = [(26, "RG11B10F", "packed", PACKED, FLAT), (26, "RG11B10F", "off", {}, FLAT), (26, "RG11B10F", "both", {**PACKED, **TILES}, (SPRITES,)),
+        *((code, what, arm, extra, ways) for code, what in ((10, "RGBA16F"), (87, "BGRA8"), (91, "BGRA8_SRGB"), (34, "RG16F"), (41, "R32F"))
+          for arm, extra, ways in (("off", {}, FLAT), ("plain", {"DXMT_LAB_COLOR": "0"}, FLAT), ("narrow", {"DXMT_LAB_DISTRIBUTE": ""}, (FILTER, WHOLE)))),
+        (10, "RGBA16F", "tiles", TILES, (SPRITES,)), (28, "RGBA8", "off", {}, FLAT), (16, "RG32F", "off", {}, FLAT),
+        *((code, what, "off", {}, (COPY, UPLOAD)) for code, what in ((40, "D32F"), (55, "D16"), (45, "D24S8"), (20, "D32FS8"))),
+        (20, "D32FS8", "tiles", TILES, (SPRITES,))]
+SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_edge2": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
            "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs", "cs_edge": "cs"}
 
 
@@ -125,8 +132,8 @@ def main():
     p.add_argument("--early", type=int, default=160, help="play: from this frame on the queue waits for a signal that nobody has promised yet")
     p.add_argument("--cycles", type=int, default=64)
     p.add_argument("--format", type=int, action="append", help="edge: only these DXGI formats")
-    p.add_argument("--copies", type=int, help="edge: WAYS as in evening12.cpp instead of 3 and 513")
-    p.add_argument("--rounds", type=int, default=300, help="edge: every round makes eight copies")
+    p.add_argument("--way", type=int, action="append", choices=sorted(WAYS), help="edge: only these ways to write")
+    p.add_argument("--rounds", type=int, default=300, help="edge: every round makes eight writes, or two large ones")
     p.add_argument("--raw", action="store_true", help="play: read every target back in every frame")
     p.add_argument("--arm", action="append", help="only these")
     p.add_argument("--dump", action="append", default=[], help="play: write the pictures of this frame to drive_c/evening")
@@ -164,21 +171,23 @@ def main():
                 print(f"{arm:6} stores {what}: frames with a value that is not zero {dict(lit)}, messages {len(bad)}{'  WORSE THAN off: ' + str(worse) if worse else ''}", flush=True)
         print("FAIL reads that are zero today return something else" if wrong else "PASS nothing that is zero without the options is anything else with them")
     elif a.action == "edge":
-        # One of 100 to 1000 partial copies is wrong. Run an arm three times before you call it clean.
-        for code, what, arm, extra in EDGE:
+        # One of 100 to 1000 writes is read too early. Run an arm three times before you call it clean.
+        for code, what, arm, extra, ways in EDGE:
             if a.format and code not in a.format or a.arm and arm not in a.arm:
                 continue
-            for ways in (a.copies,) if a.copies else (3, 513):
-                name = f"{a.name}-{code}-{arm}-{ways}"
-                _, bad, _ = play(work, name, ["edge", a.rounds, ways, code], extra)
+            for way in ways:
+                if a.way and way not in a.way:
+                    continue
+                name = f"{a.name}-{code}-{arm}-{way}"
+                _, bad, _ = play(work, name, ["edge", a.rounds, way, code], extra)
                 text = (work / (name + ".log")).read_text(errors="replace")
-                pairs, blocks = map(int, re.search(r"EDGE format \d+ ways \d+ pairs (\d+) wrong blocks (\d+)", text).groups())
+                pairs, blocks, same = map(int, re.search(r"EDGE format \d+ ways \d+ pairs (\d+) wrong blocks (\d+) same (\d+)", text).groups())
                 rows = re.findall(r"^E .*", text, re.M)
-                wrong += bool(rows) or not pairs
-                how = {3: "from a texture", 513: "from a buffer"}.get(ways, f"kind {ways}")
-                print(f"{what:12} {arm:6} {how:15} {len(rows)} of {pairs} copies are read too early, {blocks} blocks of 16 x 16, messages {len(bad)}", flush=True)
+                wrong += bool(rows) or not pairs or bool(same)
+                print(f"{what:10} {arm:6} {WAYS[way]:27} {len(rows)} of {pairs} are read too early, {blocks} blocks of 16 x 16"
+                      f"{f', {same} CHANGED NOTHING' if same else ''}, messages {len(bad)}", flush=True)
                 print("".join(f"   {s}\n" for s in rows[:2] + bad[:2]), end="", flush=True)
-        print("FAIL the next pass reads old pixels" if wrong else "PASS the next pass reads what the copy wrote")
+        print("FAIL the next pass reads old pixels" if wrong else "PASS the next pass reads what was written")
     else:
         for arm, extra in {"off": {}, "both": {**PACKED, **TILES}, "three": THREE}.items():
             if a.arm and arm not in a.arm:
