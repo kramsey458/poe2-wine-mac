@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare the off and on blocks of one recording made with an abba setting.
 
-DXMT_LAB_LEAD=abba turns early vertex work off, on, on, off in blocks of 240
-presents. Each comparison uses two neighbouring blocks around one switch, and
+An abba setting is off, on, on, off in blocks of 240 presents. DXMT_LAB_LEAD
+switches all early vertex work, DXMT_LAB_CLEAR_LEAD only that of passes behind
+a clear. Each comparison uses two neighbouring blocks around one switch, and
 the order alternates, so slow drift cancels. The interval comes from the spread
 between those pairs, never from single frames, which are not independent.
 """
@@ -22,8 +23,9 @@ SETTLE = 60     # Presents left out after every switch.
 PAIRS = 5       # Fewer say too little about their own spread.
 ON, OFF = .5, .1  # Share of passes with an early vertex stage that marks a frame as on or off.
 UNKNOWN = passes.PAUSED | passes.LIMIT | passes.GPU_ERROR | passes.NO_BUFFER | passes.UNFINISHED
-ROWS = (("gpu", "median", "GPU elapsed, median"), ("gpu", "mean", "GPU elapsed, mean"),
-        ("interval", "mean", "Frame interval, mean"), ("interval", "median", "Frame interval, median"))
+MEASURES = dict(mean=statistics.fmean, median=statistics.median, p95=lambda v: passes.quantile(sorted(v), .95),
+                p99=lambda v: passes.quantile(sorted(v), .99))
+ROWS = [(name, kind, f"{title}, {kind}") for name, title in (("gpu", "GPU elapsed"), ("interval", "Frame interval")) for kind in MEASURES]
 
 
 def switched_on(present):
@@ -46,15 +48,33 @@ def early_share(rows):
     return early / drawn if drawn >= 10 else None
 
 
-def find_blocks(frames):
+def behind_clear(rows):
+    """1 if the pass with the most draws right behind a clear began before all earlier pixels of that queue ended, else 0."""
+    ended, cleared, most, early = {}, {}, 0, None
+    for r in rows:
+        drawing, start = r.kind == 0 and r.draws, r.times[0]
+        if drawing and cleared.get(r.queue) and start and r.draws > most:
+            most, early = r.draws, float(start < ended[r.queue])
+        cleared[r.queue] = r.kind == 0 and not r.draws and not r.indirect
+        ended[r.queue] = max(ended.get(r.queue, 0), r.times[3])
+    return early
+
+
+# What shows in the passes that a setting is on, and how to say it.
+SWITCHES = {"lead-abba": (early_share, "Early vertex work", "of the drawing passes"),
+            "clear-lead-abba": (behind_clear, "Early vertex work behind a clear", "of the largest passes behind a clear")}
+
+
+def find_blocks(frames, option="lead-abba"):
     """How far the driver's count is from the recorder's, checked against the passes themselves."""
+    mark, title, _ = SWITCHES[option]
     seen = [(f.head.ticket - 1, s) for f in frames if f.kept and passes.complete(f.head)
-            for s in [early_share(f.rows())] if s is not None]
+            for s in [mark(f.rows())] if s is not None]
     marks = [(n, s >= ON) for n, s in seen if s >= ON or s <= OFF]
     if len(marks) < 40:
         raise ValueError("Too few detailed frames to see the switch.")
     if len({on for _, on in marks}) < 2:
-        raise ValueError(f"Early vertex work never changed (always {'on' if marks[0][1] else 'off'}). Was this launch recorded with --option lead-abba?")
+        raise ValueError(f"{title} never changed (always {'on' if marks[0][1] else 'off'}). Was this launch recorded with --option {option}?")
     fit = lambda shift: sum(switched_on(n + shift) == on for n, on in marks) / len(marks)
     shift = 0
     if fit(0) < .98:  # Another count, for example after a second swap chain.
@@ -63,8 +83,8 @@ def find_blocks(frames):
         shift = near[len(near) // 2]
     if fit(shift) < .95:
         raise ValueError(f"The blocks do not follow the switch. Only {fit(shift):.0%} of {len(marks)} detailed frames agree.")
-    side = lambda want: statistics.median(s for n, s in seen if switched_on(n + shift) == want)
-    return dict(shift=shift, agree=fit(shift), detailed=len(marks), unclear=len(seen) - len(marks), early_on=side(True), early_off=side(False))
+    side = lambda want: (statistics.median if option == "lead-abba" else statistics.fmean)([s for n, s in seen if switched_on(n + shift) == want])
+    return dict(option=option, shift=shift, agree=fit(shift), detailed=len(marks), unclear=len(seen) - len(marks), early_on=side(True), early_off=side(False))
 
 
 def gather(frames, shift, settle=SETTLE):
@@ -94,7 +114,7 @@ def pairs(blocks, name, kind, settle=SETTLE, on=switched_on):
         sides = [blocks[x][name] for x in (b, b + 1)]
         if min(map(len, sides)) < .9 * (BLOCK - settle):
             continue
-        a, c = (getattr(statistics, kind)(s) for s in sides)
+        a, c = map(MEASURES[kind], sides)
         out.append((b * BLOCK, c, a) if on(b * BLOCK) else (b * BLOCK, a, c))
     return out
 
@@ -137,8 +157,8 @@ def interval(values, level=.95, draws=4000, seed=1):
     return mean, min(mean - half, means[cut]), max(mean + half, means[-1 - cut])
 
 
-def compare(frames, settle=SETTLE):
-    found = find_blocks(frames)
+def compare(frames, settle=SETTLE, option="lead-abba"):
+    found = find_blocks(frames, option)
     blocks = gather(frames, found["shift"], settle)
     out = []
     for name, kind, title in ROWS:
@@ -157,7 +177,8 @@ def compare(frames, settle=SETTLE):
 
 def show(r, out=sys.stdout):
     say = lambda s: print(s, file=out)
-    say(f"Early vertex work: {r['early_on']:.0%} of the drawing passes in on blocks, {r['early_off']:.0%} in off blocks. "
+    _, title, share = SWITCHES[r["option"]]
+    say(f"{title}: {r['early_on']:.0%} {share} in on blocks, {r['early_off']:.0%} in off blocks. "
         f"{r['agree']:.1%} of {r['detailed']} detailed frames match the blocks" + (f", count shifted by {r['shift']}" if r["shift"] else "") +
         (f", {r['unclear']} unclear" if r["unclear"] else "") + ".")
     say(f"Left out {r['settle']} of {BLOCK} presents after each switch.\n")
@@ -176,6 +197,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("capture", type=Path)
     p.add_argument("--range", default="0:", help="where you stood still: seconds a:b after the first present, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
+    p.add_argument("--option", choices=sorted(SWITCHES), default="lead-abba", help="the option this launch was recorded with, default lead-abba")
     p.add_argument("--settle", type=int, default=SETTLE, help=f"presents to leave out after each switch, default {SETTLE}")
     p.add_argument("--json", type=Path, help="also write every pair to a new file")
     a = p.parse_args()
@@ -183,7 +205,7 @@ def main():
         if not 1 <= a.settle <= BLOCK // 2:
             raise ValueError(f"Leave out 1 to {BLOCK // 2} presents.")
         capture = passes.read(a.capture)
-        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle)
+        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle, a.option)
         show(r)
         if a.json:
             with open(a.json, "x") as f:

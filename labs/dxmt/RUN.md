@@ -267,6 +267,31 @@ release it. The runner requires the second submission to keep its early
 starts on separate pages and lose them on overlapping pages. All four
 cases compare the three output images with the CPU reference.
 
+### Clears between draws
+
+`--case clear-lead --case clear-lead-plain --case clear-lead-off` runs
+[one fixture](tests/clear-lead.cpp) with [patch 64](patches/64-clear-lead.patch)
+fully on, on without the texture and heap settings, and off. Every frame
+updates its inputs, fills an image slowly, clears another one and draws. The
+vertices of that draw read a buffer or a texture. In half of the 26 modes
+this input is written by the clear or by work next to it, so vertices that
+start too early see the values of the frame before.
+
+The modes cover color and depth clears, other mips and array slices, two
+clears in a row, placed targets, a buffer that takes the cleared memory
+between two runs, a changed descriptor, all three special barriers, compute
+and copies on either side, clears with rectangles, split lists, separate
+submissions, a special barrier in front of the clear and visibility queries. Every closed list runs twice. The probe
+compares 6,813,696 values with a CPU reference. The runner also requires the
+exact number of early vertex stages in each mode, so a lost or an extra early
+start fails even when the picture is right.
+
+`clear-lead.exe cost FRAMES PIXEL_LOOPS VERTEX_LOOPS DRAWS` draws one
+synthetic frame for timing. With `DXMT_LAB_TIMING=1`, the `LABGPU` lines hold its GPU
+start and end times.
+
+### Concurrent dispatches
+
 The dispatch probe enables concurrent compute for its own process. It checks
 empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
 compares 4,353,024 results with an

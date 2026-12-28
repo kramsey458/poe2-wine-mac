@@ -1,0 +1,380 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 58c465b..0e49f63 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -126,29 +126,27 @@ enum class EncoderType {
+   OcclusionQueryResolve,
+ };
+ 
++// DXMT_LAB_LEAD_LOG=1 names what a waiting vertex stage waited for. Counts of
++// barriers since the last draw show whether a result could reach vertices.
++struct Handoffs {
++  unsigned buffers = 0, textures = 0, unordered = 0, aliases = 0;
++
++  static bool enabled() {
++    static const bool on = env::getEnvVar("DXMT_LAB_LEAD_LOG") == "1";
++    return on;
++  }
++  void add(const Handoffs &b) {
++    buffers += b.buffers;
++    textures += b.textures;
++    unordered += b.unordered;
++    aliases += b.aliases;
++  }
++};
++
+ struct EncoderData {
+   EncoderType type;
+   EncoderData *next = nullptr;
+-};
+-
+-struct ClearEncoderData : EncoderData {
+-  bool barrier_after = false;
+-  bool folded = false;
+-  union {
+-    WMTClearColor color;
+-    std::pair<float, uint8_t> depth_stencil;
+-  };
+-  TextureViewRef attachment;
+-  unsigned clear_dsv = 0;
+-  unsigned array_length = 0;
+-  unsigned width = 0;
+-  unsigned height = 0;
+-  unsigned depth_plane = 0;
+-
+-  ClearEncoderData() {
+-    type = EncoderType::Clear;
+-    color = {0, 0, 0, 0};
+-  }
++  Handoffs handed;
+ };
+ 
+ struct RenderEncoderColorAttachmentData {
+@@ -211,10 +209,16 @@ struct TileEdges {
+     static const auto heaps = env::getEnvVar("DXMT_LAB_HEAP_LEAD");
+     return (lead == "1" || lead == "abba") && (heaps == "1" || heaps == "abba");
+   }
++
++  static bool trackClears() {
++    static const auto lead = env::getEnvVar("DXMT_LAB_LEAD");
++    static const auto clears = env::getEnvVar("DXMT_LAB_CLEAR_LEAD");
++    return (lead == "1" || lead == "abba") && (clears == "1" || clears == "abba");
++  }
+ };
+ 
+-struct RenderEncoderData : EncoderData {
+-  VertexAccesses vertex_access;
++// The memory that the attachments of one pass can write.
++struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+   // does not retain its allocation. Consult only owned tokens at replay.
+   struct Placement {
+@@ -225,6 +229,7 @@ struct RenderEncoderData : EncoderData {
+   small_vector<Placement, 1> placements;
+   std::array<uintptr_t, 9> outputs;
+   unsigned output_count = 0;
++  bool placed = false;
+ 
+   void rememberTarget(TextureAllocation *a) {
+     if (TrackVertexTextures()) {
+@@ -243,12 +248,7 @@ struct RenderEncoderData : EncoderData {
+   void recordOutputs(TextureWrites &writes) const {
+     for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i]);
+   }
+-  TileEdges leading, trailing;
+-  bool has_draws = false, outputs_only = true, placed = false;
+-  bool textureOnly(bool check_heaps, bool check_pages = false) const {
+-    // A resolve needs its own placement record before it can participate.
+-    for (const auto &color : colors)
+-      if (color.resolve_attachment) return false;
++  bool apartFromBuffers(bool check_heaps, bool check_pages) const {
+     if (!placed) return true;
+     if (!check_heaps || !placements.size()) return false;
+     for (const auto &p : placements) {
+@@ -258,6 +258,41 @@ struct RenderEncoderData : EncoderData {
+     }
+     return true;
+   }
++};
++
++struct ClearEncoderData : EncoderData, TargetMemory {
++  bool barrier_after = false;
++  // Anything but a plain transition before the first encoder of the list, or
++  // right after this clear, as in TileEdges.
++  bool reseal = false, blocked = false;
++  bool folded = false;
++  union {
++    WMTClearColor color;
++    std::pair<float, uint8_t> depth_stencil;
++  };
++  TextureViewRef attachment;
++  unsigned clear_dsv = 0;
++  unsigned array_length = 0;
++  unsigned width = 0;
++  unsigned height = 0;
++  unsigned depth_plane = 0;
++
++  ClearEncoderData() {
++    type = EncoderType::Clear;
++    color = {0, 0, 0, 0};
++  }
++};
++
++struct RenderEncoderData : EncoderData, TargetMemory {
++  VertexAccesses vertex_access;
++  TileEdges leading, trailing;
++  bool has_draws = false, outputs_only = true;
++  bool textureOnly(bool check_heaps, bool check_pages = false) const {
++    // A resolve needs its own placement record before it can participate.
++    for (const auto &color : colors)
++      if (color.resolve_attachment) return false;
++    return apartFromBuffers(check_heaps, check_pages);
++  }
+   bool vertex_buffers = true, vertex_empty = true;
+   bool single_sample = true;
+   unsigned repeated_bindings = 0;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 1102ff7..bd290f9 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -25,6 +25,30 @@
+ 
+ namespace dxmt {
+ 
++// Any other barrier can activate memory or order unordered writes.
++static bool
++PlainTransition(const D3D12_RESOURCE_BARRIER &b) {
++  return b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
++         b.Transition.pResource;
++}
++
++static Handoffs
++FindHandoffs(UINT count, const D3D12_RESOURCE_BARRIER *barriers) {
++  constexpr unsigned vertex = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
++                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
++  Handoffs out;
++  for (UINT i = 0; i < count; ++i) {
++    const auto &b = barriers[i];
++    if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
++      ++out.unordered;
++    else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
++      ++out.aliases;
++    else if (b.Transition.pResource && b.Transition.StateAfter & vertex)
++      ++(static_cast<MTLD3D12Resource *>(b.Transition.pResource)->buffer ? out.buffers : out.textures);
++  }
++  return out;
++}
++
+ // Keep the recorded clear alive for the allocator's ordinary cleanup path.
+ // Only coalesce consecutive full clears at Close, when prepasses, queries
+ // and the complete attachment set are known. Replay stays read-only.
+@@ -539,6 +563,7 @@ public:
+ 
+     stall = {};
+     stall.reset = StallScope::now();
++    handed = {};
+     ResetState(pInitialPipelineState);
+     before_first_draw_ = {};
+     encoder_count = std::numeric_limits<size_t>::max();
+@@ -1583,8 +1608,7 @@ public:
+                           static_cast<RenderEncoderData *>(prev)->trailing;
+         for (UINT i = 0; i < Count && !edges.blocked; ++i) {
+           const auto &b = barriers[i];
+-          if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+-              b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE || !b.Transition.pResource) {
++          if (!PlainTransition(b)) {
+             edges.blocked = true;
+             break;
+           }
+@@ -1599,6 +1623,12 @@ public:
+           edges.changes.push_back({key, change.Subresource, change.StateBefore, change.StateAfter});
+         }
+       }
++      if (prev && prev->type == EncoderType::Clear && TileEdges::trackClears()) {
++        auto *clear = static_cast<ClearEncoderData *>(prev);
++        clear->blocked |= !std::all_of(barriers, barriers + Count, PlainTransition);
++      }
++      if (Handoffs::enabled())
++        (prev && prev->type != EncoderType::Null ? prev->handed : handed).add(FindHandoffs(Count, barriers));
+     }
+     if (Count && allocator_ && list_current_encoder_type_ == EncoderType::Compute &&
+         ComputeEncoderData::group_dispatches())
+@@ -1848,6 +1878,13 @@ public:
+     targets_ = std::move(next);
+   };
+ 
++  void
++  TrackClear(ClearEncoderData &clear) {
++    if (!TileEdges::trackClears()) return;
++    clear.reseal = before_first_draw_.blocked;
++    clear.rememberTarget(clear.attachment ? clear.attachment->allocation : nullptr);
++  }
++
+   void STDMETHODCALLTYPE
+   ClearDepthStencilView(
+       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
+@@ -1885,6 +1922,7 @@ public:
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+     encoder_info->depth_plane = 0;
++    TrackClear(*encoder_info);
+ 
+     EndCommandListPass();
+   };
+@@ -1926,6 +1964,7 @@ public:
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+     encoder_info->depth_plane = AttachmentDesc.DepthPlane;
++    TrackClear(*encoder_info);
+     EndCommandListPass();
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 54bc119..6f2cd68 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -143,6 +143,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return lead_vertices() && (option == "1" || (option == "abba" && ((presents_ / 240 + 1) & 2)));
+   }
+ 
++  bool lead_clears() const {
++    static const bool abba = env::getEnvVar("DXMT_LAB_CLEAR_LEAD") == "abba";
++    return lead_vertices() && TileEdges::trackClears() && (!abba || ((presents_ / 240 + 1) & 2));
++  }
++
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+@@ -165,7 +170,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     unsigned distributed = 0;
+     bool lead = false;
+     bool texture_lead = false;
+-    unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++    unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0, kept_clears = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -496,7 +501,9 @@ public:
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+       unsigned parallel = 0, joined = 0, distributed = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++      unsigned kept_clears = 0;
+       for (const auto &s : samples_) {
++        kept_clears += s.kept_clears;
+         texture_inputs += s.texture_inputs;
+         empty_inputs += s.empty_inputs;
+         buffer_inputs += s.buffer_inputs;
+@@ -514,6 +521,8 @@ public:
+         Logger::info(str::format("LABGRID ", distributed));
+       if (TrackVertexTextures())
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
++      if (TileEdges::trackClears())
++        Logger::info(str::format("LABCLEARS ", kept_clears));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       Logger::info(str::format("LABEND ", n, " ", inflight_cmdbuf_seq_.load() - 2));
+@@ -623,7 +632,12 @@ public:
+     static const bool heap_abba = env::getEnvVar("DXMT_LAB_HEAP_LEAD") == "abba";
+     const bool heap_lead = lead && TileEdges::trackHeapBuffers() && (!heap_abba || ((presents_ / 240 + 1) & 2));
+     const bool track = lead_textures();
++    const bool clears = lead_clears();
+     TextureWrites written;
++    // One present in the middle of each block of 240 explains its waits.
++    const bool explain = lead && Handoffs::enabled() && presents_ % 240 == 120;
++    const char *ended = "start";
++    Handoffs handed;
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+     bool seeded = false, frozen = false;
+@@ -638,12 +652,18 @@ public:
+         visibility_buffer = device_->GetMTLDevice().newBuffer(info);
+       }
+       EncoderData *current = pCommandList->entry;
+-      if (!current || visibility_buffer)
++      if (!current || visibility_buffer) {
+         seeded = frozen = false;
++        ended = "query";
++      }
++      if (explain) handed.add(pCommandList->handed);
+       while (current) {
+         if (current->type != EncoderType::Render &&
+-            !(current->type == EncoderType::Clear && static_cast<ClearEncoderData *>(current)->folded))
++            !(current->type == EncoderType::Clear && (clears || static_cast<ClearEncoderData *>(current)->folded))) {
+           frozen = false;
++          ended = current->type == EncoderType::Clear ? "clear" : current->type == EncoderType::Compute ? "compute" :
++                  current->type == EncoderType::Blit ? "blit" : "other";
++        }
+         switch (current->type) {
+         case EncoderType::Null:
+           break;
+@@ -692,6 +712,23 @@ public:
+             auto encoder = cmdbuf.renderCommandEncoder(info);
+             encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
++            if (clears) {
++              // A clear reads nothing and writes one texture. It ends the
++              // chain no more than a draw with the same attachment would.
++              // Behind a special barrier it starts a new chain instead, and
++              // later vertices wait for all work in front of it.
++              if (data->reseal) frozen = false;
++              const bool keep = seeded && !visibility_buffer && !data->blocked && data->apartFromBuffers(heap_lead, track);
++              if (track && keep) {
++                if (!frozen) written = {};
++                data->recordOutputs(written);
++              }
++              if (keep && !frozen) std::swap(fence_, buffer_fence_);
++              if (!keep) ended = data->blocked ? "clear-edge" : "clear-memory";
++              frozen = keep;
++              seeded = true;
++              if (timing_) scope.inflight.stats.kept_clears += keep;
++            }
+             encoder.updateFence(fence_, WMTRenderStageFragment);
+             encoder.endEncoding();
+           }
+@@ -772,6 +809,9 @@ public:
+           const bool simple = lead && !visibility_buffer && !data->leading.blocked && data->has_draws && data->outputs_only &&
+                               !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop;
+           bool empty = simple && data->vertex_empty;
++          const char *why = visibility_buffer || data->use_visibility_result ? "query" : data->leading.blocked ? "edge" :
++                            !simple ? "shader" : !frozen ? "order" :
++                            data->vertex_access.complete ? "texture" : "inputs";
+           auto check = [&](const RenderEncoderData *stream) {
+             return stream->vertex_buffers || (track && stream->vertex_access.independent(written));
+           };
+@@ -819,8 +859,16 @@ public:
+             }
+           } else {
+             encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
++            if (explain)
++              Logger::info(str::format("LABWAIT n=", presents_ + 1, " size=", first->render_target_width, "x",
++                                       first->render_target_height, " colors=", unsigned(first->render_target_count),
++                                       " depth=", unsigned(bool(first->depth.attachment)), " why=", why, " after=", ended,
++                                       " buffers=", handed.buffers, " textures=", handed.textures,
++                                       " unordered=", handed.unordered, " aliases=", handed.aliases));
+           }
++          if (explain) handed = {};
+           keep &= !data->trailing.blocked;
++          if (!keep) ended = data->trailing.blocked ? "draw-edge" : "draw";
+           if (track && keep && !frozen) written = {};
+           // Two references to the same list can have identical stream pointers.
+           for (auto *stream = first;;) {
+@@ -924,6 +972,7 @@ public:
+           break;
+         }
+         }
++        if (explain) handed.add(current->handed);
+         current = current->next;
+       }
+       if (visibility_buffer)
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b33188c..d7f5842 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -68,6 +68,7 @@ public:
+     uint64_t reset, close, pipeline;
+     uint32_t closer, maker;
+   } stall = {};
++  Handoffs handed; // before the first encoder
+ };
+ 
+ class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {

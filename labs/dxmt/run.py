@@ -32,6 +32,20 @@ CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cach
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
 LEAD_CASES = ("lead", "lead-tiles", *PLACED_CASES, *TEXTURE_CASES)
+# Clears between draws: the settings that vary. All three cases draw the same images.
+CLEAR_CASES = {
+    "clear-lead": dict(DXMT_LAB_CLEAR_LEAD="1", DXMT_LAB_HEAP_LEAD="1", DXMT_LAB_TEXTURE_LEAD="1"),
+    "clear-lead-plain": dict(DXMT_LAB_CLEAR_LEAD="1"),
+    "clear-lead-off": dict(DXMT_LAB_HEAP_LEAD="1", DXMT_LAB_TEXTURE_LEAD="1"),
+}
+# Clears that keep the chain open, and early vertex stages behind them that read a buffer or a texture.
+CLEAR_COUNTS = {
+    "buffer": (8, 8, 0), "texture": (8, 0, 8), "twice": (24, 8, 0), "color": (8, 0, 0), "color-twice": (24, 0, 0),
+    "drawn": (8, 0, 0), "mip": (8, 0, 0), "slice": (8, 0, 0), "depth": (8, 0, 0), "placed": (8, 8, 0), "placed-color": (8, 0, 0),
+    "covered": (4, 4, 0), "rebind": (8, 0, 4), "uav-barrier": (0, 0, 0), "alias-barrier": (0, 0, 0), "split-barrier": (0, 0, 0),
+    "compute-before": (8, 8, 0), "compute-after": (8, 0, 0), "copy-after": (8, 0, 0), "rect": (0, 0, 0), "lists": (8, 8, 0),
+    "lists-color": (8, 0, 0), "reseal": (8, 0, 8), "submissions": (0, 0, 0), "query": (0, 0, 0), "fold": (0, 8, 0),
+}
 # Target macro, tile policy, pixels per image, number of eligible passes.
 FILTERS = {
     "filters": (1, "1", 188 * 106, 18),
@@ -45,7 +59,7 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *CLEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -60,6 +74,7 @@ SOURCES = {
     **{name: "filter-dxil.cpp" for name in ("compute", "dxil", "switch")},
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
+    **{name: "clear-lead.cpp" for name in CLEAR_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp",
     "dss": "dss.cpp",
@@ -179,7 +194,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *CLEAR_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -560,6 +575,29 @@ def run_bindings(case, work, identity, env, exe, report):
     return " ".join(output)
 
 
+def evaluate_clears(case, text, log):
+    expected = f"PASS clear-lead modes={len(CLEAR_COUNTS)} checked=6813696 failures=0"
+    require(text.splitlines().count(expected) == 1, f"Missing clear verdict in {log}")
+    # Each mode has its own queue. It reports its counts when the mode ends.
+    parts = re.split(r"(?m)^end mode=(\S+)\r?$", text)
+    require(parts[1::2] == list(CLEAR_COUNTS), f"Unexpected clear modes in {log}")
+    settings, chain = CLEAR_CASES[case], "DXMT_LAB_CLEAR_LEAD" in CLEAR_CASES[case]
+    placed = textures = "DXMT_LAB_HEAP_LEAD" in settings
+    for mode, part in zip(parts[1::2], parts[2::2]):
+        # Four frames, then the same four again. One mode submits the three parts of a frame separately.
+        batches = (["execute"] * (12 if mode == "submissions" else 4) + ["signal"]) * 2
+        rows = re.findall(r"LABGPU (\d+) (\w+) (?:\d+ ){6}(\d+)", part)
+        require(rows == [(str(n + 1), kind, "0") for n, kind in enumerate(batches)] and
+                re.findall(r"LABEND (\d+) (\d+)", part) == [(str(len(rows)),) * 2], f"Failed or missing submission in {mode} in {log}")
+        kept, buffers, reads = CLEAR_COUNTS[mode]
+        if mode != "fold" and (not chain or (not placed and mode in ("placed", "placed-color", "covered"))):
+            kept = buffers = reads = 0
+        found = [re.findall(f"{name} (?:\\d+ )?(\\d+)", part) for name in ("LABCLEARS", "LABLEAD", "LABTEXTURES")]
+        require(found == [[str(kept)] if chain else [], [str(buffers)], [str(reads)] if textures else []],
+                f"Unexpected early vertex stages in {mode} in {log}: {found}")
+    return expected
+
+
 def evaluate(case, log, report):
     text = log.read_text(errors="replace")
     require(not re.search(r"\b(FAIL|INCONCLUSIVE)\b", text), f"Failed verdict in {log}")
@@ -580,6 +618,8 @@ def evaluate(case, log, report):
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete view probe in {log}")
         return expected
+    if case in CLEAR_CASES:
+        return evaluate_clears(case, text, log)
     if case == "color-copy":
         expected = "PASS color-copy formats=9 pixels=589824 casts=3 cast_pixels=196608"
         require(text.splitlines().count(expected) == 1, f"Missing color-copy verdict in {log}")
@@ -1209,6 +1249,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
             if case == "color-copy":
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
+            if case in CLEAR_CASES:
+                probe_env = dict(env, DXMT_LAB_LEAD="1", **CLEAR_CASES[case])
             if case in LEAD_CASES:
                 probe_env = dict(env, DXMT_LAB_LEAD="1")
                 if case in ("lead-tiles", "lead-texture-tiles"):

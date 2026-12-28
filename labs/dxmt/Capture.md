@@ -135,8 +135,10 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. The layout is fixed when the game creates a target, so it cannot change within a launch. Compare separate launches. |
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
+| `clear-lead` | Experiment, patch 64. Vertex work can also start early behind a [clear](README.md#geometry-behind-a-clear). Writes `LABWAIT` lines to `Game.log` that explain the remaining waits. |
+| `clear-lead-abba` | The same in blocks of 240 frames: off, on, on, off. It cannot be combined with `lead-abba` or `clear-lead`. |
 
-This branch has patch 56 but not 53 and 57. For those, use a build that has them and the recorder.
+Not every branch has all experiments. Use a build that has the patch and the recorder.
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 
@@ -157,7 +159,9 @@ Record with `--option lead-abba` and stand still in one place for at least a min
 python3 -IB labs/dxmt/abba.py ~/PoE2Session/Logs/Passes-NAME.bin --range 42:98
 ```
 
-It prints the GPU time and the time between displayed frames for both settings, and the change with a 95 % interval. It leaves out the first 60 frames after each switch. Each comparison uses two neighbouring blocks, and the interval comes from how much those pairs differ. The reader finds the blocks by the frame count and checks them against the recorded passes. It refuses a file in which early vertex work never changed.
+For a recording with `clear-lead-abba`, add `--option clear-lead-abba`.
+
+It prints the GPU time and the time between displayed frames for both settings, and the change with a 95 % interval. Median, mean, p95 and p99 are taken within each block. A block has 180 usable frames, so p99 is its second slowest frame and needs many pairs. It leaves out the first 60 frames after each switch. Each comparison uses two neighbouring blocks, and the interval comes from how much those pairs differ. The reader finds the blocks by the frame count and checks them against the recorded passes. It refuses a file in which the switch never showed.
 
 We tried it on six launches without the option, all in one quiet scene, by comparing blocks that did not differ. 96 to 100 % of the intervals contained zero. Other scenes can vary more. The checks are in `python3 -IB labs/dxmt/AbbaCheck.py`.
 

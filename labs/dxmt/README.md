@@ -270,6 +270,24 @@ This applies to DXIL pixel shaders reading structured SRVs in descriptor tables.
 
 On one M5 Pro, a synthetic 3016 × 1702 material with 33 texture samples took 5.90 ms with the original translation and 4.87 ms with the new one. All 30,799,392 output comparisons across both targets and three discard masks matched. A second shader with a dynamic loop showed no consistent gain. These numbers measure offscreen GPU work only. See [the probe instructions](RUN.md) for the D3D12 checks.
 
+## Geometry behind a clear
+
+Vertex overlap used to stop at every clear that the driver could not merge into a draw. The next pass then waited for all earlier pixels before it started its vertices, even if it only read buffers. [Patch 64](patches/64-clear-lead.patch) lets the overlap continue. Set `DXMT_LAB_CLEAR_LEAD=1` together with `DXMT_LAB_LEAD=1`, or `abba` to alternate off, on, on, off in blocks of 240 presents. The default is off.
+
+A clear reads nothing and writes one texture, so it now follows the rules of a draw with the same target. The texture joins the list that later vertex shaders are checked against. A vertex shader that reads it still waits. Pixels keep waiting for all earlier pixel work, so the shown picture is as old as before.
+
+An aliasing, UAV or split barrier at the start of a command list begins a new overlap at the clear behind it. Later vertices then wait for everything in front of that barrier. These cases keep the old wait:
+
+- a clear followed by an aliasing, UAV or split barrier
+- a clear of a placed texture whose memory a buffer has ever touched, or any placed texture without `DXMT_LAB_HEAP_LEAD`
+- a clear at the start of a command buffer, or inside a visibility query
+- a compute pass, copy or resolve after the clear
+- a clear with rectangles
+
+More vertex work can be ready before its pixels start, so the GPU keeps more vertex output in memory in the meantime.
+
+`DXMT_LAB_LEAD_LOG=1` explains the waits that remain. Once per 240 presents, a `LABWAIT` line names each pass whose vertices waited for everything, the reason, and what ended the overlap before it. It also counts the barriers since the last draw that could hand a result to a vertex shader. [Run the checks](RUN.md#clears-between-draws) or [compare both settings in one launch](Capture.md#compare-on-and-off-within-one-launch).
+
 ## Texture-aware vertex scheduling in 0.13.0
 
 On a direct queue with `DXMT_LAB_LEAD=1`, set `DXMT_LAB_TEXTURE_LEAD=1` to let a vertex shader read independent textures while earlier draws finish shading pixels. Set it to `abba` to alternate off, on, on, off in blocks of 240 presents. The default is off. Pixels still wait for every earlier attachment write.

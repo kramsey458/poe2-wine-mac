@@ -87,10 +87,11 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56.
+# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56, clear-lead needs patch 64.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
+LEADS, CLEARS, CLEAR_BLOCKS = "lead-abba", "clear-lead", "clear-lead-abba"
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -100,10 +101,12 @@ OPTIONS = {
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
-    "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
+    LEADS: dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other LEAD settings follow it.
+    CLEARS: dict(DXMT_LAB_CLEAR_LEAD="1", DXMT_LAB_LEAD_LOG="1"),
+    CLEAR_BLOCKS: dict(DXMT_LAB_CLEAR_LEAD="abba", DXMT_LAB_LEAD_LOG="1"),
 }
-# With both reads on, patch 57 replaces patch 53, and the recording would claim both.
-APART = ((VERIFY, REUSE), (RECORDS, NEAR))
+# With both reads on, patch 57 replaces patch 53, and the recording would claim both. Two switches would change in the same blocks.
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), (CLEARS, CLEAR_BLOCKS), (LEADS, CLEAR_BLOCKS))
 
 
 def require(ok, message):

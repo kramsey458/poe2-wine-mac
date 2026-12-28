@@ -733,7 +733,8 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
+                              ("clear-lead", "CLEAR_LEAD"), ("clear-lead-abba", "CLEAR_LEAD")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -750,7 +751,7 @@ class Record(Case):
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
         for mode, other, reads, setting, off in (("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO"),
                                                  ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS")):
-            left_out = {"stage-store-" + other, reads}
+            left_out = {"stage-store-" + other, reads, "clear-lead-abba"}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD")], ["1", None, "1", "1", "abba"])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
@@ -772,7 +773,20 @@ class Record(Case):
         self.assertEqual((lead(), logged()), (["abba", "1", "1"], ["DXMT_LAB_LEAD=abba"]))
         self.run_tool("record", "none")
         self.assertEqual((lead(), logged()), (["1", "1", "1"], ["DXMT_LAB_LEAD=1"]))
-        self.assertFalse([p for p in session.APART if "lead-abba" in p])
+
+    def test_clear_lead_switches_alone(self):
+        found = lambda: [self.env.get("DXMT_LAB_" + x) for x in ("LEAD", "CLEAR_LEAD", "LEAD_LOG")]
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, session.OPTIONS["clear-lead"]) for k in d if k.startswith("DXMT_")])
+        self.prepare()
+        self.run_tool("record", "blocks", "--option", "clear-lead-abba")
+        self.assertEqual(found(), ["1", "abba", "1"])
+        self.run_tool("record", "on", "--option", "clear-lead")
+        self.assertEqual(found(), ["1", "1", "1"])
+        self.run_tool("record", "none")
+        self.assertEqual(found(), ["1", None, None])
+        for other in ("lead-abba", "clear-lead"):
+            self.refused("not both", "record", "blocks", "--option", "clear-lead-abba", "--option", other)
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
