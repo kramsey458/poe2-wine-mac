@@ -143,12 +143,13 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `stalls` | Logs what each long gap waited for, in a second file next to the recording. |
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
-| `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. |
+| `read-log` | Writes a line to the log for each converted shader whose reads changed. Use it in a warm-up only. [How to read it](#compare-structured-buffer-reads) |
+| `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. The layout is fixed when the game creates a target, so it cannot change within a launch. Compare separate launches. It takes slightly more memory, and much more for a target that receives raw data from a buffer. |
+| `color-log` | Counts how often each kind of color target is attached, and the raw copies of packed ones. With `packed-color`, `record` and `report` print those copies. It writes a line to the log every 60 frames, so use it in both launches of a comparison or in neither. |
+| `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
 | `effect-tiles` | Experiment, patch 68. Smaller GPU tiles for passes made of blended effects. [What it does](README.md#effects-in-many-layers) |
 | `effect-tiles-abba` | The same, switched on and off every 240 frames, so that one launch compares both. It cannot be combined with `effect-tiles`. |
-
-Patches 53, 56 and 57 are not part of this branch. Use a build that has them and the recorder.
 
 If a check ever finds a wrong shader, that renderer build converts everything as usual from then on. `record` and `report` warn about it.
 
@@ -189,5 +190,17 @@ python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 
 ```
 
 This pairs neighbouring blocks of 240 frames, which see nearly the same scene. It prints the change of the passes that can get small tiles, of all other passes and of the whole frame, each with its uncertainty. It needs at least 45 seconds with effects.
+
+## Compare on and off within one launch
+
+Record with `--option lead-abba` and stand still in one place for at least a minute. Then give the seconds in which you stood still:
+
+```sh
+python3 -IB labs/dxmt/abba.py ~/PoE2Session/Logs/Passes-NAME.bin --range 42:98
+```
+
+It prints the GPU time and the time between displayed frames for both settings, and the change with a 95 % interval. It leaves out the first 60 frames after each switch. Each comparison uses two neighbouring blocks, and the interval comes from how much those pairs differ. The reader finds the blocks by the frame count and checks them against the recorded passes. It refuses a file in which early vertex work never changed.
+
+We tried it on six launches without the option, all in one quiet scene, by comparing blocks that did not differ. 96 to 100 % of the intervals contained zero. Other scenes can vary more. The checks are in `python3 -IB labs/dxmt/AbbaCheck.py`.
 
 [The recorder's rules, measured cost and limits](RUN.md#pass-recorder) are in the lab notes. With a lab profile from the [Finder menu](Desk.md), `./DXMT.command capture` records one launch of that profile instead.

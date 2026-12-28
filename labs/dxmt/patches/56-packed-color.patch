@@ -1,0 +1,646 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -243,6 +243,8 @@ struct RenderEncoderData : EncoderData {
+   void recordOutputs(TextureWrites &writes) const {
+     for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i]);
+   }
++  std::array<uint32_t, 5> color_count{};
++  std::array<uint64_t, 5> color_pixels{};
+   TileEdges leading, trailing;
+   bool has_draws = false, outputs_only = true, placed = false;
+   bool textureOnly(bool check_heaps, bool check_pages = false) const {
+@@ -290,6 +292,9 @@ struct RenderEncoderData : EncoderData {
+ };
+ 
+ struct BlitEncoderData : EncoderData {
++  // Such an encoder holds one texture copy. The queue picks its final form,
++  // since only submission order tells whether a payload has to be kept.
++  std::shared_ptr<PackedColor> packed_source, packed_target;
+   wmtcmd_blit_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+ 
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -697,6 +697,12 @@ public:
+       unsigned effective_rtvs = 0;
+       auto include = [&](const Target &t) {
+         if (TileEdges::track()) render->rememberTarget(t.view->allocation);
++        if (PackedColor::counted() && t.view->allocation) {
++          if (const unsigned kind = t.view->allocation->descriptor->color_kind) {
++            ++render->color_count[kind - 1];
++            render->color_pixels[kind - 1] += uint64_t(t.width) * t.height;
++          }
++        }
+         ++effective_rtvs;
+         render_target_width = std::min(render_target_width, t.width);
+         render_target_height = std::min(render_target_height, t.height);
+@@ -1164,6 +1170,28 @@ public:
+     }
+     if (list_current_encoder_type_ != EncoderType::Blit) {
+       StartCommandListPass<BlitEncoderData>();
++    } else if (auto *blit = static_cast<BlitEncoderData *>(allocator_->encoder_current);
++               blit->packed_source || blit->packed_target) {
++      StartCommandListPass<BlitEncoderData>();
++    }
++    return true;
++  }
++
++  bool
++  PreTextureCopy(ID3D12Resource *pDst, ID3D12Resource *pSrc) {
++    const auto find = [](ID3D12Resource *res) {
++      auto &texture = static_cast<MTLD3D12Resource *>(res)->texture;
++      return texture ? texture->packed : std::shared_ptr<PackedColor>();
++    };
++    auto from = find(pSrc), to = find(pDst);
++    if ((from || to) && list_current_encoder_type_ == EncoderType::Blit)
++      EndCommandListPass();
++    if (!PreBlit())
++      return false;
++    if (from || to) {
++      auto *blit = static_cast<BlitEncoderData *>(allocator_->encoder_current);
++      blit->packed_source = std::move(from);
++      blit->packed_target = std::move(to);
+     }
+     return true;
+   }
+@@ -1195,7 +1223,7 @@ public:
+     StallScope scope(WMT_STALL_API_RECORD);
+     if (!pDst || !pSrc)
+       return;
+-    if (!PreBlit())
++    if (!PreTextureCopy(pDst->pResource, pSrc->pResource))
+       return;
+ 
+     auto src_desc = pSrc->pResource->GetDesc();
+@@ -1402,7 +1430,7 @@ public:
+     if (DstDesc.Dimension != SrcDesc.Dimension)
+       return;
+ 
+-    if (!PreBlit())
++    if (!PreTextureCopy(pDstResource, pSrcResource))
+       return;
+ 
+     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+@@ -1929,6 +1957,31 @@ public:
+     EndCommandListPass();
+   };
+ 
++  // A packed target has no integer view. Every pattern except a NaN payload is
++  // an exact float, so only that one also needs the viewable copy.
++  bool
++  ClearPackedColor(
++      const UAVTextureCPUStorage &target, const std::array<uint32_t, 4> &color, UINT RectCount, const D3D12_RECT *pRects
++  ) {
++    if (!target.texture->packed) return false;
++    const auto fill = [&](const auto &value, Texture *texture, TextureViewKey view) {
++      auto &clear = allocator_->clear_uav_;
++      clear.begin(value, texture, view);
++      const D3D12_RECT whole = {0, 0, LONG(texture->width()), LONG(texture->height())};
++      for (UINT i = 0; i < std::max(RectCount, 1u); ++i) {
++        const auto &r = RectCount ? pRects[i] : whole;
++        if (r.right > r.left && r.bottom > r.top)
++          clear.clear(r.left, r.top, r.right - r.left, r.bottom - r.top);
++      }
++      clear.end();
++    };
++    const uint32_t word = PackedColor::Encode(color);
++    Texture *exact = PackedColor::HasNaN(word) ? target.texture->packed->require() : nullptr;
++    fill(PackedColor::Decode(word), target.texture, target.view);
++    if (exact) fill(color, exact, exact->fullView);
++    return true;
++  }
++
+   void STDMETHODCALLTYPE
+   ClearUnorderedAccessViewUint(
+       D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle, D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle, ID3D12Resource *pResource,
+@@ -1940,6 +1993,9 @@ public:
+     auto color = std::array<uint32_t, 4>({Values[0], Values[1], Values[2], Values[3]});
+     D3D12_RECT full_rect;
+     EndCommandListPass();
++    if (type == ShaderVisibleDescriptorType::UAVTexture &&
++        ClearPackedColor(Descriptor.UAVTexture, color, RectCount, pRects))
++      return;
+     switch (type) {
+     case ShaderVisibleDescriptorType::UAVBuffer: {
+       allocator_->clear_uav_.begin(color, Descriptor.UAVBuffer.buffer);
+@@ -2043,6 +2099,7 @@ public:
+ 
+   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
+     if (auto *hints = HintCounts::active()) hints->discards.fetch_add(1, std::memory_order_relaxed);
++    if (PackedColor::counted()) device_->discards.fetch_add(1, std::memory_order_relaxed);
+     // do nothing for now
+   };
+ 
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -145,6 +145,25 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
++  // Submission lock only.
++  struct ColorCost {
++    std::array<uint64_t, 5> count{}, pixels{};
++    unsigned frames = 0;
++  } color_cost_;
++  uint64_t packed_copies_ = 0, packed_exact_ = 0;
++
++  void
++  ReportColor() {
++    const auto &c = color_cost_;
++    Logger::info(str::format(
++        "LABCOLOR ", c.frames, " native ", c.count[0], " ", c.pixels[0], " placed ", c.count[1], " ", c.pixels[1],
++        " typeless ", c.count[2], " ", c.pixels[2], " castable ", c.count[3], " ", c.pixels[3], " other ", c.count[4],
++        " ", c.pixels[4], " copies ", packed_copies_, " exact ", packed_exact_, " casts ",
++        device_->integer_casts.load(), " discards ", device_->discards.load(), " ahead ",
++        unsigned(device_->waits_ahead.load())));
++    color_cost_ = {};
++  }
++
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+   std::atomic_uint64_t completed_seq_ = 0;
+   std::atomic_uint64_t inflight_cmdbuf_stop_ = 0;
+@@ -475,6 +494,103 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     }
+   };
+ 
++  // Returns false when the recorded copy is already exact. Every copy that runs
++  // earlier on the GPU has been encoded by now, unless some queue waits ahead.
++  bool
++  EncodePackedCopy(WMT::CommandBuffer cmdbuf, Timing &stats, const BlitEncoderData &data) {
++    auto next = data.cmd_head.next;
++    const auto *cmd = (const wmtcmd_base *)next.get();
++    if (!cmd) return false;
++    const bool ahead = device_->waits_ahead.load(std::memory_order_acquire);
++    auto *source = data.packed_source.get(), *target = data.packed_target.get();
++    Texture *from = !source ? nullptr : ahead ? source->require() : source->exact();
++    // Any other source, including a buffer, may hold an arbitrary payload.
++    Texture *to = !target ? nullptr : !source || from ? target->require() : ahead ? target->require() : target->exact();
++    ++packed_copies_;
++    if (!from && !to) return false;
++    ++packed_exact_;
++
++    if (from) {
++      obj_handle_t native = 0;
++      switch (cmd->type) {
++      case WMTBlitCommandCopyFromTextureToBufferWithBlitOption:
++        native = ((const wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)cmd)->src;
++        break;
++      case WMTBlitCommandCopyFromTextureToTexture:
++        native = ((const wmtcmd_blit_copy_from_texture_to_texture *)cmd)->src;
++        break;
++      default:
++        native = ((const wmtcmd_blit_copy_texture *)cmd)->src;
++        break;
++      }
++      wmtcmd_compute_setpso setpso{};
++      setpso.type = WMTComputeCommandSetPSO;
++      setpso.pso = device_->packed_words;
++      setpso.threadgroup_size = {32, 8, 1};
++      wmtcmd_compute_settexture textures[2]{};
++      textures[0].type = textures[1].type = WMTComputeCommandSetTexture;
++      textures[0].texture = native;
++      textures[1].texture = source->words();
++      textures[1].index = 1;
++      wmtcmd_compute_dispatch dispatch{};
++      dispatch.type = WMTComputeCommandDispatchThreads;
++      dispatch.size = {from->width(), from->height(), 1};
++      setpso.next.set(&textures[0]);
++      textures[0].next.set(&textures[1]);
++      textures[1].next.set(&dispatch);
++      dispatch.next.set(nullptr);
++      if (timing_) ++stats.compute;
++      auto encoder = cmdbuf.computeCommandEncoder(false);
++      encoder.waitForFence(fence_);
++      encoder.encodeCommands((const wmtcmd_compute_nop *)&setpso);
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++    }
++
++    // One API copy can record two commands. A depth plane goes through a buffer.
++    const auto replay = [&](WMT::BlitCommandEncoder encoder, Texture *src, Texture *dst) {
++      for (auto next = data.cmd_head.next; const auto *cmd = (const wmtcmd_base *)next.get(); next = cmd->next) {
++        const auto encode = [&](auto body, auto patch) {
++          patch(body);
++          body.next.set(nullptr);
++          encoder.encodeCommands((const wmtcmd_blit_nop *)&body);
++        };
++        const auto both = [&](auto &body) {
++          if (src) body.src = src->current()->texture();
++          if (dst) body.dst = dst->current()->texture();
++        };
++        switch (cmd->type) {
++        case WMTBlitCommandCopyFromBufferToTextureWithBlitOption:
++          encode(*(const wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)cmd, [&](auto &body) {
++            if (dst) body.dst = dst->current()->texture();
++          });
++          break;
++        case WMTBlitCommandCopyFromTextureToBufferWithBlitOption:
++          encode(*(const wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)cmd, [&](auto &body) {
++            if (src) body.src = src->current()->texture();
++          });
++          break;
++        case WMTBlitCommandCopyFromTextureToTexture:
++          encode(*(const wmtcmd_blit_copy_from_texture_to_texture *)cmd, both);
++          break;
++        default:
++          encode(*(const wmtcmd_blit_copy_texture *)cmd, both);
++          break;
++        }
++      }
++    };
++    if (timing_) ++stats.blit;
++    auto encoder = cmdbuf.blitCommandEncoder();
++    encoder.waitForFence(fence_);
++    // Metal gets the destination right except for payloads, which only the
++    // viewable copy needs to hold. Any other destination takes them directly.
++    replay(encoder, target ? nullptr : from, nullptr);
++    if (to) replay(encoder, from, to);
++    encoder.updateFence(fence_);
++    encoder.endEncoding();
++    return true;
++  }
++
+   CommittingScope
+   StartCommitting() {
+     return CommittingScope(this);
+@@ -510,6 +626,10 @@ public:
+         Logger::info(str::format("LABPARALLEL ", parallel));
+       if (TileEdges::enabled())
+         Logger::info(str::format("LABTILES ", joined));
++      if (PackedColor::enabled())
++        Logger::info(str::format("LABPACKED ", packed_copies_, " ", packed_exact_, " ",
++                                 unsigned(device_->waits_ahead.load())));
++      if (PackedColor::counted()) ReportColor();
+       if (distribute_)
+         Logger::info(str::format("LABGRID ", distributed));
+       if (TrackVertexTextures())
+@@ -700,6 +820,12 @@ public:
+         case EncoderType::Render: {
+           auto data = static_cast<RenderEncoderData *>(current);
+           if (frames_) scope.inflight.stats.repeated += data->repeated_bindings;
++          if (PackedColor::counted()) {
++            for (unsigned k = 0; k < color_cost_.count.size(); ++k) {
++              color_cost_.count[k] += data->color_count[k];
++              color_cost_.pixels[k] += data->color_pixels[k];
++            }
++          }
+           WMTRenderPassInfo render_pass_info;
+           WMT::InitializeRenderPassInfo(render_pass_info);
+           {
+@@ -844,6 +970,8 @@ public:
+         }
+         case EncoderType::Blit: {
+           auto data = static_cast<BlitEncoderData *>(current);
++          if ((data->packed_source || data->packed_target) && EncodePackedCopy(cmdbuf, scope.inflight.stats, *data))
++            break;
+           if (timing_) ++scope.inflight.stats.blit;
+           auto encoder = cmdbuf.blitCommandEncoder();
+           encoder.waitForFence(fence_);
+@@ -943,6 +1071,7 @@ public:
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "signal";
+     auto &cmdbuf = scope.inflight.cmdbuf;
++    static_cast<MTLD3D12Fence *>(pFence)->promised.store(Value, std::memory_order_release);
+     static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
+     return S_OK;
+   };
+@@ -953,6 +1082,9 @@ public:
+     auto scope = StartCommitting();
+     scope.inflight.stats.kind = "wait";
+     auto &cmdbuf = scope.inflight.cmdbuf;
++    if (PackedColor::enabled() &&
++        static_cast<MTLD3D12Fence *>(pFence)->promised.load(std::memory_order_acquire) < Value)
++      device_->waits_ahead.store(true, std::memory_order_release);
+     static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
+     return S_OK;
+   };
+@@ -1010,6 +1142,7 @@ public:
+       scope.inflight.stats.texture_lead = lead_textures();
+     }
+     ++presents_;
++    if (PackedColor::counted() && ++color_cost_.frames == 60) ReportColor();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -247,6 +247,8 @@ public:
+     }
+ 
+     mesh_icb_supported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
++    if (PackedColor::enabled())
++      packed_words = PackedColor::NewPipeline(GetMTLDevice());
+ 
+     return S_OK;
+   };
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -31,8 +31,12 @@
+ #include "dxmt_command.hpp"
+ #include "dxmt_command_clear.hpp"
+ #include "dxmt_fence.hpp"
++#include <array>
+ #include <atomic>
++#include <bit>
++#include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
++#include "util_env.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "dxmt_texture.hpp"
+ #include "log/log.hpp"
+@@ -146,6 +150,8 @@ public:
+ class MTLD3D12Fence : public ID3D12Fence1 {
+ public:
+   Rc<Fence> fence;
++  // The last value that some queue or thread has already been told to signal.
++  std::atomic<uint64_t> promised{0};
+ };
+ 
+ class MTLD3D12RootSignature : public ID3D12RootSignature {
+@@ -288,6 +294,13 @@ public:
+     std::atomic<uint64_t> calls{0}, eligible{0}, placed{0}, heap_count{0}, bytes{0};
+   } mip_stats;
+ 
++  // Set for good once a queue has waited for a signal that nobody had issued
++  // yet. From then on, work submitted later may run earlier on the GPU.
++  std::atomic_bool waits_ahead{false};
++  // Written only before the device is published. Without it, no target is packed.
++  WMT::Reference<WMT::ComputePipelineState> packed_words;
++  std::atomic<uint64_t> integer_casts{0}, discards{0};
++
+   EventListener event_listener;
+ 
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+@@ -304,6 +317,66 @@ public:
+ #endif
+ };
+ 
++// An R11G11B10_FLOAT target without PixelFormatView can stay compressed on the
++// GPU. Drawing, sampling and UAV access give the same bits. Only a raw copy
++// differs, and only in the payload of a NaN, because Metal rewrites it.
++//
++// So keep a second, viewable copy of the raw words, but only once some copy
++// could bring in such a payload. Every raw write then goes to both. Before a
++// raw read, a word whose channels all match the target (any two NaNs match)
++// keeps its payload and every other word is replaced. A shader may have written
++// the matching NaN since, but D3D12 leaves the payload of such a NaN undefined.
++struct PackedColor {
++  static bool enabled() {
++    static const bool on = env::getEnvVar("DXMT_LAB_PACKED_COLOR") == "1";
++    return on;
++  }
++  static bool counted() {
++    static const bool on = env::getEnvVar("DXMT_LAB_COLOR_LOG") == "1";
++    return on;
++  }
++  static constexpr uint32_t Encode(const std::array<uint32_t, 4> &v) {
++    return (v[0] & 0x7ff) | (v[1] & 0x7ff) << 11 | (v[2] & 0x3ff) << 22;
++  }
++  // Exact, including subnormal values and infinity.
++  static std::array<float, 4> Decode(uint32_t word) {
++    const auto channel = [](uint32_t bits, unsigned mantissa) {
++      const uint32_t e = bits >> mantissa, m = bits & ((1u << mantissa) - 1);
++      if (e == 31) return std::bit_cast<float>(0x7f800000u | m << (23 - mantissa));
++      const float one = float(1u << mantissa);
++      return e ? std::bit_cast<float>((e + 112) << 23) * (1 + float(m) / one) : float(m) / one / 16384;
++    };
++    return {channel(word & 0x7ff, 6), channel(word >> 11 & 0x7ff, 6), channel(word >> 22, 5), 1};
++  }
++  static constexpr bool HasNaN(uint32_t word) {
++    return (word & 0x7ff) > 0x7c0 || (word >> 11 & 0x7ff) > 0x7c0 || word >> 22 > 0x3e0;
++  }
++
++  PackedColor(MTLD3D12Device *device, const WMTTextureInfo &info) : device_(device), info_(info) {}
++  PackedColor(const PackedColor &) = delete;
++  PackedColor &operator=(const PackedColor &) = delete;
++  ~PackedColor();
++
++  // Compiling can take many milliseconds, so never do it for a submission.
++  static WMT::Reference<WMT::ComputePipelineState> NewPipeline(WMT::Device device);
++
++  // Null while the target cannot hold a payload that Metal would change.
++  Texture *exact() const { return ready_.load(std::memory_order_acquire); }
++  Texture *require();
++  WMT::Texture words() const { return words_; }
++
++private:
++  Com<MTLD3D12Device> device_;
++  const WMTTextureInfo info_;
++  dxmt::mutex mutex_;
++  Rc<Texture> storage_;
++  WMT::Texture words_{};
++  std::atomic<Texture *> ready_{nullptr};
++};
++
++// Why a color target does or does not keep the viewable layout.
++enum class ColorKind : uint8_t { None, Native, Placed, Typeless, Castable, Other };
++
+ HRESULT
+ CreateD3D12Device(IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL MinimumFeatueLevel, REFIID riid, void **ppDevice);
+ 
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -35,6 +35,7 @@ public:
+   Initialize(UINT64 InitialValue) {
+     fence = new Fence(device_->GetMTLDevice());
+     fence->signal(InitialValue);
++    promised.store(InitialValue, std::memory_order_release);
+     return S_OK;
+   }
+ 
+@@ -85,6 +86,7 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   Signal(UINT64 Value) {
+     StallScope stall(WMT_STALL_API_FENCE);
++    promised.store(Value, std::memory_order_release);
+     fence->signal(Value);
+     return S_OK;
+   }
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -172,6 +172,70 @@ EncodeComponentMapping(UINT Shader4ComponentMapping, WMTPixelFormat Format) {
+   return WMTPixelFormat(ENCODE_FORMAT_SWIZZLE(Format, Map[MappingR], Map[MappingG], Map[MappingB], Map[MappingA]));
+ }
+ 
++WMT::Reference<WMT::ComputePipelineState>
++PackedColor::NewPipeline(WMT::Device device) {
++  static constexpr char source[] = R"(
++#include <metal_stdlib>
++using namespace metal;
++// Work on integers throughout. Fast math may assume there are no NaNs.
++static uint pack(float value, uint mantissa) {
++  uint bits = as_type<uint>(value), e = bits >> 23 & 255, m = bits & 0x7fffff;
++  if (e == 255) return (m ? 63 : 62) << (mantissa - 1);
++  if (e >= 113) return (e - 112) << mantissa | m >> (23 - mantissa);
++  return e < 113 - mantissa ? 0 : (m | 0x800000) >> (23 - mantissa + 113 - e);
++}
++static uint plain(uint bits, uint mantissa) {
++  return bits > 31u << mantissa ? 63u << (mantissa - 1) : bits;
++}
++[[kernel]] void cs_packed_words(texture2d<float, access::read> target [[texture(0)]],
++                                texture2d<uint, access::read_write> words [[texture(1)]],
++                                uint2 pos [[thread_position_in_grid]]) {
++  float3 color = target.read(pos).rgb;
++  uint now = pack(color.r, 6) | pack(color.g, 6) << 11 | pack(color.b, 5) << 22;
++  uint old = words.read(pos).r;
++  uint kept = plain(old & 0x7ff, 6) | plain(old >> 11 & 0x7ff, 6) << 11 | plain(old >> 22, 5) << 22;
++  if (kept != now) words.write(uint4(now), pos);
++}
++)";
++  WMT::Reference<WMT::Error> err;
++  WMT::Reference<WMT::ComputePipelineState> pipeline;
++  if (auto library = device.newLibraryWithSource({source, sizeof(source) - 1}, err))
++    if (auto function = library.newFunction("cs_packed_words"))
++      pipeline = device.newComputePipelineState(function, err);
++  if (!pipeline)
++    ERR("Packed color targets keep the viewable layout: ", err ? err.description().getUTF8String() : "no pipeline");
++  return pipeline;
++}
++
++PackedColor::~PackedColor() {
++  if (storage_ && storage_->current())
++    device_->UnregisterResidency(storage_->current()->texture());
++}
++
++Texture *
++PackedColor::require() {
++  if (auto *made = exact()) return made;
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (auto *made = exact()) return made;
++  auto info = info_;
++  info.usage = WMTTextureUsagePixelFormatView | WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
++  Rc<Texture> storage = new Texture(info, device_->GetMTLDevice());
++  Flags<TextureAllocationFlag> flags = {};
++  flags.set(TextureAllocationFlag::GpuPrivate);
++  flags.set(TextureAllocationFlag::PublishViews);
++  storage->rename(storage->allocate(flags));
++  if (!storage->current() || !storage->current()->texture()) {
++    ERR("No memory to keep the raw words of a packed color target");
++    return nullptr;
++  }
++  const auto view = storage->checkViewUseFormat(storage->fullView, WMTPixelFormatR32Uint);
++  words_ = storage->view(view).texture;
++  device_->RegisterResidency(storage->current()->texture());
++  storage_ = std::move(storage);
++  ready_.store(storage_.ptr(), std::memory_order_release);
++  return storage_.ptr();
++}
++
+ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
+   D3D12_RESOURCE_DESC desc_;
+   D3D12_HEAP_PROPERTIES heap_props_;
+@@ -247,9 +311,24 @@ public:
+         break;
+       }
+     }
++    // A fully typed FLOAT resource cannot be cast to another format, with or
++    // without a UAV. Mirror just one subresource, so leave mips and arrays alone.
++    std::shared_ptr<PackedColor> packed;
++    if (device_->packed_words && !pHeap && pHeapProps->Type == D3D12_HEAP_TYPE_DEFAULT &&
++        HeapFlags == D3D12_HEAP_FLAG_NONE && desc_.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
++        desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.SampleDesc.Count == 1 &&
++        desc_.DepthOrArraySize == 1 && desc_.MipLevels == 1 && desc_.Format == DXGI_FORMAT_R11G11B10_FLOAT &&
++        texture_info.pixel_format == WMTPixelFormatRG11B10Float &&
++        (desc_.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
++      packed = std::make_shared<PackedColor>(device_, texture_info);
++      texture_info.usage = WMTTextureUsage(texture_info.usage & ~WMTTextureUsagePixelFormatView);
++    }
+     static const bool indexed_views = env::getEnvVar("DXMT_LAB_VIEW_INDEX") != "off";
+     static const bool eager_views = env::getEnvVar("DXMT_LAB_VIEWS") == "eager";
+     texture = new Texture(texture_info, device_->GetMTLDevice(), indexed_views, device_->view_stats.enabled);
++    texture->packed = std::move(packed);
++    if (PackedColor::counted() && (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
++      texture->color_kind = uint8_t(ClassifyColor(texture_info, pHeap));
+     Flags<TextureAllocationFlag> flags = {};
+     flags.set(eager_views ? TextureAllocationFlag::EagerViews : TextureAllocationFlag::PublishViews);
+     // A shader-read-only texture needs only the existing whole-allocation
+@@ -294,6 +373,39 @@ public:
+     return S_OK;
+   };
+ 
++  ColorKind
++  ClassifyColor(const WMTTextureInfo &info, bool placed) const {
++    if (!(info.usage & WMTTextureUsagePixelFormatView)) return ColorKind::Native;
++    if (placed) return ColorKind::Placed;
++    MTL_DXGI_FORMAT_DESC format;
++    if (FAILED(MTLQueryDXGIFormat(device_->GetMTLDevice(), desc_.Format, format))) return ColorKind::Other;
++    if (format.Flag & MTL_DXGI_FORMAT_TYPELESS) return ColorKind::Typeless;
++    switch (desc_.Format) {
++    case DXGI_FORMAT_R8_UNORM:
++    case DXGI_FORMAT_R8G8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++    case DXGI_FORMAT_R10G10B10A2_UNORM:
++    case DXGI_FORMAT_R16_UNORM:
++    case DXGI_FORMAT_R16G16_UNORM:
++    case DXGI_FORMAT_R16G16B16A16_UNORM:
++      return ColorKind::Castable;
++    default:
++      return ColorKind::Other;
++    }
++  }
++
++  // A packed target cannot be viewed in another format. D3D12 forbids the
++  // cast for FLOAT formats, so refuse it instead of reading undefined data.
++  bool
++  CanView(WMTPixelFormat format) {
++    if (texture->color_kind == uint8_t(ColorKind::Castable) && IsIntegerFormat(WMTPixelFormat(ORIGINAL_FORMAT(format))))
++      device_->integer_casts.fetch_add(1, std::memory_order_relaxed);
++    if (!texture->packed || ORIGINAL_FORMAT(format) == WMTPixelFormatRG11B10Float) return true;
++    ERR("Invalid cast of an R11G11B10_FLOAT target to pixel format ", unsigned(ORIGINAL_FORMAT(format)));
++    return false;
++  }
++
+   ~MTLD3D12Texture() {
+     if (device_->view_stats.enabled && texture && texture->current()) {
+       auto [keys, made] = texture->viewCounts();
+@@ -462,6 +574,9 @@ public:
+     if (FAILED(hr))
+       return hr;
+ 
++    if (!CanView(metal_format.PixelFormat))
++      return E_INVALIDARG;
++
+     view_descriptor.format = EncodeComponentMapping(ViewDesc.Shader4ComponentMapping, metal_format.PixelFormat);
+ 
+     if (texture->pixelFormat() == WMTPixelFormatDepth32Float || texture->pixelFormat() == WMTPixelFormatDepth16Unorm) {
+@@ -625,6 +740,9 @@ public:
+     if (FAILED(hr))
+       return hr;
+ 
++    if (!CanView(metal_format.PixelFormat))
++      return E_INVALIDARG;
++
+     view_descriptor.format = metal_format.PixelFormat;
+ 
+     switch (ViewDesc.ViewDimension) {
+@@ -712,6 +830,9 @@ public:
+     if (FAILED(hr))
+       return hr;
+ 
++    if (!CanView(metal_format.PixelFormat))
++      return E_INVALIDARG;
++
+     view_descriptor.format = metal_format.PixelFormat;
+ 
+     MTL_RENDER_TARGET_DESC RenderTargetDesc;
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -291,9 +291,17 @@ private:
+   std::variant<small_vector<TextureViewRef, 4>, Published> views_;
+ };
+ 
++struct PackedColor;
++
+ class Texture {
+ 
+ public:
++  // Set only for a packed float target created without PixelFormatView.
++  // Metal may then change a NaN payload in a blit. See d3d12_device.hpp.
++  std::shared_ptr<PackedColor> packed;
++  // Which rule decided the layout of a color target. Diagnostics only.
++  uint8_t color_kind = 0;
++
+   void incRef();
+   void decRef();
+ 

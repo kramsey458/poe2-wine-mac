@@ -118,6 +118,10 @@ using Kind = ShaderVisibleDescriptorType;
 using Words = std::array<uint64_t, 4>;
 using D3D12_CPU_DESCRIPTOR_HANDLE = std::pair<MTLD3D12DescriptorHeap *, UINT>;
 static auto GetShaderVisibleDescriptorHeap(int, D3D12_CPU_DESCRIPTOR_HANDLE h) { return h; }
+// Patch 61 times each recorded call. Nothing here reads the time.
+struct StallScope { explicit StallScope(int) {} ~StallScope() {} };
+constexpr int WMT_STALL_API_RECORD = 0;
+
 struct Clear {
     void *resource = nullptr;
     uint64_t key = 0;
@@ -137,6 +141,8 @@ struct List {
     int device_ = 0;
     Sink *allocator_;
     void EndCommandListPass() {}
+    // Only patch 56 calls this, for a layout that packed-color.cpp covers.
+    bool ClearPackedColor(const UAVTextureCPUStorage &, const std::array<uint32_t, 4> &, UINT, const D3D12_RECT *) { return false; }
 #include "clear.inc"
 };
 
