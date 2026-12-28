@@ -191,9 +191,6 @@ struct Expected {
         auto e = *this;
         if (dest.zero_address_ && (kind == Kind::Null || kind == Kind::SRVBuffer))
             e.gpu[3] = dest.zero_address_;
-        // An empty view must follow the zeros of the heap it was copied to.
-        if (dest.zero_address_ && nearby && kind == Kind::SRVBuffer && !gpu[1])
-            e.gpu = {dest.zero_address_, 0, 0, dest.zero_address_};
         return e;
     }
 };
@@ -275,8 +272,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         nullS.Format = op == 12 ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
         nullS.Buffer.Flags = op == 12 ? 0 : D3D12_BUFFER_SRV_FLAG_RAW;
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
-        e.kind = near ? Kind::SRVBuffer : Kind::Null;
-        v = {near ? h.zero_address_ : 0, 0, 0, h.zero_address_};
+        v = {0, 0, 0, h.zero_address_};
         break;
     case 14: {
         nullS.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -285,14 +281,14 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         break;
     }
     case 15: {
-        // Empty, misaligned, or past the zeros. None may keep its pointer.
+        // Empty, misaligned, or past the zeros. Each must become a null view.
         const BufferSlice odd[] = {{4 * n, 0, n, 0}, {4 * n + 2, 64, n, 16}, {0x10004, 64, 0x4001, 16}};
         const auto &s = odd[salt % 3];
         const unsigned before = reported;
         assert(h.AddShaderResourceView(i, &o.raw, s) == S_OK);
         assert(!near || !s.byteLength || reported > before);
         e.kind = Kind::SRVBuffer;
-        if (near) v = {h.zero_address_, 0, 0, h.zero_address_};
+        if (near) v = {0, 0, 0, h.zero_address_};
         else v[0] = o.raw.address + s.byteOffset, v[1] = s.byteLength, v[3] = h.zero_address_;
         break;
     }

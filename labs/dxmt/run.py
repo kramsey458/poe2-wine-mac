@@ -28,7 +28,7 @@ COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
 NEAR_CASES = {"near": 0, "near-committed": 1, "near-placed": 2, "near-written": 3}
-DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
+DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", "stray", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -46,7 +46,7 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", "records", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", "records", "stray", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -63,6 +63,7 @@ SOURCES = {
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp", "records": "groups.cpp", **dict.fromkeys(NEAR_CASES, "groups.cpp"),
+    "stray": "stray.cpp",
     "dss": "dss.cpp",
     **{case: "bindings.cpp" for case in BIND_CASES},
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
@@ -180,7 +181,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "records", *NEAR_CASES, "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "records", "stray", *NEAR_CASES, "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -259,6 +260,29 @@ def make_typed(src, drive, env):
         for i in range(4):
             header.write(f"{{h{i},sizeof(h{i})}},\n")
         header.write("};\n")
+
+
+def make_stray(src, drive, env):
+    folder = drive / "Compiler"
+    code = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "stray.cpp").read_text(), re.S)
+    require(len(code) == 1, "Expected one embedded HLSL shader")
+    (folder / "stray.hlsl").write_text(code[0])
+    opts = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    # Shader model 6.2 compiles structured accesses to raw ones. ps_look needs the grouped reads of 6.0.
+    programs = {entry: (entry, entry[:2] + ("_6_0" if entry == "ps_look" else "_6_2")) for entry in
+                ("vs", "vs_act", "vs_pass", "vs_pass_act", "ps", "ps_act", "ps_look", "gs", "gs_act", "cs_act")}
+    programs["half"] = ("cs_act", "cs_6_2", "-enable-16bit-types", "-D", "HALF=1")
+    with (src / "stray.dxil.h").open("x") as header:
+        for name, (entry, target, *extra) in programs.items():
+            output = f"stray-{name}.dxil"
+            command([env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", target, "-E", entry, "-O3", *extra,
+                     "stray.hlsl", "-Fo", output], folder, opts, src.parent / "dxc.log", 45)
+            data = regular(folder / output).read_bytes()
+            require(data.startswith(b"DXBC") and b"DXIL" in data and len(data) < 300000, f"Incomplete program {name}")
+            header.write(f"alignas(16) static const unsigned char m_{name}[]={{\n")
+            for i in range(0, len(data), 24):
+                header.write(",".join(map(str, data[i:i + 24])) + ",\n")
+            header.write("};\n")
 
 
 def make_dxil(case, src, drive, env, *, pipeline_tags=4):
@@ -596,6 +620,12 @@ def evaluate(case, log, report):
         # Only the pixel shader changes. The vertex shader reads the same views.
         reads = re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text)
         require(reads == [("27", "2")] and "LABRECORD" not in text, f"Missing near-zero reads in {log}")
+        return expected
+    if case == "stray":
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2"
+        require(text.splitlines().count(expected) == 1, f"Missing stray access verdict in {log}")
+        require(re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text), f"Missing near-zero reads in {log}")
+        require("D3D12Buffer: no 32-bit reach across 17179869184 bytes" in text, f"Unexplained refusal in {log}")
         return expected
     if case == "color-copy":
         expected = "PASS color-copy formats=9 pixels=589824 casts=3 cast_pixels=196608"
@@ -1172,6 +1202,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
             elif case in DXC_CASES:
                 if case == "typed":
                     make_typed(src, drive, env)
+                elif case == "stray":
+                    make_stray(src, drive, env)
                 elif case == "dss" or case in PIPELINE_CASES:
                     if not pipeline_header:
                         tags = 4 if set(cases).intersection(PIPELINE_CASES) else 1
@@ -1230,7 +1262,7 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
                 if case == "records":
                     probe_env["DXMT_LAB_RECORDS"] = "1"
-            if case in NEAR_CASES:
+            if case == "stray" or case in NEAR_CASES:
                 # The record switch is also on. Near zeros must take its place.
                 probe_env = dict(env, **{"DXMT_LAB_" + option: "1" for option in
                                          ("BUFFER_GROUPS", "RECORDS", "NEAR_ZERO", "GROUP_LOG")})
@@ -1288,7 +1320,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, near, dss, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, near, stray, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

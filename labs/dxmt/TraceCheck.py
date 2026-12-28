@@ -315,6 +315,18 @@ class Synthetic(unittest.TestCase):
                 path.write_text(bad)
                 with self.assertRaises(ValueError): run.evaluate(case,path,report)
 
+    def test_stray_coverage(self):
+        path = self.path
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2"
+        refusal = "err:   D3D12Buffer: no 32-bit reach across 17179869184 bytes\n"
+        raw = "LABNEAR 5 1\n" + refusal + expected + "\n"
+        path.write_text(raw)
+        self.assertEqual(run.evaluate("stray",path,report),expected)
+        for bad in (raw.replace("LABNEAR 5 1\n",""), raw.replace(refusal,""), raw.replace("writers=234","writers=233"),
+                    raw + expected + "\n"):
+            path.write_text(bad)
+            with self.assertRaises(ValueError): run.evaluate("stray",path,report)
+
 
 if __name__ == "__main__":
     unittest.main()

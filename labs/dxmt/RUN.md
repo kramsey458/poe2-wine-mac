@@ -216,6 +216,15 @@ past its end. `near-written` first clears each buffer and stores past its end
 on a compute queue. `LABNEAR 27 2` confirms 27 loads with one check and two
 whose field offset is not a constant. `LABRECORD` must not appear.
 
+Also add `--case stray`. It stores and runs atomics up to 32 KiB past the end
+of a view and just below a 4 GiB offset, from compute, pixel, vertex and
+geometry shaders in shader model 5 and 6.2. Each of the 234 writer runs must
+fill its own view, change nothing else in the buffer and leave the zeros
+intact. The 22 reader runs load past a live view and from null views with
+nonzero memory around them. The case also writes a little too much into two
+mapped buffers and requires a logged refusal of a 16 GiB buffer. Wine's HLSL
+compiler has no atomics on raw buffers, so shader model 5 uses structured ones.
+
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18
