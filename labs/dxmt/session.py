@@ -102,6 +102,7 @@ OPTIONS = {
     "pauses": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin", DXMT_LAB_PAUSES="1"),
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
+    "early-discard": dict(DXMT_LAB_EARLY_DISCARD="1"),  # Patch 77.
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
     "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),

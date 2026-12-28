@@ -115,7 +115,8 @@ static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSD
     *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   printf("strategy %s, %llu bytes\n",
-         flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO    ? "near"
+         flags & SM50_SHADER_FLAG_EARLY_DISCARD    ? "early"
+         : flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO  ? "near"
          : flags & SM50_SHADER_FLAG_SRV_RECORD_ROW ? "records"
          : flags & SM50_SHADER_FLAG_QUAD_EXIT    ? "quads"
          : flags & SM50_SHADER_FLAG_PIXEL_LOOPS  ? "expanded"
@@ -133,13 +134,13 @@ static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSD
 }
 static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
                                            NSData **capture = nullptr, bool quads = false, bool records = false,
-                                           bool near = false) {
+                                           bool near = false, bool early = false) {
   const uint32_t flags = (grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) | (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
                          (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0) | (records ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
-                         (near ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0);
+                         (near ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) | (early ? SM50_SHADER_FLAG_EARLY_DISCARD : 0);
   NSError *e = nil;
   auto d = [MTLRenderPipelineDescriptor new];
-  if ([base isEqualToString:@"depth"])
+  if ([base isEqualToString:@"depth"] || [base isEqualToString:@"factor-depth"])
     d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
   d.vertexFunction = vertex;
   d.fragmentFunction = translate(base, flags, words, capture);
@@ -298,6 +299,7 @@ static double median(std::vector<double> &v) {
 }
 #include "views.hpp"
 #include "edges.hpp"
+#include "factor.hpp"
 #include "rows.hpp"
 #include "overlap.hpp"
 int main(int argc, char **argv) {
@@ -311,6 +313,8 @@ int main(int argc, char **argv) {
       return verifyViews(name);
     if ([@[@"edges", @"wave", @"depth", @"early"] containsObject:name])
       return verifyEdges(name);
+    if ([name hasPrefix:@"factor"])
+      return verifyFactor(name, argc == 3);
     if ([name isEqualToString:@"rows"])
       return verifyRows(name);
     if ([name hasPrefix:@"overlap"] || [name hasPrefix:@"forward"])

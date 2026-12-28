@@ -1,8 +1,7 @@
 // Use a triangle that covers every quad first, then rasterize a grid of
 // slanted triangles clipped to an odd scissor. Check all surviving gradients
 // independently of the reference shader, including the outermost pixels.
-static int verifyEdges(NSString *name) {
-  constexpr unsigned width = 521, height = 77;
+static id<MTLFunction> slanted() {
   NSError *err = nil;
   auto lib = [gpu newLibraryWithSource:
       @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -14,8 +13,13 @@ static int verifyEdges(NSString *name) {
        "return float4(p/args.xy*float2(2,-2)+float2(-1,1),.5,1);}"
       options:nil error:&err];
   check(lib != nil, "edge shader", err);
-  vertex = [lib newFunctionWithName:@"raster"];
-  check(vertex != nil, "edge vertex");
+  auto fn = [lib newFunctionWithName:@"raster"];
+  check(fn != nil, "edge vertex");
+  return fn;
+}
+static int verifyEdges(NSString *name) {
+  constexpr unsigned width = 521, height = 77;
+  vertex = slanted();
   NSData *orig = nil, *trial = nil;
   id<MTLRenderPipelineState> p[] = {pipeline(name, true, true, false, &orig),
                                     pipeline(name, true, true, false, &trial, true)};

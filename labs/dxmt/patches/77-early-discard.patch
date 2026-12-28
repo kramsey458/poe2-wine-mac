@@ -1,0 +1,388 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -1,3 +1,5 @@
++#include "llvm/ADT/DepthFirstIterator.h"
++#include "llvm/ADT/SetVector.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DerivedTypes.h"
+ #include "llvm/IR/LLVMContext.h"
+@@ -22,9 +24,13 @@
+ #include "llvm/Transforms/IPO/ForceFunctionAttrs.h"
+ #include "llvm/Transforms/IPO/InferFunctionAttrs.h"
+ #include "llvm/Transforms/Utils/Mem2Reg.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "llvm/Analysis/AssumptionCache.h"
+ #include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/PostDominators.h"
+ #include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/PatternMatch.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
+@@ -425,6 +431,314 @@ retirePixelQuads(Function &fn) {
+     std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
+ }
+ 
++// Outputs that a discard drops as a whole: colors and the depth value.
++static bool
++discardDropsOutputs(Function &fn) {
++  auto *entry = fn.getParent()->getNamedMetadata("air.fragment");
++  if (!entry || entry->getNumOperands() != 1)
++    return false;
++  auto *record = entry->getOperand(0);
++  if (record->getNumOperands() != 3) // A fourth field asks for early tests.
++    return false;
++  auto *value = dyn_cast_or_null<ValueAsMetadata>(record->getOperand(0));
++  auto *out = dyn_cast_or_null<MDNode>(record->getOperand(1));
++  if (!value || value->getValue() != &fn || !out || out->getNumOperands() == 0)
++    return false;
++  for (const auto &field : out->operands()) {
++    auto *info = dyn_cast_or_null<MDNode>(field);
++    auto *kind = info && info->getNumOperands() ? dyn_cast_or_null<MDString>(info->getOperand(0)) : nullptr;
++    if (!kind || (kind->getString() != "air.render_target" && kind->getString() != "air.depth"))
++      return false;
++  }
++  return true;
++}
++
++static bool
++calls(Value *v, StringRef name) {
++  auto *call = dyn_cast<CallInst>(v);
++  return call && call->getCalledFunction() && call->getCalledFunction()->getName() == name;
++}
++
++static bool
++atMostZero(Value *v) {
++  auto *k = dyn_cast<ConstantFP>(v);
++  return k && !k->getValueAPF().isNaN() && (k->isZero() || k->isNegative());
++}
++
++// True if the value is certain to lie between 0 and 1.
++static bool
++isShare(Value *v, unsigned depth = 0) {
++  if (auto *k = dyn_cast<ConstantFP>(v))
++    return k->getType()->isFloatTy() && k->getValueAPF().convertToFloat() >= 0.0f && k->getValueAPF().convertToFloat() <= 1.0f;
++  if (depth > 8)
++    return false;
++  if (calls(v, "air.fast_saturate.f32") || calls(v, "air.saturate.f32"))
++    return true;
++  auto both = [&](Value *a, Value *b) { return isShare(a, depth + 1) && isShare(b, depth + 1); };
++  if (calls(v, "air.fast_fmin.f32") || calls(v, "air.fast_fmax.f32"))
++    return both(cast<CallInst>(v)->getArgOperand(0), cast<CallInst>(v)->getArgOperand(1));
++  if (auto *s = dyn_cast<SelectInst>(v))
++    return both(s->getTrueValue(), s->getFalseValue());
++  if (auto *b = dyn_cast<BinaryOperator>(v)) {
++    if (b->getOpcode() == Instruction::FMul)
++      return both(b->getOperand(0), b->getOperand(1));
++    if (b->getOpcode() == Instruction::FSub)
++      if (auto *one = dyn_cast<ConstantFP>(b->getOperand(0)))
++        return one->isExactlyValue(1.0) && isShare(b->getOperand(1), depth + 1);
++  }
++  return false;
++}
++
++// Values that can decide a test of x alone: x <= max(value, 0) for each of them,
++// or, for a test for zero, x is zero if the value is.
++static void
++deciders(Value *x, bool zero, SmallSetVector<Instruction *, 8> &out) {
++  auto *i = dyn_cast<Instruction>(x);
++  if (!i || !x->getType()->isFloatTy() || out.size() >= 32)
++    return;
++  if (calls(x, "air.fast_saturate.f32") || calls(x, "air.saturate.f32"))
++    return deciders(cast<CallInst>(i)->getArgOperand(0), zero, out);
++  if (!out.insert(i))
++    return;
++  const bool least = calls(x, "air.fast_fmin.f32"), most = calls(x, "air.fast_fmax.f32");
++  const bool choice = isa<SelectInst>(i), product = i->getOpcode() == Instruction::FMul;
++  if (!least && !most && !choice && !product)
++    return;
++  for (unsigned k : {0, 1}) {
++    auto *value = i->getOperand(choice + k), *other = i->getOperand(choice + 1 - k);
++    if (least             ? !zero || isShare(other)
++        : product        ? isShare(other)
++        : choice && zero ? PatternMatch::match(other, PatternMatch::m_AnyZeroFP())
++                         : atMostZero(other))
++      deciders(value, zero, out);
++  }
++}
++
++// A shader often discards a pixel when its alpha is below a limit, and alpha is
++// a product. One factor can be known early while the rest takes most of the
++// shader. If no other factor exceeds 1, a pixel is lost as soon as that one is
++// too small. This pass computes such a factor first and discards there. Metal
++// then stops the pixel. The shader's own discard stays and decides all others.
++//
++// The new test repeats the shader's comparison on a slightly larger value, so
++// different rounding cannot discard a pixel that the shader would keep. A NaN
++// fails it. If the shader also discards for alpha == 0, so does a factor of 0.
++// Only code that every pixel runs exactly once is moved, and never a value that
++// depends on a branch. Returns the number of tests.
++unsigned
++discardEarlier(Function &fn) {
++  using namespace PatternMatch;
++  if (fn.isDeclaration() || fn.hasOptNone() || fn.getInstructionCount() > 16000 || !discardDropsOutputs(fn))
++    return 0;
++  Function *discard = nullptr;
++  for (auto &i : instructions(fn)) {
++    if (auto *s = dyn_cast<StoreInst>(&i)) {
++      if (!s->isSimple() || !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
++        return 0;
++    } else if (auto *l = dyn_cast<LoadInst>(&i)) {
++      if (!l->isSimple())
++        return 0;
++    } else if (auto *call = dyn_cast<CallInst>(&i)) {
++      auto *callee = call->getCalledFunction();
++      if (!callee || !callee->isDeclaration())
++        return 0;
++      auto name = callee->getName();
++      if (name == "air.discard_fragment") {
++        if (call->arg_size() || !call->getType()->isVoidTy())
++          return 0;
++        discard = callee;
++      } else if (name.contains("quad") || name.contains("simd") || name.contains("wave") || name.contains("helper")) {
++        return 0; // Sees which neighbors run.
++      } else if (!call->onlyReadsMemory() && !name.startswith("air.dfdx.") && !name.startswith("air.dfdy.") &&
++                 !name.startswith("air.fwidth.") && !name.startswith("llvm.lifetime.")) {
++        return 0;
++      }
++    } else if (i.mayWriteToMemory() || i.isAtomic() || isa<CallBase>(i)) {
++      return 0;
++    }
++  }
++  if (!discard)
++    return 0;
++
++  // Every pixel runs these blocks exactly once, in the order of dominance.
++  DominatorTree dt(fn);
++  PostDominatorTree pdt(fn);
++  LoopInfo loops(dt);
++  SmallSetVector<BasicBlock *, 32> always;
++  for (auto *node : depth_first(dt.getRootNode()))
++    if (auto *b = node->getBlock(); pdt.dominates(b, &fn.getEntryBlock()) && !loops.getLoopFor(b))
++      always.insert(b);
++  auto isTexture = [](const Instruction &i) {
++    auto *call = dyn_cast<CallInst>(&i);
++    if (!call)
++      return false;
++    auto name = call->getCalledFunction()->getName();
++    return name.startswith("air.sample_") || name.startswith("air.read_texture") || name.startswith("air.gather");
++  };
++  auto cost = [&](const Instruction &i) { return isTexture(i) ? 32u : 1u; };
++  // Collect all that a value needs. False if it cannot be known at the start.
++  using Needs = DenseSet<Instruction *>;
++  auto collect = [&](Value *v, Needs &out) {
++    SmallVector<Value *, 64> work{v};
++    while (!work.empty()) {
++      auto *i = dyn_cast<Instruction>(work.pop_back_val());
++      if (!i || out.count(i))
++        continue;
++      if (!always.count(i->getParent()) || isa<PHINode>(i) || isa<AllocaInst>(i))
++        return false;
++      if (auto *l = dyn_cast<LoadInst>(i); l && isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
++        return false;
++      out.insert(i);
++      work.append(i->op_begin(), i->op_end());
++    }
++    return true;
++  };
++
++  struct Test {
++    FCmpInst *cmp;
++    bool zero; // x == 0 instead of x < limit
++    SmallVector<BinaryOperator *, 4> steps; // from the comparison to the product
++    Instruction *factor;
++    Needs needs;
++    unsigned cost, before;
++  };
++  std::vector<Test> tests;
++  for (auto *b : always) {
++    auto *branch = dyn_cast<BranchInst>(b->getTerminator());
++    if (!branch || !branch->isConditional())
++      continue;
++    auto *drop = branch->getSuccessor(0);
++    if (drop->size() != 2 || drop->getSinglePredecessor() != b || !calls(&drop->front(), "air.discard_fragment"))
++      continue;
++    // What a pixel can run before this discard today. A loop counts once.
++    unsigned before = 0;
++    for (auto &a : fn)
++      if (&a != drop && dt.isReachableFromEntry(&a) && (&a == b || !dt.dominates(b, &a)))
++        for (auto &i : a)
++          before += cost(i);
++    std::vector<Test> found;
++    // One comparison, or several of which each is enough.
++    SmallVector<Value *, 4> conditions{branch->getCondition()};
++    while (!conditions.empty()) {
++      auto *condition = conditions.pop_back_val();
++      if (auto *either = dyn_cast<BinaryOperator>(condition); either && either->getOpcode() == Instruction::Or) {
++        conditions.append(either->op_begin(), either->op_end());
++        continue;
++      }
++      auto *cmp = dyn_cast<FCmpInst>(condition);
++      if (!cmp || !cmp->getOperand(0)->getType()->isFloatTy())
++        continue;
++      const bool zero = cmp->getPredicate() == CmpInst::FCMP_OEQ && match(cmp->getOperand(1), m_AnyZeroFP());
++      if (!zero && cmp->getPredicate() != CmpInst::FCMP_OLT && cmp->getPredicate() != CmpInst::FCMP_OLE)
++        continue;
++      // The product, or the product plus and minus values that are known early.
++      Needs known;
++      if (!collect(cmp->getOperand(1), known))
++        continue;
++      SmallVector<BinaryOperator *, 4> steps;
++      for (auto *x = cmp->getOperand(0);;) {
++        SmallSetVector<Instruction *, 8> bounds;
++        deciders(x, zero, bounds);
++        for (auto *f : bounds) {
++          Needs needs = known;
++          if (!collect(f, needs))
++            continue;
++          unsigned sum = 0;
++          for (auto *i : needs)
++            sum += cost(*i);
++          // Without a texture it hardly tells one pixel from another.
++          if (sum * 3 <= before && sum + 256 <= before && any_of(needs, [&](Instruction *i) { return isTexture(*i); }))
++            found.push_back({cmp, zero, steps, f, std::move(needs), sum, before});
++        }
++        auto *step = dyn_cast<BinaryOperator>(x);
++        if (!step || zero || steps.size() == 4 || (step->getOpcode() != Instruction::FAdd && step->getOpcode() != Instruction::FSub) ||
++            !collect(step->getOperand(1), known))
++          break;
++        steps.push_back(step);
++        x = step->getOperand(0);
++      }
++    }
++    if (found.empty())
++      continue;
++    // One factor a discard: the cheapest, or one that adds a little to it.
++    // Moving more code than that cost more than it saved.
++    auto cheaper = [](const Test &a, const Test &b) { return a.cost < b.cost; };
++    auto *best = &*std::min_element(found.begin(), found.end(), cheaper);
++    auto *first = best;
++    for (auto &t : found)
++      if (t.cost > best->cost && t.cost <= first->cost + first->cost / 8 && t.needs.count(first->factor))
++        best = &t;
++    auto *factor = best->factor;
++    for (auto &t : found)
++      if (t.factor == factor)
++        tests.push_back(std::move(t));
++  }
++  if (tests.empty())
++    return 0;
++  llvm::stable_sort(tests, [](const Test &a, const Test &b) { return a.cost < b.cost; });
++
++  // The first block is split below and has to keep the allocations.
++  auto &entry = fn.getEntryBlock();
++  auto *start = &*entry.begin();
++  for (auto &i : make_early_inc_range(entry))
++    if (isa<AllocaInst>(i)) {
++      if (&i == start)
++        start = start->getNextNode();
++      else
++        i.moveBefore(start);
++    }
++  auto *zero = ConstantInt::get(Type::getInt32Ty(fn.getContext()), 0);
++  auto *mark = BinaryOperator::Create(Instruction::Add, zero, zero, "", start);
++  std::vector<Instruction *> order;
++  for (auto *b : always)
++    for (auto &i : *b)
++      order.push_back(&i);
++  Needs moved;
++  unsigned done = 0, spent = 0;
++  Value *lost = nullptr;
++  IRBuilder<> ir(mark); // strict arithmetic
++  auto *type = ir.getFloatTy();
++  auto number = [&](double x) { return ConstantFP::get(type, x); };
++  auto size = [&](Value *v) { return ir.CreateSelect(ir.CreateFCmpOLT(v, number(0)), ir.CreateFNeg(v), v); };
++  for (auto &t : tests) {
++    // The cheapest first. Another discard may join until a third of the code is moved.
++    unsigned more = 0;
++    for (auto *i : t.needs)
++      more += moved.count(i) ? 0 : cost(*i);
++    if ((spent + more) * 3 > t.before)
++      continue;
++    spent += more;
++    for (auto *i : order)
++      if (t.needs.count(i) && moved.insert(i).second)
++        i->moveBefore(mark);
++    if (t.zero) {
++      auto *none = ir.CreateFCmpOEQ(t.factor, number(0));
++      lost = lost ? ir.CreateOr(lost, none) : none;
++      ++done;
++      continue;
++    }
++    // The margin is far above any rounding, also of the values added on the way.
++    auto *x = ir.CreateSelect(ir.CreateFCmpOLT(t.factor, number(0)), number(0), t.factor);
++    x = ir.CreateFAdd(ir.CreateFMul(x, number(1.001)), number(1e-5));
++    auto allow = [&](Value *v) { x = ir.CreateFAdd(x, ir.CreateFMul(size(v), number(1e-5))); };
++    for (auto *s : llvm::reverse(t.steps)) {
++      auto *v = s->getOperand(1);
++      x = s->getOpcode() == Instruction::FAdd ? ir.CreateFAdd(x, v) : ir.CreateFSub(x, v);
++      allow(v);
++    }
++    allow(t.cmp->getOperand(1));
++    auto *dead = ir.CreateFCmpOLT(x, t.cmp->getOperand(1));
++    lost = lost ? ir.CreateOr(lost, dead) : dead;
++    ++done;
++  }
++  auto *then = SplitBlockAndInsertIfThen(lost, mark, false);
++  IRBuilder<>(then).CreateCall(discard);
++  mark->eraseFromParent();
++  if (std::getenv("DXMT_LAB_GROUP_LOG"))
++    std::fprintf(stderr, "LABEARLY %u %zu\n", done, moved.size());
++  return done;
++}
++
+ // Taken when a conversion succeeds. A shader that the stage store already has
+ // is not converted in reuse mode and does not count. Verify mode converts all.
+ static std::atomic<unsigned> converted[6][256], converted_total, raw_loads;
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -8,6 +8,7 @@ void initializeModule(llvm::Module &M);
+ 
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
+ void retirePixelQuads(llvm::Function &fn);
++unsigned discardEarlier(llvm::Function &fn);
+ 
+ // With DXMT_LAB_GROUP_LOG=1, count converted shaders by stage and shader
+ // model, and the raw loads in them. The type is D3D10_SB_TOKENIZED_PROGRAM_TYPE
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -274,6 +274,7 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
++  SM50_SHADER_FLAG_EARLY_DISCARD = 1 << 9,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1359,6 +1359,10 @@ AIRCONV_API int SM50Compile(
+       (common->flags & SM50_SHADER_FLAG_QUAD_EXIT))
+     if (auto *entry = pModule->getFunction(FunctionName))
+       retirePixelQuads(*entry);
++  // After the quad exits: a shader that has one is left alone.
++  if (pixel && (common->flags & SM50_SHADER_FLAG_EARLY_DISCARD))
++    if (auto *entry = pModule->getFunction(FunctionName))
++      discardEarlier(*entry);
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -50,6 +50,7 @@ static SM50_SHADER_FLAG
+ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device metal) {
+   static const bool expand = env::getEnvVar("DXMT_LAB_PIXEL_LOOPS") == "1";
+   static const bool quads = env::getEnvVar("DXMT_LAB_QUAD_EXIT") == "1";
++  static const bool early = env::getEnvVar("DXMT_LAB_EARLY_DISCARD") == "1";
+   bool vote = quads && desc->SampleDesc.Count == 1 && desc->RasterizerState.ForcedSampleCount == 0 &&
+               !desc->BlendState.AlphaToCoverageEnable && desc->SampleMask == ~0u &&
+               metal.supportsFamily(WMTGPUFamilyApple9);
+@@ -57,6 +58,7 @@ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device met
+                           (UseWholeRecordReads() ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
+                           (UseNearZeroReads() ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) |
+                           (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
++                          (early ? SM50_SHADER_FLAG_EARLY_DISCARD : 0) |
+                           (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+ 

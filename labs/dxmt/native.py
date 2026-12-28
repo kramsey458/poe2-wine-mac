@@ -58,6 +58,13 @@ FIXTURES = {
     "forward": ("native/forward.hlsl", "FORWARD_RS", []),
     "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
     "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
+    "factor": ("native/factor.hlsl", "FACTOR_RS", []),
+    "factor-strict": ("native/factor.hlsl", "FACTOR_RS", ["-Gis"]),
+    "factor-either": ("native/factor.hlsl", "FACTOR_RS", ["-DEITHER=1"]),
+    "factor-zero": ("native/factor.hlsl", "FACTOR_RS", ["-DZERO=1"]),
+    "factor-depth": ("native/factor.hlsl", "FACTOR_RS", ["-DDEPTH=1"]),
+    **{f"factor-{n}": ("native/factor.hlsl", "FACTOR_RS", [f"-D{n.upper()}=1"])
+       for n in ("late", "flat", "wide", "write", "quad", "inverted", "early")},
     # Shader model 6.2 reads records with raw loads, which no option may change.
     "overlap-raw": ("native/ember.hlsl", "EMBER_RS", []),
     "forward-raw": ("native/forward.hlsl", "FORWARD_RS", []),
@@ -167,6 +174,9 @@ def main():
         shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
         scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
         near, raw = name.startswith("near"), name.endswith("-raw")
+        early = {"factor": "1", "factor-strict": "1", "factor-either": "1", "factor-zero": "2", "factor-depth": "1"}
+        require(re.findall(r"^LABEARLY (\d+) \d+$", run.stdout, re.MULTILINE) == ([early[name]] * 2 if name in early else []),
+                f"{name} unexpected early discards")
         made = re.findall(r"^LABCONVERT shaders ps 6\.(\d)=\d+ raw loads=(\d+)$", run.stdout, re.MULTILINE)
         require(len(made) == 1 and made[0][0] == ("2" if raw else "0") and (made[0][1] != "0") == raw,
                 f"{name} unexpected conversion counts")
@@ -177,6 +187,8 @@ def main():
         require(len(zeros) == (2 if name == "rows" else int(scene and not raw or near)) and all(n[0] for n in zeros)
                 and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
                 f"{name} unexpected near-zero reads")
+        if name.startswith("factor"):
+            continue
         if name in ("rows", "short") or scene or whole or near:
             votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
             if name == "near-loop":
