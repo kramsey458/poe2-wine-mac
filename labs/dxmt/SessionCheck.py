@@ -38,11 +38,18 @@ fi
 exit 0
 """
 # The server ends at once, unless a file named stuck or stubborn exists. Ending the session or -k removes them.
-SERVER = """#!/bin/sh
+# It gives up after LIMIT looks, at least 20 seconds, so it cannot outlive a test that was killed for long.
+LIMIT = 1000
+SERVER = f"""#!/bin/sh
 echo "server $@" >> "$WINEPREFIX/../Logs/calls"
 top="$WINEPREFIX/../.."
 [ "$1" = -k ] && rm -f "$top/stuck" "$top/stubborn"
-while [ "$1" = -w ] && { [ -e "$top/stuck" ] || [ -e "$top/stubborn" ]; }; do sleep .02; done
+looks=0
+while [ "$1" = -w ] && {{ [ -e "$top/stuck" ] || [ -e "$top/stubborn" ]; }}; do
+  looks=$((looks + 1))
+  [ $looks -gt {LIMIT} ] && exit 9
+  sleep .02
+done
 exit 0
 """
 
@@ -625,6 +632,15 @@ class Record(Case):
             self.assertEqual(calls[len(calls) - 1 - calls[::-1].index("open"):], ["open", "server -w", *end])
             self.assertIn("Ending them", out)
             self.assertIn("Recorded", out)
+
+    def test_the_stand_in_server_gives_up(self):
+        server = self.top / "server"
+        server.write_text(SERVER.replace(f"-gt {LIMIT} ]", "-gt 3 ]"))
+        self.assertNotEqual(server.read_text(), SERVER)
+        for name, code in (("stuck", 9), ("stubborn", 9), ("other", 0)):
+            (self.home / name).write_text("x")
+            self.assertEqual(subprocess.run(["/bin/sh", server, "-w"], env=dict(WINEPREFIX=str(self.p.root / "Prefix")), timeout=20).returncode, code)
+            (self.home / name).unlink()
 
     def test_a_patched_game_that_starts_again_is_waited_for(self):
         stuck, looks = self.home / "stuck", []
