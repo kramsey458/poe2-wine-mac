@@ -201,13 +201,13 @@ class StallCheck(unittest.TestCase):
         s = Session(late={30: 100})
         s.call("api_pipeline", s.at[29] + 2 * MS, 100)
         s.write(self.path)
-        frames = [pack(t, QUIET, s.at[t], s.shown[t]) for t in s.at]
+        frames = [pack(t, QUIET, s.at[t] + 3375, s.shown[t] - 250) for t in s.at]  # as the two recorders do
         first = self.path.with_name("Passes-1.bin")
         first.write_bytes(capture(frames[:8]))
         # The game is the second process and also wrote the second stall record.
         self.path.rename(self.path.with_name("Stalls-1.bin.1"))
         other = Session(20)
-        other.at = {t: a + 5 for t, a in other.at.items()}
+        other.at = {t: a + 2 * MS for t, a in other.at.items()}
         other.write(self.path)
         first.with_name("Passes-1.bin.1").write_bytes(capture(frames))
         good, _ = passes.usable(first)

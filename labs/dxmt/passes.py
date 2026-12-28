@@ -837,7 +837,8 @@ def stalls(capture, path):
         try:
             record = freezes.Recording(p)
             # Each process counts its own tickets. The request times tell two processes apart.
-            if sum(requests.get(f.ticket) == f.request for f in record.frames) * 2 > min(len(requests), len(record.frames)):
+            # The recorders stamp the same request a few microseconds apart.
+            if sum(abs(requests.get(f.ticket, 0) - f.request) < 10 ** 6 for f in record.frames) * 2 > min(len(requests), len(record.frames)):
                 return causes(g.line().encode() for g in freezes.analyse(record)["gaps"])
         except ValueError:
             pass  # Another process of this launch, or a file that ended early.
