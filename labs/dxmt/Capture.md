@@ -109,7 +109,7 @@ A gap is followed along the thread that presents, from one present to the next. 
 | **via_list**, **via_pipeline** | The frame used a command list or pipeline that another thread finished after the pause began. |
 | **via_lock** | The presenting thread waited for a lock. **holder** is what its owner was doing. |
 | **gpu_wait** | The presenting thread slept until GPU work finished. |
-| **outside** | The presenting thread made no renderer call. The game computed, waited, loaded or filled fresh memory. A renderer patch cannot shorten this. |
+| **outside** | The presenting thread made no renderer call. The game computed, waited, loaded or filled fresh memory. A renderer patch cannot shorten this, with one possible exception. **ended_with** means that another thread finished renderer work just as the game woke up. The game may have waited for that thread. Its own locks are not recorded, so this is a hint and not a cause. |
 | **gpu**, **display** | The present was on time. The GPU or the display took longer. |
 | **none:unexplained** | The record does not explain it. |
 

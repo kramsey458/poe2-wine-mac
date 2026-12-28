@@ -11,7 +11,9 @@ The word before each cause says how well it is supported:
   via_pipeline  this frame used a pipeline that another thread finished after it
   via_lock      the presenting thread waited for a lock whose holder was in it
   gpu_wait      an event for GPU work woke the presenting thread
-  outside       the presenting thread made no DXMT call. A renderer patch cannot shorten it
+  outside       the presenting thread made no DXMT call. A renderer patch cannot shorten it, unless
+                ended_with says that another thread finished DXMT work just as the game woke up.
+                The game may have waited for that thread, but its own locks are not recorded
   gpu, display  after the present: GPU time, or the display's own delay
 Work on another thread without such a link is an overlap, never a cause.
 A gap whose causes cover less than half of its extra time stays unexplained.
@@ -210,6 +212,22 @@ class Tally:
         return out
 
 
+def ended_with(recording, thread, a, b):
+    """DXMT work that filled at least half of a pause on another thread and ended as the pause did. A hint, not a proof."""
+    best = None
+    for other, ends in recording.ends.items():
+        i = bisect.bisect_right(ends, b + MS // 20) - 1
+        if other == thread or other in recording.internal or i < 0 or ends[i] < b - MS // 2:
+            continue
+        last = recording.threads[other][i]
+        work = Counter({c: ns for c, ns in Tally(recording, other, a, b).ns.items() if c != "short"})
+        if last.type == CALL and work:
+            cause, ns = work.most_common(1)[0]
+            if ns >= (b - a) / 2 and (not best or ns > best[0]):
+                best = ns, dict(ended_with=cause, by_thread=other)
+    return best[1] if best else {}
+
+
 def split_pause(recording, prev, cur, thread, a, b, n, lists):
     """What ended one pause of the presenting thread."""
     state, length, out = usage(n), b - a, []
@@ -243,7 +261,7 @@ def split_pause(recording, prev, cur, thread, a, b, n, lists):
         i = bisect.bisect_right(recording.paces, b)
         if i and a <= recording.paces[i - 1] and b - recording.paces[i - 1] <= MS:
             return [Piece("gpu_wait", "frame_pacing", length, dict(gpu_busy_ms=round(cur.busy / 1000, 1)))]
-        return [Piece("outside", "game_waiting", length, {})]
+        return [Piece("outside", "game_waiting", length, ended_with(recording, thread, a, b))]
     # 256 MiB of first writes took about 40 ms here. The count is for the whole process.
     fresh = (cur.faults - prev.faults & 0xffffffff) * recording.page / (1 << 20)
     if fresh >= 32 and fresh * .15 * MS >= .4 * length:
@@ -454,17 +472,19 @@ def analyse(recording, fight=None, scene=None):
             g = Gap(recording, p, c, normal)
             g.place = place
             gaps.append(g)
-    totals = defaultdict(lambda: [0, 0])
+    totals, woken = defaultdict(lambda: [0, 0]), Counter()
     for g in gaps:
         for p, ns in g.share:
             totals[p.proof, p.cause][0] += ns
+            if "ended_with" in p.detail:
+                woken[p.detail["ended_with"]] += ns / MS
         if g.left > 0:
             totals["none", "unexplained"][0] += g.left
         totals[g.proof, g.cause][1] += 1
     tickets = [f.ticket for f in recording.frames]
     return dict(normal_ms=normal / MS, guessed=not (fight or scene), gaps=gaps,
                 totals=sorted(((k, v[0] / MS, v[1]) for k, v in totals.items()), key=lambda x: -x[1]),
-                rates={k: rates(groups[k]) for k in ("fight", "scene", "quiet") if groups[k]}, all=rates(steps),
+                woken=dict(woken), rates={k: rates(groups[k]) for k in ("fight", "scene", "quiet") if groups[k]}, all=rates(steps),
                 missing=tickets[-1] - tickets[0] + 1 - len(tickets), notes_lost=max(f.notes_lost for f in recording.frames),
                 hidden=sum(not f.shown for f in recording.frames))
 
@@ -503,6 +523,8 @@ def report(recording, r, top=12, out=sys.stdout):
     say(f"{'ms':>9} {'gaps':>5}  where            cause")
     for (proof, cause), ms, count in r["totals"]:
         say(f"{ms:9.1f} {count:5}  {side(proof):15}  {proof}:{cause}  {MEANING.get(cause, '')}")
+    for cause, ms in r["woken"].items():
+        say(f"Up to {ms:.1f} ms of game_waiting ended just as another thread finished {MEANING.get(cause, cause)}. The game may have waited for it.")
     say(f"\nPer minute{' (fights and scene changes are guessed from GPU load and loading)' if r['guessed'] else ''}")
     say(f"{'':7}{'minutes':>8}{'>25 ms':>8}{'>50 ms':>8}{'>100 ms':>8}{'longest':>9}{'past 20 ms':>12}")
     for name, v in [*r["rates"].items(), ("all", all_)]:
