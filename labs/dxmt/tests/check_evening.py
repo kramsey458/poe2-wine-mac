@@ -47,7 +47,7 @@ EDGE = [(26, "RG11B10F", "packed", PACKED, FLAT), (26, "RG11B10F", "off", {}, FL
         *((code, what, "off", {}, (COPY, UPLOAD)) for code, what in ((40, "D32F"), (55, "D16"), (45, "D24S8"), (20, "D32FS8"))),
         (20, "D32FS8", "tiles", TILES, (SPRITES,))]
 SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_edge2": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
-           "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs", "cs_edge": "cs"}
+           "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs", "cs_edge": "cs", "cs_tally": "cs"}
 
 
 def shaders(work):
@@ -162,7 +162,7 @@ def main():
         for arm, extra in {"off": {}, "near": NEAR, "three": THREE}.items():
             if a.arm and arm not in a.arm and arm != "off":
                 continue
-            for kind, what in enumerate(("inside the view", "behind the view", "to a null view") if a.action == "stray" else ("to a null view",)):
+            for kind, what in {0: "inside the view", 1: "behind the view", 2: "to a null view", 4: "to the counter of a copied null view"}.items() if a.action == "stray" else ((0, "to a null view"),):
                 _, bad, seen = play(work, f"{a.name}-{arm}-{kind}", [a.action, a.frames, kind], extra)
                 lit = seen["lit"]
                 plain.setdefault(kind, lit)

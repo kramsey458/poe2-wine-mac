@@ -193,3 +193,4 @@ float4 ps_show(V v) : SV_Target0 { return float4(Cur.SampleLevel(Linear, v.p.xy 
 [numthreads(8, 8, 1)] void cs_edge(uint2 p : SV_DispatchThreadID) {
   if (all(p < size)) Fx[p + uint2(tint.xy)] = colorOf(hash(p.x / 5 + p.y / 3 * 99 + seed));
 }
+[numthreads(64, 1, 1)] void cs_tally(uint id : SV_DispatchThreadID) { if (id < size.x) Out.IncrementCounter(); }

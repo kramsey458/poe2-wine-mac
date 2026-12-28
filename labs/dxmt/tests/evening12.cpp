@@ -13,7 +13,7 @@
 // play FRAMES EARLY LABEL FRAME... also writes the pictures of these frames to files.
 //   With a file expected.txt from an earlier log, the first frame that differs from it is written as well.
 // stray FRAMES KIND  the compute queue stores behind a view (KIND 1) or to a null view (2) or stays inside (0). D3D12 drops
-//   such stores. At the same time a pixel shader reads null views and records behind live views. All of that has to be zero.
+//   such stores. KIND 4 counts through a null view that came by a copy instead, which has to do nothing. At the same time a pixel shader reads null views and records behind live views. All of that has to be zero.
 // routes FRAMES  the same stores next to null and empty views that came into the heap in different ways.
 // edge FRAMES WAYS [FORMAT]  one pass writes a target and the next pass reads it. The target is read again when the GPU has
 //   been done with it for long. Both reads have to agree. FORMAT is the DXGI number of a color or depth format, 26 is the
@@ -109,7 +109,7 @@ struct Game {
   ComPtr<ID3D12CommandQueue> queue, side;
   ComPtr<ID3D12Fence> fence, gate;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, edgeFx, edgeCrowd, edgeLast;
+  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, tally, edgeFx, edgeCrowd, edgeLast;
   ComPtr<ID3D12DescriptorHeap> views, staging, rtvs, dsvs;
   ComPtr<ID3D12CommandAllocator> alloc[Slots][3];
   ComPtr<ID3D12GraphicsCommandList> list[2], async;
@@ -215,7 +215,7 @@ struct Game {
     edgeCrowd = two ? draws("vs_full", "ps_edge2", {P, P}, true, 1, true, deepFormat, writes)
                     : draws("vs_full", "ps_edge4", {ed ? P : ef}, true, 1, true, flavor & NoTest ? N : deepFormat, writes);
     if (flavor & Opaque) edgeLast = draws("vs_full", "ps_edge4", {ed ? P : ef}, false, 1, !(flavor & NoTest), deepFormat, writes);
-    make = computes("cs_make"); fx = computes("cs_fx"); edgeFx = computes("cs_edge");
+    make = computes("cs_make"); fx = computes("cs_fx"); tally = computes("cs_tally"); edgeFx = computes("cs_edge");
     auto heap = [&](D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n, bool visible) {
       D3D12_DESCRIPTOR_HEAP_DESC h{t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
       ComPtr<ID3D12DescriptorHeap> o;
@@ -1107,7 +1107,16 @@ struct Game {
     u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     u.Format = P;
     d->CreateUnorderedAccessView(a.aux.r.Get(), nullptr, &u, cpuAt(writes + 2));
-    c->SetPipelineState(make.Get());
+    if (kind == 4) {
+      const auto from = staging->GetCPUDescriptorHandleForHeapStart();
+      u = {};
+      u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+      u.Buffer.StructureByteStride = 4;
+      u.Buffer.NumElements = 1;
+      d->CreateUnorderedAccessView(nullptr, nullptr, &u, from);
+      d->CopyDescriptorsSimple(1, cpuAt(writes), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    c->SetPipelineState(kind == 4 ? tally.Get() : make.Get());
     c->SetComputeRootDescriptorTable(3, gpuAt(writes));
     for (UINT i = 0; i < 40; ++i) { constants(rnd(), f, a.w, a.h, 1, 0, 0, true); c->Dispatch(512, 1, 1); }
     OK(async->Close());
