@@ -61,6 +61,16 @@ Record the same route once more with `--option overlay`, then compare **All inte
 python3 -IB labs/dxmt/session.py record covered --option stalls --option overlay
 ```
 
+## Compare structured buffer reads
+
+Three options change how pixel shaders read structured buffers, or report it. All are off unless you name them.
+
+- `--option record-reads` turns on [patch 53](README.md#check-a-long-record-once).
+- `--option near-zero-reads` turns on [patch 57](README.md#read-zeros-by-index-instead-of-by-pointer). It takes the place of `record-reads`.
+- `--option read-log` writes one line to `Game.log` for each converted shader with such reads: `LABRECORD` for patch 53 and `LABNEAR` for patch 57. It also counts converted shaders, and `report` shows the last count. For example, `LABCONVERT shaders ps 6.0=310 6.5=12 vs 6.0=95 raw loads=48` means 310 pixel shaders of model 6.0, 12 of 6.5 and 95 vertex shaders. Neither patch speeds up shaders of model 6.2 or later. The 48 raw loads are their reads, in all stages, and patch 57 leaves them unchecked.
+
+Each choice converts to different shaders, so macOS has to compile them again. Record the route once to warm up **for each choice**, then compare the next recordings. Use `read-log` in the warm-up only. The counts are taken in the translator, after each successful conversion. A shader that comes from the stage store is not converted, so it writes no line and is not counted. To count every shader of a route, record it with `--option stage-store-verify`, which converts them all. A shader that the game creates twice counts twice.
+
 ## Name the cause of a freeze
 
 With `--option stalls`, `report` also lists the longest gaps and what each one waited for. [Patch 61](patches/61-stall-causes.patch) records this in a second file.

@@ -192,7 +192,8 @@ struct chain {
   void *first;
 };
 enum { ROOT, ROOT2, READS, IA, PIXEL, GEOMETRY, PASS, UNKNOWN, COMMON };
-#define VARIANTS 59
+static const unsigned flags[] = {FLAGS}; // every one in the header
+enum { FLAG_COUNT = sizeof(flags) / sizeof(*flags), VARIANTS = 54 + FLAG_COUNT };
 static bool make(struct chain *c, int v) {
   memset(c, 0xa5, sizeof(*c)); // padding must never reach the key
   for (int i = 0; i < 16; ++i) c->signature[i] = i, c->shader[i] = 40 + i, c->other[i] = 90 + i;
@@ -226,9 +227,9 @@ static bool make(struct chain *c, int v) {
     case 6: c->common.metal_version = 320; break;
     case 7: c->use[ROOT] = false; break;
     }
-  } else if ((k -= 8) < 5) {
-    c->common.flags = 1u << k;
-  } else if ((k -= 5) < 14) { // vertex, input layout and texture reads
+  } else if ((k -= 8) < FLAG_COUNT) {
+    c->common.flags = flags[k];
+  } else if ((k -= FLAG_COUNT) < 14) { // vertex, input layout and texture reads
     c->use[IA] = true, c->use[READS] = k != 1;
     switch (k) {
     case 2: c->ia.index_buffer_format = 1; break;

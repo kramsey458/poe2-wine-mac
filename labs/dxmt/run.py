@@ -27,7 +27,8 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
-DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", *PIPELINE_CASES, *COLD_CASES)
+NEAR_CASES = {"near": 0, "near-committed": 1, "near-placed": 2, "near-written": 3, "near-store": 0}
+DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", "stray", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -45,7 +46,7 @@ BIND_CASES = {"bindings": 0, "bindings-indirect": 1, "bindings-gs": 2, "bindings
 OFFSET_CASES = {name.replace("bindings", "offsets"): probe for name, probe in BIND_CASES.items()}
 BIND_CASES.update(OFFSET_CASES)
 HEAP_CASES = ("heaps", "heaps-tracked")
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", "groups", "records", "stray", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -61,7 +62,8 @@ SOURCES = {
     "dispatch": "dispatch.cpp",
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
-    "groups": "groups.cpp",
+    "groups": "groups.cpp", "records": "groups.cpp", **dict.fromkeys(NEAR_CASES, "groups.cpp"),
+    "stray": "stray.cpp",
     "dss": "dss.cpp",
     **{case: "bindings.cpp" for case in BIND_CASES},
     **{name: "pipelines.cpp" for name in PIPELINE_CASES},
@@ -179,7 +181,7 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
     require(found, f"Add llvm-mingw's bin directory to PATH for {compiler}")
     tool = Path(found).absolute()  # Preserve the target wrapper's argv[0].
     exe = drive / (case + ".exe")
-    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
+    d3dcompiler = "-ld3dcompiler_47" if case in (*LEAD_CASES, *BIND_CASES, "groups", "records", "stray", *NEAR_CASES, "typed-sm5", *HEAP_CASES) else "-ld3dcompiler"
     flags = ["-std=c11"] if draw else ["-std=c++17", "-ld3d12", "-ldxgi", d3dcompiler, "-ldxguid"]
     if case in BIND_CASES:
         flags.append(f"-DBIND_PROBE={BIND_CASES[case]}")
@@ -187,6 +189,10 @@ def compile_probe(case, src, drive, host, *, cold_dxc=False):
             flags.append("-DBIND_OFFSETS")
     if case == "typed":
         flags.append("-DVIEW_DXIL")
+    if case == "records" or case in NEAR_CASES:
+        flags.append("-DLONG_RECORDS=1")
+    if case in NEAR_CASES:
+        flags.append(f"-DNEAR_ROUND=Round({NEAR_CASES[case]})")
     if case == "copy-burst":
         flags.append("-DCOPY_BURST")
     if cold_dxc:
@@ -256,13 +262,39 @@ def make_typed(src, drive, env):
         header.write("};\n")
 
 
+def make_stray(src, drive, env):
+    folder = drive / "Compiler"
+    code = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "stray.cpp").read_text(), re.S)
+    require(len(code) == 1, "Expected one embedded HLSL shader")
+    (folder / "stray.hlsl").write_text(code[0])
+    opts = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    # Shader model 6.2 compiles structured accesses to raw ones. ps_look needs the grouped reads of 6.0.
+    programs = {entry: (entry, entry[:2] + ("_6_0" if entry == "ps_look" else "_6_2")) for entry in
+                ("vs", "vs_act", "vs_pass", "vs_pass_act", "ps", "ps_act", "ps_look", "gs", "gs_act", "cs_act")}
+    programs["half"] = ("cs_act", "cs_6_2", "-enable-16bit-types", "-D", "HALF=1")
+    with (src / "stray.dxil.h").open("x") as header:
+        for name, (entry, target, *extra) in programs.items():
+            output = f"stray-{name}.dxil"
+            command([env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", target, "-E", entry, "-O3", *extra,
+                     "stray.hlsl", "-Fo", output], folder, opts, src.parent / "dxc.log", 45)
+            data = regular(folder / output).read_bytes()
+            require(data.startswith(b"DXBC") and b"DXIL" in data and len(data) < 300000, f"Incomplete program {name}")
+            header.write(f"alignas(16) static const unsigned char m_{name}[]={{\n")
+            for i in range(0, len(data), 24):
+                header.write(",".join(map(str, data[i:i + 24])) + ",\n")
+            header.write("};\n")
+
+
 def make_dxil(case, src, drive, env, *, pipeline_tags=4):
     folder = drive / "Compiler"
-    shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds"}.get(case, "filter")
+    shader = {"switch": "switchA", "dispatch": "dispatch", "groups": "bounds", "records": "rows",
+              **dict.fromkeys(NEAR_CASES, "rows")}.get(case, "filter")
     if case in PIPELINE_CASES:
         shader = "pipelines"
+    if shader == "rows" and (src / "rows.dxil.h").exists():
+        return  # The same programs serve every case that reads long records.
     hlsl = folder / (shader + ".hlsl")
-    if case in ("switch", "dispatch", "groups"):
+    if case in ("switch", "dispatch", "groups", "records", *NEAR_CASES):
         shutil.copyfile(src / hlsl.name, hlsl)
     else:
         parts = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / SOURCES[case]).read_text(), re.S)
@@ -283,15 +315,16 @@ def make_dxil(case, src, drive, env, *, pipeline_tags=4):
                             f"Incomplete pipeline header for {var}")
                     header.write(data + "\n")
             return
-        if case == "groups":
-            name = "bounds.h"
-            args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", "ps_6_0", "-E", "ps", "-O3",
-                    "-Qstrip_rootsignature", "-Fh", name, "-Vn", "codeBounds", hlsl.name]
-            command(args, folder, dxc_env, src.parent / "dxc.log", 45)
-            data = regular(folder / name).read_text()
-            require(len(data) < 300000 and "DXIL" in data.upper() and "codeBounds[]" in data,
-                    "Incomplete structured-buffer header")
-            header.write(data + "\n")
+        if case in ("groups", "records", *NEAR_CASES):
+            for stage, var in (("ps", "codeBounds"), ("vs", "codeVertex"))[:2 if shader == "rows" else 1]:
+                name = f"{shader}-{stage}.h"
+                args = [env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", stage + "_6_0", "-E", stage, "-O3",
+                        "-Qstrip_rootsignature", "-Fh", name, "-Vn", var, hlsl.name]
+                command(args, folder, dxc_env, src.parent / "dxc.log", 45)
+                data = regular(folder / name).read_text()
+                require(len(data) < 300000 and "DXIL" in data.upper() and var + "[]" in data,
+                        "Incomplete structured-buffer header")
+                header.write(data + "\n")
             return
         variants = ((8, 8),) if case == "dispatch" else ((8, 8), (16, 8), (32, 4))
         for x, y in variants:
@@ -573,12 +606,30 @@ def evaluate(case, log, report):
         expected = "PASS companion device=10.0"
         require(text.splitlines().count(expected) == 1, f"Missing companion verdict in {log}")
         return expected
-    if case == "groups":
-        expected = "PASS groups draws=48 pixels=1925616 lanes=7702464 guards=475392"
+    if case in ("groups", "records"):
+        expected = f"PASS {case} draws=48 pixels=1925616 lanes=7702464 guards=475392"
         require(text.splitlines().count(expected) == 1, f"Missing buffer view verdict in {log}")
-        require(re.search(r"(?m)^LABREAD 7 1 5\r?$", text), f"Missing grouped read coverage in {log}")
+        coverage = r"LABREAD 7 1 5" if case == "groups" else r"LABREAD 0 2 3\r?\nLABRECORD 27"
+        require(re.search(rf"(?m)^{coverage}\r?$", text), f"Missing grouped read coverage in {log}")
         rows, _ = report.parse(log)
         require([r[0] for r in rows] == ["execute", "signal"], f"Incomplete view probe in {log}")
+        return expected
+    if case in NEAR_CASES:
+        expected = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
+        require(text.splitlines().count(expected) == 1, f"Missing buffer view verdict in {log}")
+        # Only the pixel shader changes. The vertex shader reads the same views.
+        reads = re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text)
+        require(reads == [("27", "2")] and "LABRECORD" not in text, f"Missing near-zero reads in {log}")
+        return expected
+    if case == "stray":
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2"
+        require(text.splitlines().count(expected) == 1, f"Missing stray access verdict in {log}")
+        require(re.findall(r"(?m)^LABNEAR (\d+) (\d+)\r?$", text), f"Missing near-zero reads in {log}")
+        # Both formats in every stage.
+        made = "".join(rf" {stage} 5\.0=\d+ (?:6\.0=\d+ )?6\.2=\d+" for stage in ("ps", "vs", "gs", "cs"))
+        require(re.search(rf"(?m)^LABCONVERT shaders{made} raw loads=[1-9]\d*\r?$", text),
+                f"Missing conversion counts in {log}")
+        require("D3D12Buffer: no 32-bit reach across 17179869184 bytes" in text, f"Unexplained refusal in {log}")
         return expected
     if case == "color-copy":
         expected = "PASS color-copy formats=9 pixels=589824 casts=3 cast_pixels=196608"
@@ -984,6 +1035,35 @@ def run_textures(work, identity, env, exe):
             f"4096 queries off/reuse median us={off:.2f}/{reuse:.2f}")
 
 
+def run_near_store(work, identity, env, exe):
+    """Give three sets of options one folder of converted shaders. None may be served a shader of another."""
+    verdict = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
+    # What the translator logs for each set, and only when it runs.
+    arms = {"groups": ((), []), "records": (("RECORDS",), ["LABRECORD 27"]), "near": (("NEAR_ZERO",), ["LABNEAR 27 2"])}
+    stages = 0
+    for step, mode in (("first", "reuse"), ("again", "reuse"), ("compare", "verify")):
+        for arm, (options, marks) in arms.items():
+            check_prefix(work, identity, env)
+            opts = dict(env, DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH=str(work / "Stages"),
+                        **{"DXMT_LAB_" + name: "1" for name in ("BUFFER_GROUPS", "GROUP_LOG", *options)})
+            log = work / f"near-store-{step}-{arm}.out"
+            command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+            text = log.read_text(errors="replace")
+            require(text.splitlines().count(verdict) == 1, f"Wrong pixels in {log}")
+            rows = re.findall(r"(?m)^LABSTORE " + mode + r" lookups=(\d+) hits=(\d+) stored=(\d+) checked=(\d+) "
+                              r"bad=0 mismatches=0 unwritten=0\r?$", text)
+            require(len(rows) == text.count("LABSTORE") == 1, f"Missing or bad store report in {log}")
+            lookups, hits, stored, checked = map(int, rows[0])
+            found = re.findall(r"(?m)^(LAB(?:RECORD|NEAR|CONVERT) .*?)\r?$", text)
+            made = ["LABCONVERT shaders ps 6.0=1 vs 6.0=1 raw loads=0"]
+            require(found == ([] if step == "again" else marks + made), f"Shaders of other options in {log}")
+            require(lookups and (hits, bool(stored), checked) == {
+                "first": (0, True, 0), "again": (lookups, False, 0), "compare": (lookups, False, lookups)}[step],
+                f"Unexpected store use in {log}: {rows[0]}")
+            stages += lookups if step == "first" else 0
+    return f"PASS near-store options={len(arms)} stages={stages} runs={3 * len(arms)}"
+
+
 def run_dss(work, identity, env, exe):
     """Interleave runs of one executable. Time only depth state creation."""
     import statistics
@@ -1121,6 +1201,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
         inputs.add("dispatch.hlsl")
     if "groups" in cases:
         inputs.add("bounds.hlsl")
+    if "records" in cases or set(cases).intersection(NEAR_CASES):
+        inputs.update(("rows.hlsl", "rows.h"))
+    if set(cases).intersection(NEAR_CASES):
+        inputs.add("near.h")
     if "dss" in cases:
         inputs.add("pipelines.cpp")
     for name in sorted(inputs):
@@ -1151,6 +1235,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
             elif case in DXC_CASES:
                 if case == "typed":
                     make_typed(src, drive, env)
+                elif case == "stray":
+                    make_stray(src, drive, env)
                 elif case == "dss" or case in PIPELINE_CASES:
                     if not pipeline_header:
                         tags = 4 if set(cases).intersection(PIPELINE_CASES) else 1
@@ -1184,6 +1270,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 results[case] = run_textures(work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
+            if case == "near-store":
+                results[case] = run_near_store(work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
             if case == "dss":
                 results[case] = run_dss(work, identity, env, programs[case])
                 print(results[case], flush=True)
@@ -1205,8 +1295,14 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 probe_env = dict(env, DXMT_LAB_STAGE_CACHE=PIPELINE_CASES[case])
             if case in PAIR_CASES:
                 probe_env = dict(probe_env, DXMT_LAB_PARALLEL_STAGES="1", DXMT_LAB_PAIR_LOG="1")
-            if case == "groups":
+            if case in ("groups", "records"):
                 probe_env = dict(env, DXMT_LAB_BUFFER_GROUPS="1", DXMT_LAB_GROUP_LOG="1")
+                if case == "records":
+                    probe_env["DXMT_LAB_RECORDS"] = "1"
+            if case == "stray" or case in NEAR_CASES:
+                # The record switch is also on. Near zeros must take its place.
+                probe_env = dict(env, **{"DXMT_LAB_" + option: "1" for option in
+                                         ("BUFFER_GROUPS", "RECORDS", "NEAR_ZERO", "GROUP_LOG")})
             if case == "color-copy":
                 probe_env = dict(env, DXMT_LAB_COLOR="1")
             if case in LEAD_CASES:
@@ -1261,7 +1357,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, dss, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, near, stray, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

@@ -32,7 +32,7 @@ native_shader_check metal-edited --fixture loop --fixture loop-fixed
 native_shader_check metal-final
 ```
 
-The first and final commands check all 22 fixtures. The middle command compares a loop the compiler can expand with a fixed loop it must leave alone. Repeat `--fixture` to select more cases. Focused runs print their count and names. Only those shaders are built and run. Add `--time` for fixtures that support GPU timing.
+The first and final commands check all 37 fixtures. The middle command compares a loop the compiler can expand with a fixed loop it must leave alone. Repeat `--fixture` to select more cases. Focused runs print their count and names. Only those shaders are built and run. Add `--time` for fixtures that support GPU timing.
 
 On this Mac the cold and warm builds linked identical executables. Editing one translator source recompiled one of 26 objects and matched a clean build in two offline trials. Caching saves compile time. Both paths still verify the upstream checkout, apply the patches to a fresh copy, rebuild the selected HLSL and relink the Metal harness.
 

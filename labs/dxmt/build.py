@@ -41,6 +41,8 @@ SOURCE_PATCHES = (
     "50-buffer-views",
     "51-draw-offsets",
     "52-heap-payloads",
+    "53-record-reads",
+    "57-near-zero-reads",
     "58-pass-capture",
     "59-stage-store",
     "61-stall-causes",

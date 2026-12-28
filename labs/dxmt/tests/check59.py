@@ -15,7 +15,8 @@ import subprocess
 import tempfile
 import time
 
-VARIANTS, STORED, SHADERS = 59, 55, 6
+FLAGS = 7  # one bit for each shader option, among them 53's and 57's
+VARIANTS, STORED, SHADERS = 54 + FLAGS, 50 + FLAGS, 6
 HEAD = 288
 
 
@@ -40,13 +41,17 @@ class Lab:
         shutil.copyfile(src / "winemetal/unix/stage_store.h", root / "stage_store.h")
         shutil.copyfile(src / "winemetal/airconv_thunks.h", root / "airconv_thunks.h")
         shutil.copyfile(src / "airconv/airconv_public.h", root / "airconv_public.h")
+        options = section((root / "airconv_public.h").read_text(), "enum SM50_SHADER_FLAG {", "};")
+        self.flags = re.findall(r"(SM50_SHADER_FLAG_\w+) = 1 << \d+,", options)
+        require(len(self.flags) == options.count(" = ") == FLAGS and self.flags[-2:]
+                == ["SM50_SHADER_FLAG_SRV_RECORD_ROW", "SM50_SHADER_FLAG_SRV_NEAR_ZERO"], f"unknown shader options {self.flags}")
         self.first, self.second = (self.compile(name, sanitize) for name in ("first", "second"))
 
     def compile(self, build, sanitize):
         exe = self.root / build
         subprocess.run(["/usr/bin/clang", "-arch", self.arch, "-x", "objective-c", "-std=gnu17", "-O1", "-g", "-Wall", "-Wextra",
                         "-Werror", "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
-                        "-Wno-void-pointer-to-enum-cast", f'-DMOCK_BUILD="{build}"', *(["-fsanitize=" + sanitize,
+                        "-Wno-void-pointer-to-enum-cast", f'-DMOCK_BUILD="{build}"', "-DFLAGS=" + ",".join(self.flags), *(["-fsanitize=" + sanitize,
                         "-fno-sanitize-recover=all"] if sanitize else []), "-I", self.root,
                         Path(__file__).with_name("check59.c"), "-framework", "Foundation", "-o", exe], check=True, timeout=120)
         return exe

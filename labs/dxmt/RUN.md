@@ -116,7 +116,7 @@ The portable check needs a Mac and Xcode's command line tools. It has no GPU, Wi
 python3 -IB labs/dxmt/tests/check59.py grid-launch/driver/experiment/src --full-disk
 ```
 
-It compiles the patched bridge functions against a mock converter that writes every input it receives into its output. A key that misses an input therefore returns visibly wrong output. The cases change one input at a time and cover a second converter build, every damaged byte and truncation of an entry, links in place of files, concurrent and killed writers, the size limit, timestamps that arrive after an entry was removed or replaced, a wrong entry with a valid checksum, a marker that cannot be written, folders that cannot be used, and a handle whose shader memory was already released. On Intel code it also covers the paired conversion of patch 42. `--full-disk` fills a small temporary disk image. The check repeats under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+It compiles the patched bridge functions against a mock converter that writes every input it receives into its output. A key that misses an input therefore returns visibly wrong output. The cases change one input at a time, including every shader option in the source's header, and cover a second converter build, every damaged byte and truncation of an entry, links in place of files, concurrent and killed writers, the size limit, timestamps that arrive after an entry was removed or replaced, a wrong entry with a valid checksum, a marker that cannot be written, folders that cannot be used, and a handle whose shader memory was already released. On Intel code it also covers the paired conversion of patch 42. `--full-disk` fills a small temporary disk image. The check repeats under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
 
 To exercise real shaders, run any offscreen case twice with `DXMT_LAB_STAGE_STORE=reuse` and a private `DXMT_LAB_STAGE_STORE_PATH`, then once with `verify`. Use a new executable name for a fresh system cache. Otherwise an earlier run can make the first result look fast.
 
@@ -214,6 +214,40 @@ whose byte offset wraps to zero if multiplied in 32 bits before validation.
 `LABREAD 7 1 5` confirms that the shader compiler actually grouped seven
 pairs, one triple and five four-word reads. Leave `DXMT_LAB_GROUP_LOG`
 unset for normal use.
+
+Add `--case records` for the same checks on 36, 64, 140 and 2,048-byte
+strides with `DXMT_LAB_RECORDS=1`. `LABRECORD 27` confirms that 27 loads used
+the check for a whole record.
+
+With [patch 57](patches/57-near-zero-reads.patch), add `--case near
+--case near-committed --case near-placed --case near-written`. They also set
+`DXMT_LAB_NEAR_ZERO=1`. Each checks 3,851,232 pixels, half of them from a
+second run of the same command list after its records change. `near` reads one
+upload buffer. The others end every buffer with its last record and refill it
+on a copy queue. `near-placed` first poisons a full heap through an
+overlapping buffer and render target, and checks that nothing can be placed
+past its end. `near-written` first clears each buffer and stores past its end
+on a compute queue. `LABNEAR 27 2` confirms 27 loads with one check and two
+whose field offset is not a constant. `LABRECORD` must not appear.
+
+Also add `--case stray`. It stores and runs atomics up to 32 KiB past the end
+of a view and just below a 4 GiB offset, from compute, pixel, vertex and
+geometry shaders in shader model 5 and 6.2. Each of the 234 writer runs must
+fill its own view, change nothing else in the buffer and leave the zeros
+intact. The 22 reader runs load past a live view and from null views with
+nonzero memory around them. The driver does not check the loads of shader model
+6.2, so past the end of a live view those are not judged. The case also writes
+a little too much into two mapped buffers and requires a logged refusal of a 16
+GiB buffer. Wine's HLSL compiler has no atomics on raw buffers, so shader model
+5 uses structured ones.
+
+`--case near-store` needs patch 59. It runs the `near` program with grouped
+reads, with `DXMT_LAB_RECORDS` and with `DXMT_LAB_NEAR_ZERO`, and gives all
+three one folder of converted shaders. In the first round no set may find a
+shader of another. In the second every shader comes from the store. In the
+third each one is converted again and compared. The pixels are checked in
+all nine runs. The conversion counts must match: two shaders in the first and
+third rounds, and no line in the second.
 
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106

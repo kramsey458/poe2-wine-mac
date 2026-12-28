@@ -254,6 +254,58 @@ The native `edges` case cycles through all 4,096 combinations of three four-bit 
 
 On one M5 Pro with grouped reads in both variants, `quad-records` saved a median 0.73 ms at full coverage and 0.28 ms at medium coverage. It cost 0.11 ms with heavy discard. The simpler `quad` material saved 0.25 ms at full coverage. The numbers cover individual synthetic draws. A scene can contain many different materials and coverage patterns.
 
+Leave the exit off for a game until its own shaders have been measured. On the lit effect in `overlap` it cost 2–4% when most pixels survived and saved nothing measurable when few did. Under normal math it also changed 1–36 of 6.65 million color words there, by one or two steps of the packed format. The new branch lets Metal combine the final color arithmetic differently. Marking only that arithmetic `precise` in the fixture removed every difference, and strict math showed none. The translator cannot promise identical pixels while a shader allows fast math. `DXMT_LAB_PIXEL_LOOPS` changed no word in any fixture.
+
+## Check a long record once
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_RECORDS=1` in a lab process with a matching source-built bridge. The switch defaults to off, and the Finder launcher does not set it. Grouped reads check a structured record once per 32 bytes, because an invalid index has to land inside a 32-byte zero row. With this switch each shader-visible resource heap ends in 2,048 zero bytes, the longest stride D3D12 allows. Every field of a record longer than 32 bytes can then share one check and one base address. Shorter records keep the same compiled bytes. The flag is part of the shader cache key.
+
+It applies where grouped reads apply: structured SRVs in descriptor tables with constant field offsets, in DXIL graphics shaders. Compute shaders are unchanged.
+
+The native `overlap` and `overlap-strict` fixtures blend 1, 4 or 16 layers of an original effect shader with a loop over 64-byte light records. They draw full-screen layers, sprites and small triangles, and check derivatives and discarded pixels. Both variants use grouped reads and the quad exit. Every one of 159,694,848 words matched in each math mode. `rows` compares 36, 64, 140 and 2,048-byte strides with a CPU reference, including invalid indices and null views. `short` requires identical compiled bytes for short records.
+
+On one M5 Pro, six runs of 20 paired blocks gave these median GPU savings per submission:
+
+| Fixture, 3% cutoff | Layers | Normal math | Strict math |
+| --- | ---: | ---: | ---: |
+| Full screen | 1 | 0.015 of 0.535 ms | 0.020 of 0.593 ms |
+| Full screen | 4 | 0.058 of 1.993 ms | 0.081 of 2.225 ms |
+| Full screen | 16 | 0.223 of 7.582 ms | 0.299 of 8.505 ms |
+| Sprites | 16 | 0.247 of 11.072 ms | 0.399 of 12.268 ms |
+| Small triangles | 16 | 0.085 of 3.433 ms | 0.106 of 3.762 ms |
+
+Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material saved 0.12 of 5.13 ms at full coverage. These are synthetic GPU timings. They do not predict a frame rate.
+
+## Read zeros by index instead of by pointer
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off, and the Finder launcher does not set it. It takes the place of `DXMT_LAB_RECORDS`.
+
+D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the unused third word of the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
+
+The zeros are outside the resource. A committed buffer gets a longer allocation, with the zeros in its last 2,048 bytes. A 256-byte buffer then takes 2,304 bytes, one of 16 KiB takes 32 KiB and one of 64 KiB takes 80 KiB. A heap that accepts buffers gets one extra 16 KiB page, which no resource can be placed on. `GetDesc`, views, copies and clears keep the requested size. Creation fails with a message in the log if the zeros cannot be allocated, or if a buffer or heap reaches 16 GiB, the range of the 32-bit index. A view that is empty or misaligned, or that starts past the zeros, becomes a null view. The last two are logged. A null view has a null pointer, as it does without the switch.
+
+The switch also adds bounds checks. D3D12 drops a write or an atomic past the end of a view in a descriptor table. The original translator checks shader model 5 stores, but not atomics of either shader format or the raw stores that shader model 6.2 and later uses for structured buffers too. Without a check, a valid program could overwrite the zeros. With the switch on, atomics and raw stores are checked in pixel, vertex, geometry and compute shaders, and their byte offsets of 2 GiB or more no longer count as negative. Reads change only in pixel shaders.
+
+Shader model 6.2 and later reads records with raw loads. The original translator does not check those, so there is nothing for the switch to save, and a read past the end of a view returns whatever lies there. The switch leaves these loads as they are, because a read cannot harm the zeros. A check would return zero, but even one check per record cost 2.1% to 2.8% in `overlap`, and one per component 75% to 97%. A null view returned zero in every stage tested.
+
+An invalid program can still reach the zeros through a root descriptor, which has no bounds, or through a mapped pointer that runs far past the end of a buffer. Out-of-range reads of that buffer would then return its data instead of zero. On Windows a small overrun is harmless because buffers occupy whole 64 KiB blocks. Here the gap that rounding leaves in front of the zeros absorbs it. Two kinds of buffer have no gap: up to 14 KiB, a size that is a multiple of 256 bytes, and above that, a size 2,048 bytes short of a multiple of 16 KiB.
+
+`rows` compares the reads with a CPU reference. One variant puts the row more than 8 GiB away and marks it, to show that the index is not sign-extended. The `forward` fixtures shade a larger material with 144-byte and 160-byte records, and `forward-dynamic` adds offsets that vary. The five `overlap` and `forward` fixtures of shader model 6.0 each matched all 319,389,696 words. The two of 6.2, `overlap-raw` and `forward-raw`, compile to the same bytes with the switch on and off. The [D3D12 cases](RUN.md) try to dirty the zeros through aliasing, stores, atomics, clears and other queues. The driver compiles no tessellation shaders, so the checks in those stages have not run.
+
+On one M5 Pro, three runs of 20 paired blocks gave these median GPU savings per submission over grouped reads. All rows use the 3% cutoff.
+
+| Fixture | Layers | Normal math | Strict math |
+| --- | ---: | ---: | ---: |
+| `overlap`, full screen | 16 | 0.681 of 7.672 ms | 0.720 of 8.547 ms |
+| `overlap`, sprites | 16 | 0.886 of 11.136 ms | 1.104 of 12.563 ms |
+| `overlap`, small triangles | 16 | 0.239 of 3.453 ms | 0.274 of 3.763 ms |
+| `forward`, full screen | 4 | 0.238 of 4.251 ms | 0.247 of 6.328 ms |
+| `forward`, sprites | 4 | 0.291 of 5.857 ms | 0.276 of 8.748 ms |
+| `forward-dynamic`, full screen | 4 | 0.321 of 4.420 ms | not measured |
+| `forward-dynamic`, sprites | 4 | 0.444 of 6.090 ms | not measured |
+
+`overlap` sprites at a 60% cutoff saved under 1%. The material with 48-byte records saved 0.177 of 5.139 ms at full coverage. The materials with shorter records (`near-short`, `near-loop`) did not change measurably. These are synthetic GPU timings and do not predict a frame rate.
+
 ## Share structured record addresses in 0.9.0
 
 The grouped reader now handles scalar and nonadjacent fields. Adjacent fields can share a bounds check and base address even when loaded in separate instructions. The translator keeps the requested word order, skips unused lanes and starts a fresh group when a load would run past the eight-word zero row. This keeps large invalid indices from wrapping back to the start of a view. Failed heap allocations return an error before the driver writes the zero row.

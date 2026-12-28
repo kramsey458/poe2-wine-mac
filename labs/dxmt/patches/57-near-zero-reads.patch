@@ -1,0 +1,775 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -32,6 +32,7 @@
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/Transforms/Utils/LoopUtils.h"
+ #include "llvm/Transforms/Utils/UnrollLoop.h"
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ 
+@@ -422,7 +423,50 @@
+   }
+   if (std::getenv("DXMT_LAB_GROUP_LOG"))
+     std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
++}
++
++// Taken when a conversion succeeds. A shader that the stage store already has
++// is not converted in reuse mode and does not count. Verify mode converts all.
++static std::atomic<unsigned> converted[6][256], converted_total, raw_loads;
++
++static bool countsConversions() {
++  static const bool on = [] {
++    const char *s = std::getenv("DXMT_LAB_GROUP_LOG");
++    return s && s[0] == '1' && !s[1];
++  }();
++  return on;
++}
++static void reportConversions() {
++  static constexpr const char *stages[] = {"ps", "vs", "gs", "hs", "ds", "cs"};
++  std::string line = "\nLABCONVERT shaders";
++  for (unsigned type = 0; type < 6; ++type) {
++    bool named = false;
++    for (unsigned model = 0; model < 256; ++model)
++      if (unsigned n = converted[type][model]) {
++        line += named ? " " : std::string(" ") + stages[type] + " ";
++        line += std::to_string(model >> 4) + "." + std::to_string(model & 15) + "=" + std::to_string(n);
++        named = true;
++      }
++  }
++  std::fprintf(stderr, "%s raw loads=%u\n", line.c_str(), raw_loads.load());
+ }
++__attribute__((destructor)) static void reportConversionsAtExit() {
++  if (converted_total)
++    reportConversions();
++}
++void countRawLoads(unsigned loads) {
++  if (countsConversions())
++    raw_loads += loads;
++}
++void countConversion(unsigned type, unsigned model) {
++  if (!countsConversions())
++    return;
++  if (type < 6 && model < 256)
++    ++converted[type][model];
++  // Also now and then, in case the process never gets to exit.
++  if (++converted_total % 256 == 0)
++    reportConversions();
++}
+ 
+ // These DX12 helpers match the upstream MSAD and sample-position MSL.
+ // Building directly in the destination LLVM context also preserves typed
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -9,6 +9,12 @@
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
+ void retirePixelQuads(llvm::Function &fn);
+ 
++// With DXMT_LAB_GROUP_LOG=1, count converted shaders by stage and shader
++// model, and the raw loads in them. The type is D3D10_SB_TOKENIZED_PROGRAM_TYPE
++// and the model is major * 16 + minor.
++void countConversion(unsigned type, unsigned model);
++void countRawLoads(unsigned loads);
++
+ void linkMSAD(llvm::Module &M);
+ 
+ void linkSamplePos(llvm::Module &M);
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -273,6 +273,7 @@
+   SM50_SHADER_FLAG_PIXEL_LOOPS = 1 << 3,
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
++  SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -281,7 +281,7 @@
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset
+     );
+ 
+-    llvm::Value *zero = nullptr;
++    llvm::Value *zero = nullptr, *near = nullptr;
+     if (Builder.hasSRVZeroRow() && SRV.structure_stride) {
+       // The fourth word is populated only by the matching D3D12 heap.
+       auto &b = Builder.builder;
+@@ -290,8 +290,12 @@
+       auto *entry = llvm::StructType::get(Builder.getContext(), {type, b.getInt64Ty(), b.getInt64Ty(), type});
+       auto *table = b.CreatePointerCast(HeapPointer, entry->getPointerTo(2));
+       zero = b.CreateLoad(type, b.CreateGEP(entry, table, {slot, Builder.getInt(3)}));
++      if (Builder.hasSRVNearZero())
++        near = b.CreateTrunc(
++            b.CreateLoad(b.getInt64Ty(), b.CreateGEP(entry, table, {slot, Builder.getInt(2)})), Builder.getIntTy()
++        );
+     }
+-    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero};
++    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false, zero, near};
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -390,6 +390,8 @@
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
+           .srvZeroRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_ZERO_ROW),
+           .srvRecordRow = bool(shader_flags & SM50_SHADER_FLAG_SRV_RECORD_ROW),
++          .srvNearZero = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+@@ -513,6 +515,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+@@ -681,6 +684,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+@@ -991,6 +995,7 @@
+ 
+   auto sm50_shader = std::make_unique<SM50ShaderInternal>();
+   sm50_shader->shader_type = CodeParser.ShaderType();
++  sm50_shader->shader_model = CodeParser.ShaderMajorVersion() * 16 + CodeParser.ShaderMinorVersion();
+   auto shader_info = &(sm50_shader->shader_info);
+ 
+   {
+@@ -1369,6 +1374,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(shader->shader_type, shader->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+@@ -1468,6 +1474,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(((SM50ShaderInternal *)pVertexShader)->shader_type, ((SM50ShaderInternal *)pVertexShader)->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+@@ -1528,6 +1535,7 @@
+ 
+   pModule.reset();
+ 
++  countConversion(((SM50ShaderInternal *)pGeometryShader)->shader_type, ((SM50ShaderInternal *)pGeometryShader)->shader_model);
+   *ppBitcode = (sm50_bitcode_t)compiled;
+   return 0;
+ }
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -354,6 +354,7 @@
+   dxil::EntryPoint dxil_entry;
+   std::vector<std::function<void(SignatureContext &)>> signature_handlers;
+   microsoft::D3D10_SB_TOKENIZED_PROGRAM_TYPE shader_type;
++  uint32_t shader_model = 0; // major * 16 + minor
+   /* for domain shader, it refers to patch constant input count */
+   uint32_t max_input_register = 0;
+   uint32_t max_output_register = 0;
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -180,6 +180,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+@@ -616,6 +617,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -330,6 +330,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+@@ -967,6 +968,7 @@
+       {
+           .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
+           .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++          .checkBuffers = bool(shader_flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO),
+       },
+       builder, nulldbg
+   );
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -926,6 +926,7 @@
+   shader->dxil_entry = entry;
+ 
+   const char *stage = info.shader_model.stage.c_str();
++  shader->shader_model = info.shader_model.major * 16 + info.shader_model.minor;
+   if (info.shader_model.stage == "cs") {
+     shader->shader_type = microsoft::D3D11_SB_COMPUTE_SHADER;
+   } else if (info.shader_model.stage == "vs") {
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -111,6 +111,8 @@
+   bool defuseFma = false;
+   bool srvZeroRow = false;
+   bool srvRecordRow = false;
++  bool srvNearZero = false;
++  bool checkBuffers = false;
+ };
+ 
+ class AIRBuilder {
+@@ -125,6 +127,12 @@
+   bool hasSRVZeroRow() const { return options.srvZeroRow; }
+ 
+   bool hasSRVRecordRow() const { return options.srvZeroRow && options.srvRecordRow; }
++
++  bool hasSRVNearZero() const { return options.srvZeroRow && options.srvNearZero; }
++
++  // Zeros behind a buffer are only safe if no write through a view can leave
++  // that view. The original atomics and raw stores can.
++  bool checksBuffers() const { return options.checkBuffers; }
+ 
+   /* Texture Operations */
+ 
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -33,6 +33,8 @@
+   uint32_t StructureStride;
+   bool GlobalCoherent;
+   llvm::Value *ZeroRow = nullptr;
++  // Words from Pointer to 2048 zero bytes behind the same resource.
++  llvm::Value *NearZero = nullptr;
+ };
+ 
+ struct CounterDescriptor {
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -2432,7 +2432,8 @@
+ 
+   if (Buf) {
+     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
++    auto Ptr = air.checksBuffers() ? CreateGEPInt32WithBoundCheck(Buf.getValue(), IntPtrOffset)
++                                   : ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
+     auto Value = air.CreateAtomicRMW(Op, Ptr, LoadOperand(atomic.src, kMaskComponentX));
+     StoreOperand(atomic.dst_original, Value);
+     return;
+@@ -2491,7 +2492,8 @@
+ 
+   if (Buf) {
+     auto IntPtrOffset = LoadAtomicOpAddress(Buf.getValue(), atomic.dst_address);
+-    auto Ptr = ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
++    auto Ptr = air.checksBuffers() ? CreateGEPInt32WithBoundCheck(Buf.getValue(), IntPtrOffset)
++                                   : ir.CreateGEP(ir.getInt32Ty(), Buf->Pointer, {IntPtrOffset});
+     auto Value = ir.CreateAtomicCmpXchg(
+         Ptr, LoadOperand(atomic.src0, kMaskComponentX), LoadOperand(atomic.src1, kMaskComponentX), {},
+         AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1,6 +1,7 @@
+ #include "dxil_converter_base.hpp"
+ 
+ #include "../airconv_error.hpp"
++#include "../airconv_context.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "dxil_constants.hpp"
+ 
+@@ -135,6 +136,9 @@
+     std::fprintf(stderr, "LABREAD %u %u %u\n", read_pairs_, read_triples_, read_quads_);
+   if (read_records_ && group_log && group_log[0] == '1' && !group_log[1])
+     std::fprintf(stderr, "LABRECORD %u\n", read_records_);
++  if ((near_records_ || near_words_) && group_log && group_log[0] == '1' && !group_log[1])
++    std::fprintf(stderr, "LABNEAR %u %u\n", near_records_, near_words_);
++  countRawLoads(raw_loads_);
+   return block_map_[&entry.function->getEntryBlock()];
+ }
+ 
+@@ -1180,6 +1184,20 @@
+   );
+ }
+ 
++// Give a raw component that is not completely inside its view the null address,
++// as the word accesses above do.
++llvm::Value *
++Converter::CheckRawAccess(dxbc::BufferDescriptor &Buffer, llvm::Value *Ptr, llvm::Value *ByteOffset, unsigned Component) {
++  if (!air.checksBuffers() || !Buffer.Metadata)
++    return Ptr;
++  const unsigned Size = Ptr->getType()->getNonOpaquePointerElementType()->getScalarSizeInBits() / 8;
++  auto *End = ir.getInt32((Component + 1) * Size);
++  auto *Length = ir.CreateTrunc(Buffer.Metadata, air.getIntTy());
++  // Subtract from the length. The sum with the offset could wrap.
++  auto *Inside = ir.CreateAnd(ir.CreateICmpUGE(Length, End), ir.CreateICmpULE(ByteOffset, ir.CreateSub(Length, End)));
++  return ir.CreateSelect(Inside, Ptr, llvm::Constant::getNullValue(Ptr->getType()));
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::EmitBufferStore(CallInst &Call) {
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+@@ -1323,7 +1341,15 @@
+     unsigned within = (field % 8) + span <= 8 ? field % 8 : 0;
+     auto *start = ir.CreateMul(*Index, ir.getInt32(Buffer->StructureStride / 4));
+     Value *ptr = nullptr;
+-    if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
++    if (Buffer->NearZero && Buffer->StructureStride <= 2048) {
++      // Zeros at a known distance behind this resource let an invalid index
++      // pick another index instead of another pointer. The base then stays
++      // the same for every pixel that uses this descriptor.
++      auto *index = ir.CreateSelect(ir.CreateICmpULT(*Index, length), start, Buffer->NearZero);
++      ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      within = field;
++      ++near_records_;
++    } else if (air.hasSRVRecordRow() && Buffer->StructureStride > 32 && Buffer->StructureStride <= 2048) {
+       // These heaps end in 2048 zero bytes, the largest legal D3D12 stride.
+       // Every field of a longer record can then share one check. Choose the
+       // base and the first word apart so the reads keep a 32-bit index.
+@@ -1349,6 +1375,17 @@
+       ++read_triples_;
+     else if (mask == 15)
+       ++read_quads_;
++  } else if (Handle->resource_class == ResourceClass::SRV && Buffer->NearZero && Buffer->Metadata && !Coherent) {
++    // The field is not a constant. Keep one check for every word, and give
++    // the word that fails it the index of a zero.
++    auto *length = ir.CreateLShr(ir.CreateTrunc(Buffer->Metadata, ir.getInt32Ty()), 2);
++    for (unsigned i = 0; i < 4; i++) {
++      auto *word = ir.CreateAdd(Base, ir.getInt32(i));
++      auto *index = ir.CreateSelect(ir.CreateICmpULT(word, length), word, Buffer->NearZero);
++      auto *p = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {ir.CreateZExt(index, ir.getInt64Ty())});
++      Words = ir.CreateInsertElement(Words, ir.CreateLoad(ir.getInt32Ty(), p), uint64_t(i));
++    }
++    ++near_words_;
+   } else {
+     for (unsigned i = 0; i < 4; i++) {
+       auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
+@@ -1598,9 +1635,11 @@
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+   auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
+   auto *TyElement = (*Component0)->getType();
++  // An offset of 2 GiB or more is not negative.
++  auto *Offset = air.checksBuffers() ? ir.CreateZExt(ByteOffset, ir.getInt64Ty()) : ByteOffset;
+   auto Base = ir.CreatePointerCast(
+       ir.CreateGEP(
+-          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
++          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {Offset}
+       ),
+       TyElement->getPointerTo(BufferAddrSpace)
+   );
+@@ -1611,7 +1650,7 @@
+     auto Component = Get(Call.getArgOperand(4 + i));
+     if (!Component)
+       return Component.takeError();
+-    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
++    auto *Ptr = CheckRawAccess(*Buffer, ir.CreateConstGEP1_32(TyElement, Base, i), ByteOffset, i);
+     if (Coherent)
+       air.CreateDeviceCoherentStore(*Component, Ptr);
+     else
+@@ -1637,6 +1676,9 @@
+   if (!Mask)
+     return unsupported("dxil: non-constant rawBufferLoad mask");
+ 
++  // Even one index check for the whole load costs more than this. A read cannot
++  // harm the zeros behind a buffer, so none of these loads is checked.
++  ++raw_loads_;
+   Value *ByteOffset = *Index;
+   if (Buffer->StructureStride != 0) {
+     auto ElementOffset = Get(Call.getArgOperand(3));
+@@ -2488,7 +2530,8 @@
+       ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
+     }
+     auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
+-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
++    auto *Ptr = air.checksBuffers() ? CreateGEPInt32WithBoundCheck(*Buffer, Index)
++                                    : ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
+     auto Value = air.CreateAtomicRMW(BinOp, Ptr, *NewValue);
+     if (!Value)
+       return unsupported("dxil: atomic operation failed");
+@@ -2553,7 +2596,8 @@
+       ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
+     }
+     auto Index = ir.CreateLShr(ByteOffset, ir.getInt32(2));
+-    auto *Ptr = ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
++    auto *Ptr = air.checksBuffers() ? CreateGEPInt32WithBoundCheck(*Buffer, Index)
++                                    : ir.CreateGEP(ir.getInt32Ty(), Buffer->Pointer, {Index});
+     auto Result = ir.CreateAtomicCmpXchg(
+         Ptr, *Compare, *NewValue, MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic
+     );
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -41,6 +41,8 @@
+   llvm::air::AIRBuilder &air;
+   const EntryPoint &entry;
+   unsigned read_pairs_ = 0, read_triples_ = 0, read_quads_ = 0, read_records_ = 0;
++  unsigned near_records_ = 0, near_words_ = 0;
++  unsigned raw_loads_ = 0;
+ 
+   const llvm::Function *pcf_ = nullptr;
+   uint32_t output_control_point_count_ = 0;
+@@ -74,6 +76,9 @@
+   llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
+   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
+   llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
++  llvm::Value *CheckRawAccess(
++      dxbc::BufferDescriptor &Buffer, llvm::Value *Ptr, llvm::Value *ByteOffset, unsigned Component
++  );
+ 
+   llvm::Error TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *ReturnBB);
+   llvm::Expected<llvm::Value *> TranslateInstruction(llvm::Instruction *Inst);
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -65,6 +65,10 @@
+ 
+     if (validate_only)
+       return S_FALSE;
++    if (UseNearZeroReads() && desc_.Width >= kNearZeroReach) {
++      ERR("D3D12Buffer: no 32-bit reach across ", desc_.Width, " bytes");
++      return E_OUTOFMEMORY;
++    }
+     buffer = new Buffer(desc_.Width, device_->GetMTLDevice(), /* concurrent_views */ true);
+ 
+     Flags<BufferAllocationFlag> flags;
+@@ -75,10 +79,15 @@
+         pHeap->buffer_pages->observe(Offset, allocation_bytes >= desc_.Width ? allocation_bytes : 0);
+       if (pHeap->has_buffers)
+         pHeap->has_buffers->store(true, std::memory_order_release);
+-      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
++      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset, pHeap->zero_address));
+     } else {
+-      buffer->rename(buffer->allocate(flags));
++      buffer->rename(buffer->allocate(flags, UseNearZeroReads() ? kNearZeroBytes : 0));
+     }
++    if (UseNearZeroReads() && !NearZeroWords(buffer->current()->gpuAddress(), buffer->current()->zeroAddress())) {
++      ERR("D3D12Buffer: no zeros behind ", desc_.Width, " bytes");
++      buffer = nullptr; // not yet registered
++      return E_OUTOFMEMORY;
++    }
+     device_->RegisterResidencyAndVA(buffer->current());
+ 
+     return S_OK;
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -134,7 +134,7 @@
+ 
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+       const auto bytes = desc_.NumDescriptors * sizeof(ShaderVisibleDescriptorGPUStorage);
+-      const size_t rows = UseWholeRecordReads() ? 2048 / sizeof(ShaderVisibleDescriptorGPUStorage) : 1;
++      const size_t rows = UseWholeRecordReads() || UseNearZeroReads() ? 2048 / sizeof(ShaderVisibleDescriptorGPUStorage) : 1;
+       const auto tail = UseGroupedBufferReads() ? rows * sizeof(ShaderVisibleDescriptorGPUStorage) : 0;
+       buffer_ = new Buffer(bytes + tail, device_->GetMTLDevice());
+ 
+@@ -344,6 +344,21 @@
+         gpu_storage.SRVBuffer.metadata = 0;
+       }
+       gpu_storage.SRVBuffer.padding = zero_address_;
++      if (UseNearZeroReads()) {
++        // The distance is relative to the view, so a copy stays valid.
++        const bool empty = !Buffer || !Slice.byteLength;
++        std::optional<uint32_t> words;
++        if (!empty)
++          words = NearZeroWords(gpu_storage.SRVBuffer.pointer, Buffer->current()->zeroAddress());
++        if (words) {
++          gpu_storage.SRVBuffer.counter_pointer = *words;
++        } else {
++          if (!empty)
++            ERR("D3D12DescriptorHeap: buffer view at ", Slice.byteOffset, " reads as zero");
++          // Like a null view. Its near reads stay within the first 2 KiB.
++          gpu_storage.SRVBuffer = {0, 0, 0, zero_address_};
++        }
++      }
+     }
+     publish(Index, Type::SRVBuffer);
+     return S_OK;
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -22,6 +22,7 @@
+ #include "dxmt_texture.hpp"
+ #include <atomic>
+ #include <memory>
++#include <optional>
+ #include "util_env.hpp"
+ #include <cstdint>
+ #include <type_traits>
+@@ -74,6 +75,28 @@
+   return enabled;
+ }
+ 
++// Keep zeros behind every buffer resource. An invalid structured read can
++// then change its index and leave the base pointer alone.
++inline bool
++UseNearZeroReads() {
++  static const bool enabled = UseGroupedBufferReads() && env::getEnvVar("DXMT_LAB_NEAR_ZERO") == "1";
++  return enabled;
++}
++
++// The largest legal structure stride, and how far a 32-bit word index gets.
++constexpr uint64_t kNearZeroBytes = 2048;
++constexpr uint64_t kNearZeroReach = uint64_t(1) << 34;
++
++// Words from the start of a view to the zeros behind its resource. Without a
++// value the shader cannot get there, so the view must not be used as it is.
++inline std::optional<uint32_t>
++NearZeroWords(uint64_t view, uint64_t zeros) {
++  const uint64_t bytes = zeros - view;
++  if (!view || zeros < view || bytes % 4 || bytes >= kNearZeroReach)
++    return {};
++  return uint32_t(bytes / 4);
++}
++
+ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
+   SIZE_T Tag        : 5;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -133,6 +133,8 @@
+   }
+ 
+   WMT::Reference<WMT::Heap> heap;
++  WMT::Reference<WMT::Buffer> zeros;
++  uint64_t zero_address = 0;
+   std::shared_ptr<std::atomic_bool> has_buffers;
+   std::shared_ptr<HeapBufferPages> buffer_pages;
+ };
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
++#include <cstring>
+ 
+ namespace dxmt {
+ 
+@@ -32,6 +33,7 @@
+   ~MTLD3D12HeapImpl() {
+     if (heap)
+       device_->UnregisterResidency(heap);
++    zeros = {};
+     heap = {};
+   }
+ 
+@@ -85,13 +87,37 @@
+ 
+     WMTHeapInfo info;
+     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
+-    info.size = size_aligned;
++    // One page of zeros behind the heap. GetDesc and every capacity check
++    // use the requested size, so no resource can be placed on it.
++    const bool near_zero = UseNearZeroReads() && !(pDesc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
++    if (near_zero && size_aligned >= kNearZeroReach) {
++      ERR("D3D12Heap: no 32-bit reach across ", size_aligned, " bytes");
++      return E_OUTOFMEMORY;
++    }
++    info.size = size_aligned + (near_zero ? DXMT_PAGE_SIZE : 0);
+     info.sparse_page_size = WMTSparsePageSize16;
+     info.type = WMTHeapTypePlacement;
+ 
+     heap = device_->GetMTLDevice().newHeap(info);
+     if (!heap)
+       return E_OUTOFMEMORY;
++    if (near_zero) {
++      WMTBufferInfo row;
++      row.memory.set(0);
++      row.length = DXMT_PAGE_SIZE;
++      row.options = WMTResourceHazardTrackingModeUntracked;
++      zeros = heap.newBuffer(row, size_aligned);
++      auto *bytes = zeros ? row.memory.get_accessible_or_null() : nullptr;
++      if (!bytes || !row.gpu_address) {
++        ERR("D3D12Heap: no zeros behind ", size_aligned, " bytes");
++        zeros = {};
++        heap = {}; // not yet registered
++        return E_OUTOFMEMORY;
++      }
++      constexpr uint64_t gap = DXMT_PAGE_SIZE - kNearZeroBytes;
++      std::memset(static_cast<char *>(bytes) + gap, 0, kNearZeroBytes);
++      zero_address = row.gpu_address + gap;
++    }
+ 
+     // Track one local heap, including all aliasing offsets. External
+     // allocations on a shared heap are outside this device's knowledge.
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "Metal.hpp"
+ #include "com/com_pointer.hpp"
++#include "d3d12_descriptor_heap.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
+@@ -51,7 +52,8 @@
+     rootsig.next = nullptr;
+ 
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = {};
++    // Compute keeps the original reads. It must still leave the zeros alone.
++    common.flags = UseNearZeroReads() ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : SM50_SHADER_FLAG{};
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = &rootsig;
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -55,6 +55,7 @@
+               metal.supportsFamily(WMTGPUFamilyApple9);
+   return SM50_SHADER_FLAG((UseGroupedBufferReads() ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
+                           (UseWholeRecordReads() ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
++                          (UseNearZeroReads() ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) |
+                           (expand ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
+                           (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -23,13 +23,16 @@
+ #include "util_math.hpp"
+ #include "wsi_platform.hpp"
+ #include <cassert>
++#include <cstring>
+ #include <mutex>
+ 
+ namespace dxmt {
+ 
+ std::atomic_uint64_t global_buffer_seq = {0};
+ 
+-BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
++BufferAllocation::BufferAllocation(
++    WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint64_t zero_bytes
++) :
+     info_(info),
+     flags_(flags) {
+   // (sub)allocate a minimum of 256B buffer so that texture can be created
+@@ -40,6 +43,14 @@
+     suballocation_count_ = DXMT_PAGE_SIZE / suballocation_size_;
+     info_.length = DXMT_PAGE_SIZE;
+   }
++  // The resource and its views keep their size. Only the allocation grows.
++  // Round it up and put the zeros last, so a short overrun by the CPU lands in
++  // the gap. Only a small buffer of a multiple of 256 bytes has none.
++  if (zero_bytes) {
++    info_.length = align(info_.length, 16) + zero_bytes;
++    info_.length = align(info_.length, info_.length > DXMT_PAGE_SIZE ? DXMT_PAGE_SIZE : 256);
++  }
++  const uint64_t zero_offset = info_.length - zero_bytes;
+   fenceTrackers.resize(suballocation_count_);
+   if (flags_.test(BufferAllocationFlag::CpuPlaced)) {
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+@@ -48,14 +59,19 @@
+   obj_ = device.newBuffer(info_);
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
++  if (zero_bytes && obj_ && gpuAddress_ && mappedMemory_) {
++    std::memset(reinterpret_cast<char *>(mappedMemory_) + zero_offset, 0, zero_bytes);
++    zeroAddress_ = gpuAddress_ + zero_offset;
++  }
+ };
+ 
+ BufferAllocation::BufferAllocation(
+     WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
+-    uint64_t heap_offset
++    uint64_t heap_offset, uint64_t zero_address
+ ) :
+     info_(info),
+-    flags_(flags) {
++    flags_(flags),
++    zeroAddress_(zero_address) {
+   info_.length = info_.length;
+   suballocation_size_ = info_.length;
+   if (flags_.test(BufferAllocationFlag::SuballocateFromOnePage)) {
+@@ -196,7 +212,7 @@
+ }
+ 
+ Rc<BufferAllocation>
+-Buffer::allocate(Flags<BufferAllocationFlag> flags) {
++Buffer::allocate(Flags<BufferAllocationFlag> flags, uint64_t zero_bytes) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+@@ -211,11 +227,13 @@
+   info.memory.set(0);
+   info.length = length_;
+   info.options = options;
+-  return new BufferAllocation(device_, info, flags);
++  return new BufferAllocation(device_, info, flags, zero_bytes);
+ };
+ 
+ Rc<BufferAllocation>
+-Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset) {
++Buffer::allocate(
++    Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset, uint64_t zero_address
++) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   if (flags.test(BufferAllocationFlag::CpuWriteCombined)) {
+     options |= WMTResourceOptionCPUCacheModeWriteCombined;
+@@ -231,7 +249,7 @@
+   info.length = length_;
+   info.options = options;
+   flags.set(BufferAllocationFlag::AllocatedOnHeap);
+-  return new BufferAllocation(device_, info, flags, heap, heap_offset);
++  return new BufferAllocation(device_, info, flags, heap, heap_offset, zero_address);
+ };
+ 
+ Rc<BufferAllocation>
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -117,6 +117,13 @@
+     return gpuAddress_;
+   }
+ 
++  // Start of the zero bytes behind this resource, or 0. They are outside its
++  // length, and only a D3D12 buffer that asked for them has any.
++  uint64_t
++  zeroAddress() const noexcept {
++    return zeroAddress_;
++  }
++
+   void
+   useSuballocation(uint32_t suballocation) noexcept {
+     current_suballocation_ = suballocation;
+@@ -154,10 +161,12 @@
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
+ 
+ private:
+-  BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);
+   BufferAllocation(
++      WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, uint64_t zero_bytes
++  );
++  BufferAllocation(
+       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMT::Heap heap,
+-      uint64_t heap_offset
++      uint64_t heap_offset, uint64_t zero_address
+   );
+   void free();
+ 
+@@ -173,6 +182,7 @@
+ 
+   void *mappedMemory_;
+   uint64_t gpuAddress_;
++  uint64_t zeroAddress_ = 0;
+   uint32_t current_suballocation_ = 0;
+   uint32_t suballocation_size_;
+   uint32_t suballocation_count_ = 1;
+@@ -192,8 +202,9 @@
+     return current_.ptr();
+   }
+ 
+-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
+-  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
++  Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, uint64_t zero_bytes = 0);
++  Rc<BufferAllocation>
++  allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset, uint64_t zero_address = 0);
+ 
+   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+ 

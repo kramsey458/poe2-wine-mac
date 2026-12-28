@@ -734,6 +734,7 @@ class Record(Case):
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
+                              ("read-log", "GROUP_LOG"),
                               ("pixels", "PASSES_PIXELS"), ("effect-tiles", "EFFECT_TILES"), ("effect-tiles-abba", "EFFECT_TILES")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
@@ -767,7 +768,13 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES"} & set(self.env))
+        names = {"record-reads": "DXMT_LAB_RECORDS", "near-zero-reads": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
+        self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
+        for option, name in names.items():
+            self.run_tool("record", "none", "--option", option)
+            self.assertEqual({n: self.env[n] for n in names.values() if n in self.env}, {name: "1"})
+            self.assertIn(f" {name}=1", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
@@ -900,10 +907,12 @@ class Record(Case):
     def test_renderer_remarks_come_from_this_launch_only(self):
         log = self.p.logs / "Game.log"
         log.write_text("\nLABRUN Passes-a-1.bin x=1\nLABSTORE verify lookups=1 checked=0\nother\nLABSTORE verify lookups=9 checked=0\n"
-                       "LABSTALLS on\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
+                       "LABSTALLS on\nLABNEAR 3 0\nLABCONVERT shaders ps 6.0=1 raw loads=0\n"
+                       "LABCONVERT shaders ps 6.0=1 6.5=2 cs 6.5=1 raw loads=9\n\nLABRUN Passes-a-2.bin x=1\nLABSTORE verify lookups=7 checked=7 mismatches=1\n"
                        "LABSTORE mismatch in stage, store disabled\nnot LABSTORE bad\n\nLABRUN Passes-a-3.bin x=1\n")
         said = lambda name: [x.removeprefix("Renderer: ") for x in session.remarks(log, name)[1:]]
-        self.assertEqual(said("Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on"])
+        self.assertEqual(said("Passes-a-1.bin"), ["LABSTORE verify lookups=9 checked=0", "LABSTALLS on",
+                          "LABCONVERT shaders ps 6.0=1 6.5=2 cs 6.5=1 raw loads=9"])
         self.assertEqual(said("Passes-a-2.bin"),
                          ["LABSTORE verify lookups=7 checked=7 mismatches=1", "LABSTORE mismatch in stage, store disabled"])
         self.assertEqual(said("Passes-a-3.bin") + said("Passes-a-4.bin"), [])
