@@ -85,6 +85,17 @@ static void n_flood(void) {
   n_sync();
   assert(s_tail == S_RING + 1 && n_size() == (off_t)(sizeof(struct s_file) + (S_RING + 1) * sizeof(note)));
 }
+// Without its file the writer must still empty the batch, however many notes are waiting.
+static void n_refused(void) {
+  struct wmt_stall_note note = n_call(6);
+  dispatch_sync(s_queue, ^{
+    for (unsigned i = 0; i < 3 * S_BATCH; ++i) {
+      assert(s_count < S_BATCH);
+      s_put(&note);
+    }
+  });
+  assert(s_failed && s_fd < 0);
+}
 static void n_limit(void) {
   struct wmt_stall_note note = n_call(6);
   wmt_stalls->send(&note, 0, NULL);
@@ -105,6 +116,7 @@ int main(int argc, char **argv) {
   printf("STALLS %d\n", on);
   if (!strcmp(argv[1], "flood61")) { n_flood(); return 0; }
   if (!strcmp(argv[1], "limit61")) { n_limit(); return 0; }
+  if (!strcmp(argv[1], "refused61")) { n_refused(); return 0; }
   n_group = dispatch_group_create();
   const dispatch_semaphore_t inside = dispatch_semaphore_create(0), leave = dispatch_semaphore_create(0);
   if (on) {

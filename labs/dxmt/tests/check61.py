@@ -80,7 +80,8 @@ def functional(exe, folder):
         off=dict(mode="truth", name="off", hitches=False, stalls=False), alone=dict(mode="truth", name="alone", hitches=False),
         folder=dict(mode="truth", name="folder", path=folder / "missing/Stalls.bin"), truth=dict(mode="truth"), late=dict(mode="late"),
         threads=dict(mode="threads"), stuck=dict(mode="stuck"), halt=dict(mode="halt"), kill=dict(mode="kill", code=-signal.SIGKILL),
-        flood=dict(mode="flood61"), limit=dict(mode="limit61"))
+        flood=dict(mode="flood61"), limit=dict(mode="limit61"),
+        refused=dict(mode="refused61", path=folder / "missing/Stalls.bin"))
     # The clock check spins at the start, so do not overload the Mac.
     with ThreadPoolExecutor(4) as pool:
         runs = {k: pool.submit(Run, exe, folder, **v) for k, v in jobs.items()}
@@ -91,6 +92,8 @@ def functional(exe, folder):
     assert r["alone"].word["STALLS"] == ["0"] and b"LABSTALLS off reason=hitches" in r["alone"].err and not r["alone"].record
     assert b"LABSTALLS off reason=file" in r["folder"].err and r["folder"].word["PIXELS"] == pixels
     print("PASS without present tickets or without its folder it says so, and the scene is unchanged")
+    assert b"LABSTALLS off reason=file" in r["refused"].err
+    print("PASS notes that waited for a file which cannot be opened stay inside their buffer")
     count = [noise(r[k]) for k in ("truth", "late", "threads", "stuck", "halt")]
     assert all(r[k].word["PIXELS"] == pixels for k in ("truth", "late", "threads", "stuck", "halt"))
     print(f"PASS {sum(count)} calls and pauses from seven other threads are whole and unique, and the pixels match")

@@ -757,7 +757,7 @@
      // A subsequent command can start before a dropped present completes.
      // Clip once at the last *visible* boundary, then union all known work.
      if (!h_drop) h_visible.count = 0;
-@@ -1418,6 +1429,347 @@ static void p_drain(void *unused) {
+@@ -1418,6 +1429,348 @@ static void p_drain(void *unused) {
  }
  // End pass capture
  
@@ -1033,6 +1033,7 @@
 +                                .opened = p_clock(), .wall = (uint64_t)time(NULL)};
 +    if (s_fd < 0 || write(s_fd, &file, sizeof(file)) != sizeof(file)) {
 +      s_failed = true;
++      s_count = 0; // Or the next note lands behind the batch.
 +      fprintf(stderr, "\nLABSTALLS off reason=file\n");
 +      return;
 +    }
