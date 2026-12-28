@@ -65,7 +65,22 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
 
-[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [Patch 71](patches/71-draw-state.patch) adds the fixed state around the shaders: how each pipeline blends, which depth and stencil test each draw uses and whether the game counts its pixels. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+
+## Test depth before a shader that discards
+
+A pixel shader that can discard a pixel makes the GPU wait with the final depth test until the shader has decided. Hidden pixels may then be shaded for nothing. If a draw writes neither depth nor stencil, the order does not matter for the image. [Patch 72](patches/72-early-tests.patch) then lets the test run first. It is experimental and off by default. Set `DXMT_LAB_EARLY_TESTS=1` in a lab process with a matching source-built bridge, or use the session option `early-tests`.
+
+DXMT only does this where nothing but color can depend on it:
+
+- The pipeline writes no depth, changes no stencil, has one sample per pixel, a full sample mask and no alpha to coverage.
+- The shader discards, and writes only ordinary colors: no depth, no coverage, no buffer or texture.
+- It asks nothing about its neighbors with quad or wave operations. Derivatives are fine.
+- It comes from shader model 6. Older shaders stay as they are.
+
+The depth function does not matter. Only an occlusion query could tell the difference, because it would count pixels that the shader discards later. While a query is active, DXMT uses a second pipeline without the change. It is made when a draw first needs it, and until then DXMT keeps the bytecode of every pipeline that may need one. `LABEARLY` reports how much that is, and how many second pipelines were made. The recorder's own pixel counts have the same effect: they include pixels that such a shader discards.
+
+**Only draws without blending gain.** In an offscreen fixture on an M5 Pro, with the depth buffer already filled, a shader with a discard took 13 to 50 % longer than the same shader without one, and 3 to 6 % longer when tested early. Blending with the factors one and zero behaves like no blending. With real transparency the discard cost 0 to 3 % either way. This is an upper limit, not a forecast, and nobody has measured a game with it.
 
 ## Effects in many layers
 

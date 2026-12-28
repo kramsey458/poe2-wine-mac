@@ -287,7 +287,7 @@ class Recipe(unittest.TestCase):
                           "52-heap-payloads.patch", "53-record-reads.patch", "56-packed-color.patch", "57-near-zero-reads.patch",
                           "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
                           "61-stall-causes.patch", "65-pause-owner.patch", "69-shader-counts.patch",
-                          "70-fused-mad.patch"} <= names)
+                          "70-fused-mad.patch", "71-draw-state.patch", "72-early-tests.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

@@ -52,6 +52,8 @@ SOURCE_PATCHES = (
     "68-pass-pixels",
     "69-shader-counts",
     "70-fused-mad",
+    "71-draw-state",
+    "72-early-tests",
 )
 
 

@@ -188,6 +188,7 @@ static void changes(bool vs) {
   miss([](Args &a){a.common.flags=SM50_SHADER_FLAG_SRV_RECORD_ROW;});
   miss([](Args &a){a.common.flags=SM50_SHADER_FLAG_SRV_NEAR_ZERO;});
   miss([](Args &a){a.common.flags=SM50_SHADER_FLAG_FUSED_MAD;});
+  miss([](Args &a){a.common.flags=SM50_SHADER_FLAG_EARLY_TESTS;});
   miss([](Args &a){a.common.metal_version=SM50_SHADER_METAL_320;});
   miss([](Args &a){a.common.next=&a;});
   if(vs) {

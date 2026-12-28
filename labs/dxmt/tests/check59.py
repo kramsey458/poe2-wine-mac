@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-FLAGS = 8  # one bit for each shader option, among them those of patches 53, 57 and 70
+FLAGS = 9  # one bit for each shader option, among them those of patches 53, 57, 70 and 72
 VARIANTS, STORED, SHADERS = 54 + FLAGS, 50 + FLAGS, 6
 HEAD = 288
 
@@ -43,8 +43,9 @@ class Lab:
         shutil.copyfile(src / "airconv/airconv_public.h", root / "airconv_public.h")
         options = section((root / "airconv_public.h").read_text(), "enum SM50_SHADER_FLAG {", "};")
         self.flags = re.findall(r"(SM50_SHADER_FLAG_\w+) = 1 << \d+,", options)
-        require(len(self.flags) == options.count(" = ") == FLAGS and self.flags[-3:] == [
-            "SM50_SHADER_FLAG_SRV_RECORD_ROW", "SM50_SHADER_FLAG_SRV_NEAR_ZERO", "SM50_SHADER_FLAG_FUSED_MAD"], f"unknown shader options {self.flags}")
+        require(len(self.flags) == options.count(" = ") == FLAGS and self.flags[-4:] == [
+            "SM50_SHADER_FLAG_SRV_RECORD_ROW", "SM50_SHADER_FLAG_SRV_NEAR_ZERO", "SM50_SHADER_FLAG_FUSED_MAD",
+            "SM50_SHADER_FLAG_EARLY_TESTS"], f"unknown shader options {self.flags}")
         self.first, self.second = (self.compile(name, sanitize) for name in ("first", "second"))
 
     def compile(self, build, sanitize):

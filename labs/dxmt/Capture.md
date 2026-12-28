@@ -96,6 +96,18 @@ It lists the most expensive passes and, for each, its shaders by their share of 
 
 **A count is not a cost.** It is taken before Apple's compiler runs. A loop counts once however often it runs, and both sides of a branch count.
 
+With [patch 71](patches/71-draw-state.patch), a second table under each pass groups its draws by their fixed state:
+
+| Column | What it shows |
+| --- | --- |
+| blending | One entry for each color target. **opaque** does not blend. Others show the factor of the new color and that of the old one, such as **srcA,1-srcA**, and after a bar those of alpha if they differ. **1,0** replaces the old color, so it blends nothing either. |
+| depth | The depth test, and whether the draw **writes** depth or can write **stencil** |
+| shader | Whether the shader discards, what else ties it to a late depth test, and **counted** if the game counts the pixels |
+
+The line below the table says for how much of the pass a discard delays the depth test, how much of that has no blending, and how much was tested early.
+
+If a discard delays the test for much of an expensive pass without blending, `--option early-tests` may help. It turns on [patch 72](README.md#test-depth-before-a-shader-that-discards). Its shaders are new to macOS, so record a warm-up first. Compare the time of the pass, not its covered pixels: with the option, those include pixels that the shader discards.
+
 If **mad** is large in an expensive pass, `--option fused-mad` may help. It turns on [patch 70](README.md#fuse-explicit-multiply-adds), which rounds differently. [Read what that can change](README.md#fuse-explicit-multiply-adds) first. Its shaders are new to macOS, so record a warm-up first. If **mad** is 0, the option does nothing.
 
 ## Name the cause of a freeze

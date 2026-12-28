@@ -76,7 +76,7 @@ def check(work, name, rounds, extra=()):
     listed = work / (name + ".txt")
     rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0",
                                      [*extra, ("DXMT_LAB_SHADER_COUNTS", str(listed))])
-    counted, bad = shaders.counts(listed)
+    counted, made, bad = shaders.counts(listed)
     loss = passes.losses(capture)
     _, lines, rows58 = passes.own_lines(capture, log)
     both = passes.cross_check(capture, rows58)
@@ -113,7 +113,25 @@ def check(work, name, rounds, extra=()):
     pixel = {tuple(v[k] for k in ("loops", "depth", "loop_math", "loop_texture", "inputs", "used", "targets"))
              for s, (stage, v) in counted.items() if stage == "fragment"}
     probe.require(pixel == {(1, 1, 16, 0, 1, 1, 1)}, f"Counts {pixel}")
+    # Depth passes write, opaque ones too, and every other pipeline only adds to what lies behind it.
+    add, opaque, seen = (15, 1, 0, 1, 1, 0, 1, 1), (15, 0, 0, 0, 0, 0, 0, 0), set()
+    for f in capture.frames:
+        all_rows = f.rows()
+        for row, state, _, pipeline, draws, *_ in f.psos():
+            r, p = all_rows[row], made.get(pipeline)
+            if r.kind or not draws or (r.width, r.height, r.formats[0]) not in {(1024, 1024, 0), (512, 512, 70), (1200, 675, 115), (2400, 1350, 115)}:
+                continue
+            probe.require(p and p.samples == 1 and not p.coverage and not p.early and p.depth == r.formats[8] and
+                          [t.format for t in p.targets] == [x for x in r.formats[:1] if x], f"Pipeline {p} in a pass {r}")
+            blends = bool(p.targets) and p.targets[0].blends
+            probe.require(all(t[1:] == (add if blends else opaque) for t in p.targets) and state & 0x3ff == blends | (0x100 if p.targets else 0),
+                          f"Blending {p.targets} with state {state:x}")
+            test = shaders.testing(state, p)
+            probe.require(test == ("no depth" if not p.depth else "<=" if blends else "<= writes") and not state >> 14, f"Depth {test}")
+            seen.add((r.width, blends, test))
+    probe.require(len(seen) == 7, f"Fixed states {sorted(seen)}")
     print(f"PASS {len(counted)} shaders are counted, and all but {len(uncounted)} of the recorded ones are among them")
+    print(f"PASS {len(made)} pipelines with their blending, and the depth state of every draw")
     print(f"PASS {len(capture.frames)} frames through DX12. {len(want)} passes, {sum(w[5] for w in want)} draws and their sizes match, as do the copy, "
           f"{len(heads)} fence waits and the discards and aliasing barriers. "
           f"Matched {both['matched']} interval rows. Other passes a frame {sorted(extra)}. Coverage of GPU time {passes.busy_check(capture.frames):.3f}")

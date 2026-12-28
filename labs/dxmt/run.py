@@ -27,8 +27,9 @@ PIPELINE_CASES.update(PAIR_CASES)
 COLD_CASES = {case.replace("pipelines", "cold"): mode for case, mode in PIPELINE_CASES.items()}
 READER_CASES = {"readers-off": "off", "readers-reuse": "reuse"}
 PIPELINE_CASES.update(READER_CASES)
+EARLY_SHADERS = ("first", "last", "slope", "none", "forced", "depth", "mask", "tally", "quad")
 NEAR_CASES = {"near": 0, "near-committed": 1, "near-placed": 2, "near-written": 3, "near-store": 0}
-DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", "stray", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
+DXC_CASES = ("typed", "dss", "dxil", "switch", "dispatch", "groups", "records", "stray", "early", *NEAR_CASES, *PIPELINE_CASES, *COLD_CASES)
 CACHE_LEAD = {"lead-cache-off": "off", "lead-cache-verify": "verify", "lead-cache-reuse": "reuse"}
 TEXTURE_CASES = ("lead-textures", "lead-texture-tiles", *CACHE_LEAD)
 PLACED_CASES = ("lead-heaps", "lead-mixed", "lead-overlap")
@@ -49,7 +50,7 @@ HEAP_CASES = ("heaps", "heaps-tracked")
 PACKED_CASES = ("packed-color", "packed-setup", "packed-bench")
 # Per queue. Copies seen, copies that needed the exact words, whether a wait ran ahead.
 PACKED_COPIES = ((35, 33, 1), (1, 1, 1))
-SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", "records", "stray", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
+SOURCE_CASES = (*BIND_CASES, *HEAP_CASES, "typed", "typed-sm5", "views", "viewthreads", "textures", "dss", "allocators", "companion", "tiles", *FILTERS, "color-copy", *PACKED_CASES, "groups", "records", "stray", "early", *NEAR_CASES, *LEAD_CASES, *PIPELINE_CASES, *COLD_CASES)
 SOURCES = {
     **{name: "heaps.cpp" for name in HEAP_CASES},
     "typed": "typed.cpp", "typed-sm5": "typed.cpp",
@@ -66,7 +67,7 @@ SOURCES = {
     **{name: "dependency.cpp" for name in LEAD_CASES},
     "color-copy": "color-copy.cpp",
     "groups": "groups.cpp", "records": "groups.cpp", **dict.fromkeys(NEAR_CASES, "groups.cpp"),
-    "stray": "stray.cpp",
+    "stray": "stray.cpp", "early": "early.cpp",
     **{name: "packed-color.cpp" for name in PACKED_CASES},
     "dss": "dss.cpp",
     **{case: "bindings.cpp" for case in BIND_CASES},
@@ -267,21 +268,26 @@ def make_typed(src, drive, env):
 
 
 def make_stray(src, drive, env):
-    folder = drive / "Compiler"
-    code = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / "stray.cpp").read_text(), re.S)
-    require(len(code) == 1, "Expected one embedded HLSL shader")
-    (folder / "stray.hlsl").write_text(code[0])
-    opts = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
     # Shader model 6.2 compiles structured accesses to raw ones. ps_look and ps_beside need the grouped reads of 6.0.
     programs = {entry: (entry, entry[:2] + ("_6_0" if entry in ("ps_look", "ps_beside") else "_6_2")) for entry in
                 ("vs", "vs_act", "vs_pass", "vs_pass_act", "ps", "ps_act", "ps_look", "ps_beside", "gs", "gs_act", "cs_act")}
     programs["count"] = ("cs_count", "cs_6_0")
     programs["half"] = ("cs_act", "cs_6_2", "-enable-16bit-types", "-D", "HALF=1")
-    with (src / "stray.dxil.h").open("x") as header:
+    make_programs("stray", programs, src, drive, env)
+
+
+def make_programs(case, programs, src, drive, env):
+    """Compile the HLSL inside a probe. Each program is a name with its entry point, its profile and more arguments."""
+    folder = drive / "Compiler"
+    code = re.findall(r'R"SHADER\((.*?)\)SHADER";', (src / f"{case}.cpp").read_text(), re.S)
+    require(len(code) == 1, "Expected one embedded HLSL shader")
+    (folder / f"{case}.hlsl").write_text(code[0])
+    opts = dict(env, WINEDLLOVERRIDES=env["WINEDLLOVERRIDES"] + ";dxcompiler,dxil=n")
+    with (src / f"{case}.dxil.h").open("x") as header:
         for name, (entry, target, *extra) in programs.items():
-            output = f"stray-{name}.dxil"
+            output = f"{case}-{name}.dxil"
             command([env["WINELOADER"], r"C:\Compiler\dxc.exe", "-T", target, "-E", entry, "-O3", *extra,
-                     "stray.hlsl", "-Fo", output], folder, opts, src.parent / "dxc.log", 45)
+                     f"{case}.hlsl", "-Fo", output], folder, opts, src.parent / "dxc.log", 45)
             data = regular(folder / output).read_bytes()
             require(data.startswith(b"DXBC") and b"DXIL" in data and len(data) < 300000, f"Incomplete program {name}")
             header.write(f"alignas(16) static const unsigned char m_{name}[]={{\n")
@@ -1186,6 +1192,56 @@ def run_near_store(work, identity, env, exe):
     return f"PASS near-store options={len(arms)} stages={stages} runs={3 * len(arms)}"
 
 
+def run_early(work, identity, env, exe):
+    """Draw the same scenes with late and early depth tests. No color and no occlusion query may tell them apart."""
+    launcher = ("BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT", "GROUP_LOG")
+    arms = {"late": (), "early": ("EARLY_TESTS",), "late-near": ("NEAR_ZERO",), "early-near": ("NEAR_ZERO", "EARLY_TESTS"),
+            "early-cached": ("EARLY_TESTS", "STAGE_CACHE"),
+            # Blended targets may differ from the arms above by one step of a 16-bit float: Apple's compiler merges
+            # blending with the shader, and rounds by the code around it. Early tests leave blended pipelines alone.
+            "late-whole": ("-QUAD_EXIT",), "early-whole": ("-QUAD_EXIT", "EARLY_TESTS"),
+            # These three share one folder of converted shaders. The last finds all of its own there, the second none of the first.
+            "late-stored": ("STAGE_STORE",), "early-stored": ("EARLY_TESTS", "STAGE_STORE"), "early-again": ("EARLY_TESTS", "STAGE_STORE")}
+    verdict = r"(?m)^(PASS early scenes=(\d+) blended=\d+ counted=(\d+) pipelines=(\d+) late=(\d+))\r?$"
+    scenes, quads, forced = {}, {}, set()
+    for arm, options in arms.items():
+        check_prefix(work, identity, env)
+        listed, log = work / f"early-{arm}.txt", work / f"early-{arm}.out"
+        # The pass recorder names the pipelines. Without a present it writes no frame.
+        opts = dict(env, DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES=str(work / f"early-{arm}.bin"), DXMT_LAB_SHADER_COUNTS=str(listed),
+                    DXMT_LAB_STAGE_STORE_PATH=str(work / "Stages"),
+                    **{"DXMT_LAB_" + name: "reuse" if name.startswith("STAGE_") else "1" for name in (*launcher, *options)
+                       if name[0] != "-" and "-" + name not in options})
+        command([opts["WINELOADER"], "C:\\" + exe.name], work / "Prefix/drive_c", opts, log, 90)
+        text = log.read_text(errors="replace")
+        found = re.findall(verdict, text)
+        require(len(found) == 1 and not re.search(r"\bFAIL\b|LABSHADERS lost", text), f"Missing verdict in {log}")
+        line, *numbers = found[0]
+        count, _, pipelines, late = map(int, numbers)
+        rows = re.findall(r"(?m)^SCENE (.*?)\r?$", text)
+        require(len(rows) == count, f"Missing scenes in {log}")
+        like = "NEAR_ZERO" in options, "-QUAD_EXIT" in options
+        base = scenes.setdefault(like, rows)
+        wrong = [a for a, b in zip(rows, base) if a != b]
+        require(not wrong, f"{len(wrong)} scenes changed in {log}, first {wrong[:1]}")
+        # One shader asks for early tests itself. All others only get them from the option, and never when anything but color depends on it.
+        named = dict(re.findall(r"(?m)^([0-9a-f]{8}) pipeline ([0-9a-f]{8}) .* early=1 ", listed.read_text()))
+        forced = forced or set(named.values())
+        by_option = [p for p, shader in named.items() if shader not in forced]
+        made = re.findall(r"(?m)^LABEARLY pipelines=\d+ codeKB=\d+ late=(\d+)\r?$", text)
+        want = (pipelines, late) if "EARLY_TESTS" in options else (0, 0)
+        require(len(forced) == 1 and (len(by_option), int(made[-1]) if made else 0) == want,
+                f"{len(by_option)} early pipelines and {made[-1:]} late ones in {log}, expected {want}")
+        votes = sorted(re.findall(r"(?m)^LABQUAD (.*?)\r?$", text))
+        if arm == "early-again":
+            store = re.findall(r"(?m)^LABSTORE reuse lookups=(\d+) hits=(\d+) stored=0 checked=0 bad=0 mismatches=0 unwritten=0\r?$", text)
+            require(not votes and store and len(store) == text.count("LABSTORE") and all(a == b for a, b in store),
+                    f"Shaders were converted again in {log}")
+        else:
+            require(set(votes) == set(quads.setdefault(like, votes)) and bool(votes) != like[1], f"Other quad exits in {log}")
+    return f"{line} arms={len(arms)}"
+
+
 def run_dss(work, identity, env, exe):
     """Interleave runs of one executable. Time only depth state creation."""
     import statistics
@@ -1359,6 +1415,8 @@ def run_cases(work, host, env, cases, hashes, dxc):
                     make_typed(src, drive, env)
                 elif case == "stray":
                     make_stray(src, drive, env)
+                elif case == "early":
+                    make_programs(case, {"vs": ("vs", "vs_6_0"), **{name: ("ps_" + name, "ps_6_0") for name in EARLY_SHADERS}}, src, drive, env)
                 elif case == "dss" or case in PIPELINE_CASES:
                     if not pipeline_header:
                         tags = 4 if set(cases).intersection(PIPELINE_CASES) else 1
@@ -1399,6 +1457,10 @@ def run_cases(work, host, env, cases, hashes, dxc):
                 continue
             if case == "near-store":
                 results[case] = run_near_store(work, identity, env, programs[case])
+                print(results[case], flush=True)
+                continue
+            if case == "early":
+                results[case] = run_early(work, identity, env, programs[case])
                 print(results[case], flush=True)
                 continue
             if case == "dss":
@@ -1484,7 +1546,7 @@ def main():
         if args.bridge_sha256 != BRIDGE:
             cases.append("switch")
     require(len(set(cases)) == len(cases), "Select each case only once")
-    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, near, stray, dss, pipelines or cold cases")
+    require(bool(set(cases).intersection(DXC_CASES)) == bool(args.dxc), "Use --dxc with typed, dxil, dispatch, switch, groups, records, near, stray, early, dss, pipelines or cold cases")
     require("switch" not in cases or args.bridge_sha256 != BRIDGE,
             "The switch probe requires a fixed source bridge and --bridge-sha256. DXMT v0.81 is unsafe.")
     require(re.fullmatch("[0-9a-f]{64}", args.bridge_sha256), "Invalid --bridge-sha256")

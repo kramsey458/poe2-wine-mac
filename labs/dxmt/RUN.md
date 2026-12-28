@@ -255,6 +255,15 @@ third each one is converted again and compared. The pixels are checked in
 all nine runs. The conversion counts must match: two shaders in the first and
 third rounds, and no line in the second.
 
+`--case early` needs patches 71 and 72. It draws 100 scenes with nine shaders
+and many mixes of blending, depth, stencil and coverage, first with late and
+then with early depth tests. Six layers overlap after a depth pass, and three
+of them have exactly the same depth. All three color targets, the stores and
+the occlusion counts must be the same. The pipeline lines of patch 71 must name
+exactly the 15 pipelines that may be tested early, and 50 must have been made a
+second time for a query. It repeats this with `DXMT_LAB_NEAR_ZERO` and with
+cached and stored shaders.
+
 On Apple GPU family 9 and newer, add an explicit `--case filters` with the
 source bridge digest to exercise 16 × 16 tiling. This probe uses a 188 × 106
 output and checks 597,840 pixels with guard bytes. The lab must report 18
@@ -402,11 +411,11 @@ Each timing measures descriptor creation, population and release. It excludes co
 
 With [patch 58](patches/58-pass-capture.patch) applied, run `python3 -IB labs/dxmt/tests/check58.py /path/to/patched/src` on an Apple silicon Mac. It calls the patched Metal bridge directly with an invented scene of 125 passes and compares every recorded number with what the scene asked for. It also covers lost display callbacks, full storage, a stopped writer, a command buffer that never runs, a pass that is still open when its frame's storage is reused, four threads that encode at once and a killed process. Add `--arch arm64` for the native control, `--sanitize address` or `--sanitize thread` to run the same checks under a sanitizer, `--measure 6` for the cost of recording, or `--calls` for the cost of single recorder calls. `--measure` opens a small window that takes no input.
 
-`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. `check` also needs [patch 69](patches/69-shader-counts.patch) and compares the shader names of both files. The native shader checks read the counts of every fixture. Their `fused` fixtures compare images with and without [patch 70](patches/70-fused-mad.patch), and require identical code when every `mad()` is precise. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. `python3 -IB labs/dxmt/FightCheck.py` tests the reader for the slowest fight frames on invented recordings. [Record freezes and what a fight costs](Capture.md) explains how to use it.
+`python3 -IB labs/dxmt/tests/check58_wine.py` repeats the comparison through DX12 and Wine in a new private prefix. Run `setup`, then `check`, then `bench`. `check` also needs patches [69](patches/69-shader-counts.patch) and [71](patches/71-draw-state.patch). It compares the shader names of both files, and the blending and depth tests with those the scene asked for. The native shader checks read the counts of every fixture. Their `fused` fixtures compare images with and without [patch 70](patches/70-fused-mad.patch), and require identical code when every `mad()` is precise. The analyser has its own CPU-only tests in `python3 -IB labs/dxmt/PassCheck.py`. `python3 -IB labs/dxmt/FightCheck.py` tests the reader for the slowest fight frames on invented recordings. [Record freezes and what a fight costs](Capture.md) explains how to use it.
 
 `session.py` makes the throwaway copy for a supervised recording. `python3 -IB labs/dxmt/SessionCheck.py` tests it on invented folders with interrupted runs, missing space, a running game, a game that dies while it starts, a restarted Mac, failed clones and links that lead elsewhere. It starts no Wine and opens no window. One test compares the copy's settings with the launcher's own source. It is skipped unless `KESTREL_SOURCE` names a git checkout of the launcher with its release tags. A copied list is always compared.
 
-With [the pixel counts of patch 68](patches/68-pass-pixels.patch) applied, `python3 -IB labs/dxmt/tests/check68.py /path/to/patched/src` first compares them with a scene whose covered pixels are known exactly. It has scissored layers, draws behind others, discarded pixels, four samples per pixel, an indirect draw, the game's own occlusion query and more pipeline changes than there is room for. Then it repeats every case of `check58.py` with the counts on. It takes the same `--arch` and `--sanitize` options and opens no window.
+With [the pixel counts of patch 68](patches/68-pass-pixels.patch) applied, `python3 -IB labs/dxmt/tests/check68.py /path/to/patched/src` first compares them with a scene whose covered pixels are known exactly. It has scissored layers, draws behind others, discarded pixels, four samples per pixel, an indirect draw, the game's own occlusion query, 80 depth and stencil states and more pipeline changes than there is room for. It needs [patch 71](patches/71-draw-state.patch), which records those states and lists each pipeline. Then it repeats every case of `check58.py` with the counts on. It takes the same `--arch` and `--sanitize` options and opens no window.
 
 ### What the recorder keeps
 

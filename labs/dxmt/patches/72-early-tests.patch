@@ -1,0 +1,305 @@
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -26,6 +26,7 @@
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
+ #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+ #include "llvm/Analysis/ScalarEvolution.h"
+ #include "llvm/Analysis/TargetTransformInfo.h"
+@@ -295,6 +296,50 @@ ordinaryColorOutputs(Function &fn) {
+   return true;
+ }
+ 
++// True if a discard is all that a late depth and stencil test can wait for, and
++// all that the discard can stop is color. The caller knows that the pipeline
++// writes neither depth nor stencil.
++bool
++onlyDropsColors(Function &fn) {
++  if (fn.isDeclaration() || !ordinaryColorOutputs(fn))
++    return false;
++  bool drops = false;
++  for (auto &i : instructions(fn)) {
++    if (auto *s = dyn_cast<StoreInst>(&i)) {
++      if (!s->isSimple() || !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
++        return false;
++    } else if (auto *l = dyn_cast<LoadInst>(&i)) {
++      if (!l->isSimple())
++        return false;
++    } else if (auto *call = dyn_cast<CallInst>(&i)) {
++      auto *callee = call->getCalledFunction();
++      if (!callee || !callee->isDeclaration())
++        return false;
++      auto name = callee->getName();
++      if (name == "air.discard_fragment")
++        drops = true;
++      else if (name.contains("helper") || name.contains("simd") || name.contains("quad") || name.contains("wave"))
++        return false; // Sees which neighbors run.
++      else if (!name.startswith("air.dfdx.") && !name.startswith("air.dfdy.") && !name.startswith("llvm.lifetime.") &&
++               !call->onlyReadsMemory())
++        return false;
++    } else if (i.mayWriteToMemory() || i.isAtomic() || isa<CallBase>(i)) {
++      return false;
++    }
++  }
++  return drops;
++}
++
++// Changes one attribute and no instruction, so the colors stay the same.
++void
++testBeforeShading(Function &fn) {
++  auto *entry = fn.getParent()->getNamedMetadata("air.fragment");
++  auto *record = entry->getOperand(0);
++  SmallVector<Metadata *, 4> fields(record->op_begin(), record->op_end());
++  fields.push_back(MDString::get(fn.getContext(), "early_fragment_tests"));
++  entry->setOperand(0, MDTuple::get(fn.getContext(), fields));
++}
++
+ void
+ retirePixelQuads(Function &fn) {
+   auto *module = fn.getParent();
+--- a/src/airconv/airconv_context.hpp
++++ b/src/airconv/airconv_context.hpp
+@@ -7,6 +7,8 @@ namespace dxmt {
+ void initializeModule(llvm::Module &M);
+ 
+ void runOptimizationPasses(llvm::Module &M, bool pixelLoops = false);
++bool onlyDropsColors(llvm::Function &fn);
++void testBeforeShading(llvm::Function &fn);
+ void retirePixelQuads(llvm::Function &fn);
+ 
+ // With DXMT_LAB_GROUP_LOG=1, count converted shaders by stage and shader
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -275,6 +275,7 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
+   SM50_SHADER_FLAG_FUSED_MAD = 1 << 7,
++  SM50_SHADER_FLAG_EARLY_TESTS = 1 << 8,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1356,10 +1356,16 @@ AIRCONV_API int SM50Compile(
+                      shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER &&
+                      args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common);
+   runOptimizationPasses(*pModule, pixel && (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS));
++  // Decide on the plain shader, but mark it last: other passes skip marked ones.
++  auto *early = pixel && (common->flags & SM50_SHADER_FLAG_EARLY_TESTS) ? pModule->getFunction(FunctionName) : nullptr;
++  if (early && !onlyDropsColors(*early))
++    early = nullptr;
+   if (pixel && (common->flags & SM50_SHADER_FLAG_SRV_ZERO_ROW) &&
+       (common->flags & SM50_SHADER_FLAG_QUAD_EXIT))
+     if (auto *entry = pModule->getFunction(FunctionName))
+       retirePixelQuads(*entry);
++  if (early)
++    testBeforeShading(*early);
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -347,6 +347,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
+ 
+   Com<MTLD3D12GraphicsPipelineState, false> pso_graphics_;
++  bool late_tests_ = false; // of the pipeline that was set last
+   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
+   uint64_t rootarg_graphics_staging_[64];
+   std::shared_ptr<VertexMirror> vertex_mirror_;
+@@ -764,10 +765,15 @@ public:
+       dirty_state_.clr(DirtyState::Topology);
+     }
+ 
++    const bool late_tests = pso_graphics_->early_tests && occlusion_query_state_.HasOutstandingQuery();
++    if (late_tests != late_tests_)
++      dirty_state_.set(DirtyState::GraphicsPipelineState);
++
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
++      late_tests_ = late_tests;
+       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_setpso.type = WMTRenderCommandSetPSO;
+-      cmd_setpso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++      cmd_setpso.pso = late_tests ? pso_graphics_->GetLateTests() : pso_graphics_->GetRenderPipelineVariant(topology_);
+ 
+       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -209,6 +209,7 @@ public:
+   bool outputs_only = false;
+   bool vertex_buffers = false, vertex_empty = false;
+   bool blends = false; // blends any color it writes
++  bool early_tests = false; // the depth test may run before a shader that discards
+   uint32_t slot_mask = 0;
+   enum WMTTriangleFillMode fill_mode;
+   enum WMTCullMode cull_mode;
+@@ -227,6 +228,9 @@ public:
+   virtual WMT::RenderPipelineState
+   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) = 0;
+ 
++  // For draws whose samples are counted. An early test counts discarded ones too.
++  virtual WMT::RenderPipelineState GetLateTests() { return GetRenderPipelineVariant({}); }
++
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+ };
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -28,6 +28,8 @@
+ #include "DXBCParser/DXBCUtils.h"
+ #include <chrono>
+ #include <cstring>
++#include <mutex>
++#include <unordered_map>
+ 
+ #if UINTPTR_MAX == UINT64_MAX
+ #include "shader_cache.hpp"
+@@ -63,6 +65,90 @@ labGraphicsFlags(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, WMT::Device met
+                           (vote ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+ }
+ 
++// Nothing but color can depend on whether a sample is tested before or after
++// the pixel shader. The converter then looks at the shader itself.
++static bool
++MayTestEarly(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, const MTL_SHADER_REFLECTION &ps) {
++  static const bool enabled = env::getEnvVar("DXMT_LAB_EARLY_TESTS") == "1";
++  if (!enabled || !desc->PS.pShaderBytecode || ps.PixelShader.OutputsOnly != SM50_OUTPUTS_ONLY ||
++      ps.PixelShader.HasCoverageOutput)
++    return false;
++  const auto &ds = desc->DepthStencilState;
++  if (ds.DepthEnable && ds.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
++    return false;
++  auto keeps = [](const D3D12_DEPTH_STENCILOP_DESC &face) {
++    return face.StencilFailOp == D3D12_STENCIL_OP_KEEP && face.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP &&
++           face.StencilPassOp == D3D12_STENCIL_OP_KEEP;
++  };
++  if (ds.StencilEnable && ds.StencilWriteMask && !(keeps(ds.FrontFace) && keeps(ds.BackFace)))
++    return false;
++  // Real blending gains nothing. Apple's compiler also merges it with the
++  // shader's arithmetic, and any change of the shader may then round differently.
++  for (UINT i = 0; i < std::min<UINT>(desc->NumRenderTargets, 8); i++) {
++    const auto &rt = desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0];
++    const bool replaces = rt.SrcBlend == D3D12_BLEND_ONE && rt.DestBlend == D3D12_BLEND_ZERO &&
++                          rt.BlendOp == D3D12_BLEND_OP_ADD && rt.SrcBlendAlpha == D3D12_BLEND_ONE &&
++                          rt.DestBlendAlpha == D3D12_BLEND_ZERO && rt.BlendOpAlpha == D3D12_BLEND_OP_ADD;
++    if (rt.BlendEnable && !replaces)
++      return false;
++  }
++  return desc->SampleDesc.Count == 1 && desc->RasterizerState.ForcedSampleCount == 0 &&
++         !desc->BlendState.AlphaToCoverageEnable && desc->SampleMask == ~0u;
++}
++
++// What it takes to make a pipeline a second time. Pipelines share the code.
++class PipelineCopy {
++  using Code = std::shared_ptr<const std::vector<char>>;
++  static inline std::atomic<uint64_t> made = 0, bytes = 0, late = 0;
++
++  static Code
++  Keep(D3D12_SHADER_BYTECODE &code) {
++    static std::mutex lock;
++    static std::unordered_map<std::string, std::weak_ptr<const std::vector<char>>> known;
++    const auto key = Sha1HashState::compute(code.pShaderBytecode, code.BytecodeLength).string();
++    std::lock_guard<std::mutex> guard(lock);
++    auto &entry = known[key];
++    auto kept = entry.lock();
++    if (!kept) {
++      auto *data = static_cast<const char *>(code.pShaderBytecode);
++      entry = kept = std::make_shared<const std::vector<char>>(data, data + code.BytecodeLength);
++      bytes += code.BytecodeLength;
++    }
++    code.pShaderBytecode = kept->data();
++    return kept;
++  }
++
++  Code vs, ps;
++  std::vector<std::string> names;
++  std::vector<D3D12_INPUT_ELEMENT_DESC> inputs;
++  Com<MTLD3D12RootSignature, false> root;
++
++public:
++  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
++
++  PipelineCopy(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &from) :
++      inputs(from.InputLayout.pInputElementDescs, from.InputLayout.pInputElementDescs + from.InputLayout.NumElements),
++      root(static_cast<MTLD3D12RootSignature *>(from.pRootSignature)),
++      desc(from) {
++    vs = Keep(desc.VS);
++    ps = Keep(desc.PS);
++    names.reserve(inputs.size());
++    for (auto &input : inputs)
++      input.SemanticName = names.emplace_back(input.SemanticName).c_str();
++    desc.InputLayout.pInputElementDescs = inputs.data();
++    desc.CachedPSO = {};
++    if (++made % 256 == 0)
++      Report();
++  }
++  static void
++  Report(bool again = false) {
++    late += again;
++    std::fprintf(stderr, "\nLABEARLY pipelines=%llu codeKB=%llu late=%llu\n", (unsigned long long)made.load(),
++                 (unsigned long long)bytes.load() >> 10, (unsigned long long)late.load());
++  }
++  PipelineCopy(const PipelineCopy &) = delete;
++};
++
+ constexpr WMTCompareFunction kCompareFunctionMap[] = {
+     WMTCompareFunctionNever, // padding 0
+     WMTCompareFunctionNever, // 1 - 1
+@@ -305,12 +391,33 @@ protected:
+ 
+   WMT::Reference<WMT::RenderPipelineState> pso;
+ 
++  const bool may_test_early_;
++  std::unique_ptr<PipelineCopy> copy_;
++  std::once_flag late_once_;
++  WMT::Reference<WMT::RenderPipelineState> late_;
++
+ public:
+-  MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+-      MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
++  MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice, bool may_test_early = true) :
++      MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice),
++      may_test_early_(may_test_early) {
+     IsComputePipelineState = FALSE;
+   }
+ 
++  virtual WMT::RenderPipelineState
++  GetLateTests() override {
++    if (!copy_)
++      return pso;
++    std::call_once(late_once_, [this] {
++      PipelineCopy::Report(true);
++      Com<MTLD3D12GraphicsPipelineStateImpl> late(new MTLD3D12GraphicsPipelineStateImpl(device_, false));
++      if (SUCCEEDED(late->Initialize(&copy_->desc)))
++        late_ = late->pso;
++      else
++        ERR("No pipeline with late tests. Occlusion queries count discarded samples.");
++    });
++    return late_ ? WMT::RenderPipelineState(late_) : WMT::RenderPipelineState(pso);
++  }
++
+   bool
+   BlendFactorIsDualSource(D3D12_BLEND Blend) {
+     return (Blend >= D3D12_BLEND_SRC1_COLOR) && (Blend <= D3D12_BLEND_INV_SRC1_ALPHA);
+@@ -719,6 +826,9 @@ public:
+       data_ps.sample_mask = pDesc->SampleMask;
+       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+       auto pixel_common = common;
++      early_tests = may_test_early_ && MayTestEarly(pDesc, ref_ps);
++      if (early_tests)
++        pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | SM50_SHADER_FLAG_EARLY_TESTS);
+       data_ps.next = &pixel_common;
+ 
+       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+@@ -825,6 +935,8 @@ public:
+         return E_FAIL;
+       }
+     }
++    if (early_tests)
++      copy_ = std::make_unique<PipelineCopy>(*pDesc);
+ 
+     // DSSO
+     InitializeDSSO(pDesc);

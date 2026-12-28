@@ -489,8 +489,8 @@ class PassCheck(unittest.TestCase):
             # Two processes, a repeated shader, one that no pass drew and a torn last line.
             (folder / "Shaders-a-1.txt").write_text(entry(1, 100, loops=2, **{"2d__auto": 9}) + entry(5, 9))
             (folder / "Shaders-a-1.txt.1").write_text(entry(1, 100, loops=2, **{"2d__auto": 9}) + entry(7, 40, mad=3, discard=1) + "00000008 frag")
-            known, bad = shaders.counts(folder / "Shaders-a-1.txt")
-            self.assertEqual((sorted(known), bad, known[7][1]["mad"], known[1][1]["2d:auto"]), ([1, 5, 7], 1, 3, 9))
+            known, made, bad = shaders.counts(folder / "Shaders-a-1.txt")
+            self.assertEqual((made, sorted(known), bad, known[7][1]["mad"], known[1][1]["2d:auto"]), ({}, [1, 5, 7], 1, 3, 9))
             frames = passes.read(path).frames
             groups = shaders.consist(frames, known)
             self.assertEqual([(round(g["ms"], 3), g["draws"], g["known"], g["by"]) for g in groups],
@@ -516,6 +516,50 @@ class PassCheck(unittest.TestCase):
         self.assertEqual((group["by"], group["mean"]["math"], [s[:2] for s in group["shaders"]]), ("pixels", 40, [(2, .75), (1, .25)]))
         frame.covered = lambda: None
         self.assertAlmostEqual(shaders.consist([frame], known)[0]["mean"]["math"], (8 * 10 + 50) / 9)
+        self.assertEqual(group["states"], [])
+
+    def test_fixed_states(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "Shaders-a-1.txt"
+            lines = ["%08x fragment math=1 half=0 discard=%u writes_depth=%u early=0 coverage=0 writes=%u" % v for v in
+                     ((1, 1, 0, 0), (2, 0, 0, 0), (3, 1, 1, 0), (4, 1, 0, 1))]
+            opaque, alpha, one = "15:0:0:0:0:0:0:0", "15:1:0:4:5:0:1:5", "15:1:0:1:0:0:1:0"
+            pipe = lambda i, shader, *targets, samples=1, coverage=0, depth=260, early=0: (
+                f"{i:08x} pipeline {shader:08x} samples={samples} coverage={coverage} depth={depth} early={early}"
+                + "".join(f" target{k}={t}" for k, t in enumerate(targets)))
+            lines += [pipe(0x10, 1, "92:" + opaque, "65:" + opaque), pipe(0x11, 1, "92:" + alpha, "115:" + alpha, "92:7:0:0:0:0:0:0:0"),
+                      pipe(0x12, 1, "92:" + one, "115:15:1:0:1:0:0:1:1", early=1), pipe(0x13, 2, "80:15:1:3:1:1:1:2:3"), pipe(0x14, 3, "80:" + opaque),
+                      pipe(0x15, 4, "80:" + opaque), pipe(0x16, 1, "80:" + opaque, samples=4), pipe(0x17, 1, "80:" + opaque, coverage=1),
+                      pipe(0x18, 0, depth=0), pipe(0x19, 1, "80:0:1:0:4:5:0:1:5")]
+            path.write_text("\n".join([*lines, "0000001a pipeline 00000001 samples=1", ""]))
+            known, made, bad = shaders.counts(path)
+            self.assertEqual((len(known), len(made), bad), (4, 10, 1))
+            self.assertEqual([shaders.blending(made[i]) for i in sorted(made)], [
+                "2x opaque", "srcA,1-srcA + srcA,1-srcA|1,1-srcA + opaque mask 7", "1,0 + 1,0|1,1", "min 1,1|sub src,1-src", "opaque", "opaque", "opaque",
+                "opaque", "no color", "unwritten"])
+            self.assertEqual([[shaders.changes(t) for t in made[i].targets] for i in (0x10, 0x11, 0x12, 0x13, 0x19)],
+                             [[False] * 2, [True, True, False], [False, True], [True], [False]])
+            less, equal, writes, stencil, counted = 1 << 10, 2 << 10, 1 << 13, 1 << 14, 1 << 15
+            self.assertEqual([shaders.testing(s, made[0x10]) for s in (less, equal | writes, 7 << 10 | stencil, 0)],
+                             ["<", "= writes", "always stencil", "never"])
+            self.assertEqual(shaders.testing(equal, made[0x18]), "no depth")
+            may = lambda s, i: shaders.may_test_early(s, made[i], known.get(made[i].shader, ("", {}))[1])
+            self.assertTrue(may(equal, 0x10) and may(less, 0x11) and may(7 << 10, 0x12))
+            self.assertFalse(any(may(equal | s, 0x10) for s in (writes, stencil, counted)))
+            self.assertFalse(any(may(equal, i) for i in (0x13, 0x14, 0x15, 0x16, 0x17, 0x18)))
+            rows = passes.read_binary(capture(series([row(100, 100, 1, 9, shader=1, depth=252)], 1))).frames[0].rows()
+            entries = [(0, equal | 1 << 8, 1, 0x10, 5, 5, 15), (0, equal | writes, 1, 0x10, 1, 1, 3), (0, less, 1, 0x11, 2, 2, 6),
+                       (0, equal, 1, 0x12, 1, 1, 3), (0, less, 9, 0x99, 1, 1, 3)]
+            frame = passes.Frame(None, rows=rows, psos=entries)
+            frame.covered = lambda: [500, 100, 300, 50, 50]
+            group, = shaders.consist([frame], known, made)
+            self.assertEqual([(round(s[0], 2), s[1], *s[2:5]) for s in group["states"]], [
+                (.5, 5, "2x opaque", "=", "discards"), (.3, 2, "srcA,1-srcA + srcA,1-srcA|1,1-srcA + opaque mask 7", "<", "discards"),
+                (.1, 1, "2x opaque", "= writes", "discards"), (.05, 1, "1,0 + 1,0|1,1", "=", "discards tested early")])
+            out = []
+            shaders.fixed(group["states"], 3, out.append)
+            self.assertIn("1 more kinds", out[4])
+            self.assertEqual(out[5].strip(), "A discard delays the depth test for 80%, and for 50% without blending. Tested early: 5%.")
 
 
 if __name__ == "__main__":
