@@ -53,6 +53,7 @@ SOURCE_PATCHES = (
     "71-copy-blocks",
     "72-tile-layouts",
     "73-effect-depth",
+    "79-narrow-outputs",
 )
 
 
@@ -149,7 +150,7 @@ def apply_series(source, *, from_source):
         # Only these local headers are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
         for name, folder in (("present_lead.hpp", "src/d3d12"), ("shader_cache.hpp", "src/d3d12"),
-                             ("stage_store.h", "src/winemetal/unix")):
+                             ("stage_store.h", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms")):
             header = PATCH_DIR.parent / name
             regular(header)
             with (source / folder / name).open("xb") as dst:

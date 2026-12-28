@@ -1,0 +1,95 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -274,6 +274,8 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_QUAD_EXIT = 1 << 4,
+   SM50_SHADER_FLAG_SRV_RECORD_ROW = 1 << 5,
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
++  // Both stages of a pipeline must agree on this one.
++  SM50_SHADER_FLAG_NARROW_VARYINGS = 1 << 12,
+ };
+ 
+ struct SM50_SHADER_COMMON_DATA {
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -25,6 +25,7 @@
+ #include "shader_common.hpp"
+ 
+ #include "airconv_context.hpp"
++#include "transforms/narrow_varyings.hpp"
+ 
+ #include "ftl.hpp"
+ 
+@@ -1359,6 +1360,10 @@ AIRCONV_API int SM50Compile(
+       (common->flags & SM50_SHADER_FLAG_QUAD_EXIT))
+     if (auto *entry = pModule->getFunction(FunctionName))
+       retirePixelQuads(*entry);
++  SM50_SHADER_COMMON_DATA *options = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &options) &&
++      (options->flags & SM50_SHADER_FLAG_NARROW_VARYINGS))
++    llvm::air::NarrowVaryings(*pModule);
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -302,6 +302,21 @@ protected:
+ 
+   WMT::Reference<WMT::RenderPipelineState> pso;
+ 
++  // Offer the vertex outputs in selections of their numbers, so that Metal drops each number that is not read.
++  // There is one such form of each shader, whatever it is combined with. Pipelines with more stages do not use it.
++  bool narrow_ = false;
++
++  static bool NarrowOutputs() {
++    static const bool narrow = env::getEnvVar("DXMT_LAB_NARROW_OUTPUTS") == "1";
++    return narrow;
++  }
++  static void CountNarrow(bool fits) {
++    static std::atomic<uint32_t> all{0}, refused{0};
++    const uint32_t bad = refused += !fits, n = ++all;
++    if (!fits || !(n & (n - 1)))
++      Logger::info(str::format("LABOUTPUTS ", n, " ", bad));
++  }
++
+ public:
+   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
+@@ -539,6 +554,20 @@ public:
+ 
+   virtual HRESULT
+   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    narrow_ = NarrowOutputs();
++    HRESULT hr = Create(pDesc);
++    if (!narrow_)
++      return hr;
++    narrow_ = false; // Should Metal refuse this form, the usual one still works.
++    const bool again = hr == E_FAIL;
++    if (again)
++      hr = Create(pDesc);
++    CountNarrow(!again || FAILED(hr)); // A pipeline that fails in both forms has another fault.
++    return hr;
++  }
++
++  HRESULT
++  Create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+     if (pDesc->StreamOutput.NumEntries) {
+       ERR("CreatePipelineState: SO not supported");
+       return E_NOTIMPL;
+@@ -568,7 +597,7 @@ public:
+ #endif
+ 
+     SM50_SHADER_COMMON_DATA common;
+-    common.flags = labGraphicsFlags(pDesc, metal);
++    common.flags = SM50_SHADER_FLAG(labGraphicsFlags(pDesc, metal) | (narrow_ ? SM50_SHADER_FLAG_NARROW_VARYINGS : 0));
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -755,7 +784,7 @@ public:
+           // InitializePSO already consumed the reflection. On disagreement,
+           // disable the cache and rebuild all dependent state from scratch.
+           if (!ps_cache.validate(ref_ps, fresh))
+-            return Initialize(pDesc);
++            return Create(pDesc);
+           ref_ps = fresh;
+         }
+ #endif

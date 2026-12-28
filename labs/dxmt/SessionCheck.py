@@ -734,7 +734,7 @@ class Record(Case):
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
-                              ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
+                              ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"), ("narrow-outputs", "NARROW_OUTPUTS"),
                               ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES)):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
@@ -758,8 +758,8 @@ class Record(Case):
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
             left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, "1", "1", "abba", "1", value, "tested"])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS", "NARROW_OUTPUTS")],
+                             ["1", None, "1", "1", "abba", "1", value, "tested", "1"])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -770,7 +770,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS", "DXMT_LAB_NARROW_OUTPUTS"} & set(self.env))
         names = {"record-reads": "DXMT_LAB_RECORDS", "near-zero-reads": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
         self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
         for option, name in names.items():
@@ -937,6 +937,15 @@ class Record(Case):
         self.assertEqual([x.partition(". ")[0] for x in said("Passes-d-1.bin")], ["Packed HDR targets: 12 raw copies, 3 of them kept the raw words"])
         self.assertIn("--option color-log", said("Passes-d-2.bin")[0])
         self.assertEqual(said("Passes-d-3.bin"), [])
+
+    def test_narrow_outputs_are_reported(self):
+        log = self.p.logs / "Game.log"
+        log.write_text("\nLABRUN Passes-e-1.bin DXMT_LAB_NARROW_OUTPUTS=1 x=1\ninfo:  LABOUTPUTS 1 0\ninfo:  LABOUTPUTS 9 1\r\ninfo:  LABOUTPUTS 8 0\n"
+                       "\nLABRUN Passes-e-2.bin DXMT_LAB_NARROW_OUTPUTS=1 x=1\n\nLABRUN Passes-e-3.bin x=1\ninfo:  LABOUTPUTS 1 0\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Narrow")]
+        self.assertEqual(said("Passes-e-1.bin"), ["Narrow outputs: at least 9 pipelines, 1 of them refused by Metal and made as usual."])
+        self.assertIn("patch 79", said("Passes-e-2.bin")[0])
+        self.assertEqual(said("Passes-e-3.bin"), [])
 
     def test_full_screen_is_reported(self):
         log = self.p.logs / "Game.log"
