@@ -236,6 +236,59 @@ class PassCheck(unittest.TestCase):
             path.write_bytes(line(n=2, show=5, end=5) + b"".join(log.splitlines(True)[1:]) + line(n=9))
             self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=1, only_in_log=1))
 
+    def test_the_log_names_the_launch_of_a_capture(self):
+        c = passes.read_binary(capture(series(QUIET, 5)))
+        good = b"".join(line(n=x.ticket, req=x.request // 1000, show=x.shown // 1000, end=x.last // 1000)
+                        for x in (f.head for f in c.frames))
+        other = line(n=1, show=5, end=5) + line(n=2, show=9, end=9)
+        hint = b"info:  LABHINTS presents=%d discards=60 aliases=0\n"
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "Game.log"
+            path.write_bytes(other + b"\nLABRUN a.bin driver=1 X=1\n" + good + hint % 60 + other + hint % 60 +
+                             b"cut off\nLABRUN b.bin driver=1 X=1 Y=2\n" + other + hint % 120)
+            self.assertEqual(passes.launches(path), {"a.bin": "driver=1 X=1", "b.bin": "driver=1 X=1 Y=2"})
+            self.assertEqual(passes.launches(path.with_name("none")), {})
+            c.name = "a.bin"  # The first of three launches after an older one.
+            self.assertEqual(passes.cross_check(c, path), dict(matched=5, different=0, only_in_log=0))
+            self.assertEqual((passes.hints(path, "a.bin"), passes.hints(path, "b.bin")), ([(60, 60, 0)], [(120, 60, 0)]))
+            c.name = "b.bin"
+            self.assertEqual(passes.cross_check(c, path), dict(matched=2, different=2, only_in_log=0))
+            c.name = "c.bin"
+            with self.assertRaisesRegex(ValueError, "does not mention c.bin"):
+                passes.cross_check(c, path)
+
+    def test_recordings_side_by_side(self):
+        dear = [dict(r, ms=r["ms"] * (2 if r["shader"] == 7 else 1)) for r in FIGHT]
+        scenes = lambda fight: series(QUIET, 1200) + series(fight, 1200, 1201, at=START + 12000 * MS)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            files = [folder / f"{n}.bin" for n in "abc"]
+            for f, fight in zip(files, (FIGHT, dear, FIGHT)):
+                f.write_bytes(capture(scenes(fight)))
+            (folder / "Game.log").write_bytes(b"LABRUN a.bin driver=1 X=1\n\nLABRUN b.bin driver=1 X=1 Y=2\n")
+            run = lambda *a: subprocess.run([sys.executable, "-IB", str(HERE / "passes.py"), *map(str, a)],
+                                            capture_output=True, text=True, timeout=60)
+            r = run(*files[:2], "--json", folder / "r.json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Same options in all: X=1 driver=1", r.stdout)
+            self.assertRegex(r.stdout, r"1  a\.bin \S+  only here: nothing  2400 frames")
+            self.assertRegex(r.stdout, r"2  b\.bin \S+  only here: Y=2  2400 frames")
+            self.assertIn("Fight 2 against fight 1: +2.00 ms a frame. From passes +0.00, pixels +0.00, draws +0.00, cost per draw +2.00.", r.stdout)
+            one, two = json.loads((folder / "r.json").read_text())
+            self.assertAlmostEqual(one["quiet"]["gpu_ms"], 4.75)
+            self.assertAlmostEqual(two["combat"]["gpu_ms"], 12.75)
+            self.assertAlmostEqual(two["against_first"]["rows"][0]["cost_per_draw_ms"], 2)
+            r = run(*files, "--quiet", "0:9,0:9,0:9", "--combat", "13:20,13:20,0:9")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Same options in all: none recorded", r.stdout)
+            self.assertIn("OPTIONS NOT RECORDED", r.stdout)
+            self.assertIn("Fight 3 against fight 1: -6.00 ms a frame.", r.stdout)
+            self.assertIn("Options: driver=1 X=1 Y=2", run(files[1]).stdout)  # found beside the capture
+            self.assertNotIn("Options:", run(files[2]).stdout)
+            for bad in ((*files, "--quiet", "0:9", "--combat", "13:20"), (*files, "--combat", "1:9,1:9,1:9"),
+                        (*files[:2], "--log", folder / "Game.log")):
+                self.assertNotEqual(run(*bad).returncode, 0)
+
     def test_copies_targets_and_waits(self):
         packed, both = passes.PACKED, passes.COPY_SOURCE | passes.COPY_TARGET
         scene = [row(2000, 1000, 2, color=packed, placed=1, depth=252), row(2000, 1000, 1, color=packed), row(500, 500, 1, color=70)]

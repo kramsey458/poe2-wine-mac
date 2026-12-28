@@ -25,6 +25,7 @@ ROW = struct.Struct("<4B2H4B2I10H6IQ2I4Q")
 PSO = struct.Struct("<2H5I")
 COPY = struct.Struct("<5H2BIQ")
 MAGIC, VERSION, FRAME = b"LABPASS2", 1, 0x46534150
+RUN = re.compile(rb"^LABRUN (\S+) ([\w./= -]+)$", re.M)
 HINTS = re.compile(rb"LABHINTS presents=(\d+) discards=(\d+) aliases=(\d+)")
 KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR = [1 << i for i in range(10)]
 RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
@@ -95,6 +96,7 @@ class Capture:
     def __init__(self, frames, every, slow_us, block=0, legacy=False, torn=0, limit=0, opened=0, wall=0):
         self.frames, self.every, self.slow_us, self.block = frames, every, slow_us, block
         self.legacy, self.torn, self.limit, self.opened, self.wall = legacy, torn, limit, opened, wall
+        self.name = None
 
     def clock(self, at):
         """Local time of day for a recorder time, if the file knows it."""
@@ -176,7 +178,29 @@ def read(path):
             data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         except ValueError:
             raise ValueError("The capture is empty.")
-    return read_binary(data) if data[:8] == MAGIC else read_text(data[:])
+    capture = read_binary(data) if data[:8] == MAGIC else read_text(data[:])
+    capture.name = Path(path).name
+    return capture
+
+
+def launches(path):
+    """{capture name: options} from the lines play.py adds to its log."""
+    return {m[1].decode(): m[2].decode() for m in RUN.finditer(path.read_bytes())} if path.is_file() else {}
+
+
+def section(path, name=None):
+    """(options, lines) of the launch that wrote a capture. Game.log keeps every launch, and play.py names each one.
+
+    Options are None in a log without names. Its last launch is used then.
+    """
+    data = Path(path).read_bytes()
+    marks = list(RUN.finditer(data))
+    if not marks or name is None:
+        return None, data.splitlines()
+    for m, after in zip(marks, marks[1:] + [None]):
+        if m[1].decode() == name:
+            return m[2].decode(), data[m.end():after.start() if after else None].splitlines()
+    raise ValueError(f"{path} does not mention {name}.")
 
 
 def stages(row):
@@ -414,17 +438,18 @@ def copies(frames):
             for k, v in sorted(out.items(), key=lambda x: (PACKED not in x[0][:2], -x[1][1]))]
 
 
-def hints(path):
-    """[(presents, discards, aliasing barriers)] so far, from the last launch in the log."""
-    out = []
-    with open(path, "rb") as f:
-        for line in f:
-            m = HINTS.search(line)
-            if m:
-                row = tuple(map(int, m.groups()))
-                if out and row[0] <= out[-1][0]:
-                    out = []
-                out.append(row)
+def hints(path, name=None):
+    """[(presents, discards, aliasing barriers)] so far, from the launch of this capture or else the last one."""
+    out, (named, lines) = [], section(path, name)
+    for line in lines:
+        m = HINTS.search(line)
+        if m:
+            row = tuple(map(int, m.groups()))
+            if out and row[0] <= out[-1][0]:
+                if named:
+                    break  # A later launch without a capture.
+                out = []
+            out.append(row)
     return out
 
 
@@ -598,22 +623,24 @@ def cross_check(capture, path):
     import hitches
     mine = {f.head.ticket: f.head for f in capture.frames}
     both = differ = only = prior = 0
-    with open(path, "rb") as f:
-        for line in f:
-            m = hitches.ROW.search(line)
-            if not m:
-                continue
-            row = dict(zip(hitches.FIELDS, map(int, m.groups())))
-            if row["n"] <= prior:
-                both = differ = only = 0  # The log keeps earlier launches.
-            prior = row["n"]
-            h = mine.get(row["n"])
-            if h is None or not h.shown:
-                only += 1
-                continue
-            both += 1
-            differ += (abs(h.shown / 1000 - row["show"]) > 2 or
-                       (not row["flags"] & hitches.PARTIAL and abs(h.last / 1000 - row["end"]) > 2))
+    named, lines = section(path, capture.name)
+    for line in lines:
+        m = hitches.ROW.search(line)
+        if not m:
+            continue
+        row = dict(zip(hitches.FIELDS, map(int, m.groups())))
+        if row["n"] <= prior:
+            if named:
+                break  # A later launch without a capture.
+            both = differ = only = 0  # The log keeps earlier launches.
+        prior = row["n"]
+        h = mine.get(row["n"])
+        if h is None or not h.shown:
+            only += 1
+            continue
+        both += 1
+        differ += (abs(h.shown / 1000 - row["show"]) > 2 or
+                   (not row["flags"] & hitches.PARTIAL and abs(h.last / 1000 - row["end"]) > 2))
     return dict(matched=both, different=differ, only_in_log=only)
 
 
@@ -645,7 +672,8 @@ def analyse(capture, quiet=None, combat=None, other=None, log=None, top=20, coun
                   self_check=self_check(capture), rule=dict(every=capture.every, slow_us=capture.slow_us))
     if log:
         result["log"] = cross_check(capture, log)
-    silent = hints(log) if log else []
+        result["options"] = section(log, capture.name)[0]
+    silent = hints(log, capture.name) if log else []
     if other or quiet or combat:
         if not other and not (quiet and combat):
             raise ValueError("Give both --quiet and --combat.")
@@ -683,6 +711,77 @@ def number(v, digits=2):
     return "-" if v is None else f"{v:.{digits}f}"
 
 
+def ledger(rows, say):
+    say(f"{'ms':>7} {'+-':>5} {'before':>7} {'after':>7} | {'passes':>7} {'pixels':>7} {'draws':>7} {'per draw':>8} | n before>after, draws before>after, pass")
+    for g in rows:
+        a, b = g["before"], g["after"]
+        say(f"{g['growth_ms']:+7.3f} {min(g['error_ms'], 99):5.2f} {a['time']:7.3f} {b['time']:7.3f} | {g['more_passes_ms']:+7.3f} "
+            f"{g['more_pixels_ms']:+7.3f} {g['more_draws_ms']:+7.3f} {g['cost_per_draw_ms']:+8.3f} | "
+            f"{a['passes']:.1f}>{b['passes']:.1f}, {a['draws']:.0f}>{b['draws']:.0f}, {g['name']}")
+
+
+CAUSES = ("more_passes_ms", "more_pixels_ms", "more_draws_ms", "cost_per_draw_ms")
+
+
+def contrast(paths, quiet=None, combat=None, top=20, cap=1500):
+    """Several recordings side by side, then the fight of each later one against the first."""
+    ranges = [text.split(",") if text else [None] * len(paths) for text in (quiet, combat)]
+    if any(len(v) != len(paths) for v in ranges) or bool(quiet) != bool(combat):
+        raise ValueError("Give --quiet and --combat one range for each recording, separated by commas.")
+    out, fights = [], []
+    for path, *text in zip(paths, *ranges):
+        c, log = read(path), Path(path).with_name("Game.log")
+        if c.legacy or not c.frames:
+            raise ValueError(f"{path} is not a comparable recording.")
+        options = launches(log).get(c.name)
+        item = dict(file=c.name, clock=c.clock(c.frames[0].head.request), options=options, losses=losses(c))
+        for name, frames in zip(("quiet", "combat"), [pick(c, v) for v in text] if combat else divide(c)):
+            used = sampled(c, frames, cap)
+            if len(used) < 5:
+                raise ValueError(f"Fewer than five sampled frames in the {name} part of {path}.")
+            mean = lambda get: statistics.fmean(get(f.head) for f in used)
+            item[name] = dict(presents=len(frames), sampled=len(used), gpu_ms=mean(lambda h: h.busy) / 1e6, draws=mean(lambda h: h.draws),
+                              passes=mean(lambda h: h.renders + h.computes), encode_ms=mean(lambda h: h.encode) / 1e6,
+                              intervals=intervals(frames), delivery=delivery(frames))
+        out.append(item)
+        fights.append(used)
+    for item, used in zip(out[1:], fights[1:]):
+        rows = compare(fights[0], used)
+        rows.sort(key=lambda g: -abs(g["growth_ms"]))
+        item["against_first"] = dict(growth_ms=sum(g["growth_ms"] for g in rows), rows=rows[:top],
+                                     **{k: sum(g[k] for g in rows) for k in CAUSES})
+    return out
+
+
+def show_contrast(items, out):
+    def say(*a):
+        print(*a, file=out)
+    given = [set((i["options"] or "").split()) for i in items]
+    say("Same options in all:", " ".join(sorted(set.intersection(*given))) or "none recorded")
+    for n, (i, own) in enumerate(zip(items, given), 1):
+        loss = i["losses"]
+        lost = loss["missing"] + loss["no_store"] + loss["overflow"] + loss["over_limit"] + loss["gpu_error"]
+        say(f"{n}  {i['file']} {i['clock'] or ''}  {'only here: ' + (' '.join(sorted(own - set.intersection(*given))) or 'nothing') if own else 'OPTIONS NOT RECORDED'}"
+            f"  {loss['written']} frames{f', {lost} INCOMPLETE' if lost else ''}")
+    lines = [("GPU ms", lambda s: s["gpu_ms"], 2), ("draws", lambda s: s["draws"], 0), ("passes", lambda s: s["passes"], 0),
+             ("encode ms", lambda s: s["encode_ms"], 2),
+             *((f"interval {k} ms", lambda s, k=k: s["intervals"][k + "_ms"], 2) for k in ("median", "p95", "p99", "max")),
+             ("gaps over 25 ms a minute", lambda s: s["intervals"]["observed_s"] and s["intervals"]["over_25_ms"] * 60 / s["intervals"]["observed_s"], 1),
+             ("past 20 ms, ms a minute", lambda s: s["intervals"]["excess_over_20_ms_per_minute"], 0),
+             ("intervals observed %", lambda s: 100 * s["intervals"]["coverage"], 1),
+             ("GPU end to display p50 ms", lambda s: s["delivery"]["p50_ms"], 2)]
+    for part in ("quiet", "combat"):
+        say(f"\n{part.capitalize():28}" + "".join(f"{n:>10}" for n in range(1, len(items) + 1)))
+        for name, get, digits in lines:
+            say(f"  {name:26}" + "".join(f"{number(get(i[part]), digits):>10}" for i in items))
+    for n, i in enumerate(items[1:], 2):
+        v = i["against_first"]
+        say(f"\nFight {n} against fight 1: {v['growth_ms']:+.2f} ms a frame. From passes {v['more_passes_ms']:+.2f}, pixels {v['more_pixels_ms']:+.2f}, "
+            f"draws {v['more_draws_ms']:+.2f}, cost per draw {v['cost_per_draw_ms']:+.2f}. Largest changes first.")
+        ledger(v["rows"], say)
+    say("\nTwo fights are never the same. Cost per draw also moves with the GPU clock and with what was on screen.")
+
+
 def show(r, top, out):
     def say(*a):
         print(*a, file=out)
@@ -694,6 +793,9 @@ def show(r, top, out):
     say("Losses:", ", ".join(f"{k} {v}" for k, v in bad.items()) or "none")
     if "log" in r:
         say("Against the interval log: matched {matched}, different {different}, only in the log {only_in_log}".format(**r["log"]))
+
+    if r.get("options"):
+        say("Options:", r["options"])
 
     def times(name, v):
         if v and v["count"]:
@@ -728,12 +830,7 @@ def show(r, top, out):
         for name, v in r["self_check"].items():
             say(f"Recorder {name}: " + ", ".join(f"{k} {x:.3f}" if k != "frames" else f"{x} frames" for k, x in v.items()))
     say(f"\nGrowth {r['growth_ms']:+.2f} ms a frame. Mean of sampled frames. +- is one standard error.")
-    say(f"{'ms':>7} {'+-':>5} {'before':>7} {'after':>7} | {'passes':>7} {'pixels':>7} {'draws':>7} {'per draw':>8} | n before>after, draws before>after, pass")
-    for g in r["growth"][:top]:
-        a, b = g["before"], g["after"]
-        say(f"{g['growth_ms']:+7.3f} {min(g['error_ms'], 99):5.2f} {a['time']:7.3f} {b['time']:7.3f} | {g['more_passes_ms']:+7.3f} "
-            f"{g['more_pixels_ms']:+7.3f} {g['more_draws_ms']:+7.3f} {g['cost_per_draw_ms']:+8.3f} | "
-            f"{a['passes']:.1f}>{b['passes']:.1f}, {a['draws']:.0f}>{b['draws']:.0f}, {g['name']}")
+    ledger(r["growth"][:top], say)
     say("\nShaders with the largest rise in draws a frame (counts, not cost)")
     for s in r["shaders"][:top]:
         if s["after"] >= s["before"] + .05:
@@ -747,7 +844,7 @@ def show(r, top, out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("capture", type=Path)
+    p.add_argument("capture", type=Path, nargs="+", help="one recording to explain, or several to compare with the first")
     p.add_argument("--quiet", help="seconds a:b after the first present, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
     p.add_argument("--combat", help="same form as --quiet")
     p.add_argument("--other", type=Path, help="read the combat side from a second capture")
@@ -758,7 +855,21 @@ def main():
     p.add_argument("--text", type=Path, help="only convert to LABPASS rows in a new file")
     a = p.parse_args()
     try:
-        capture = read(a.capture)
+        if len(a.capture) > 1:
+            if a.other or a.log or a.text:
+                raise ValueError("Comparing recordings takes only --quiet, --combat, --top and --json.")
+            r = contrast(a.capture, a.quiet, a.combat, a.top)
+            show_contrast(r, sys.stdout)
+            if a.json:
+                for g in (g for i in r[1:] for g in i["against_first"]["rows"]):
+                    del g["key"]
+                with open(a.json, "x") as f:
+                    json.dump(r, f, indent=1)
+            return
+        capture = read(a.capture[0])
+        near = a.capture[0].with_name("Game.log")
+        if not a.log and capture.name in launches(near):
+            a.log = near
         if a.text:
             with open(a.text, "x") as f:
                 legacy_text(capture, f)

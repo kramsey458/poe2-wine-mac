@@ -49,8 +49,8 @@ def setup(work, engine, build):
     print("Ready", work)
 
 
-def trial(work, name, arm, frames, rounds, interval, rule):
-    env, log, identity = json.loads((work / "env.json").read_text()), work / (name + ".log"), (work / "Prefix").stat()
+def trial(work, name, arm, frames, rounds, interval, rule, extra=()):
+    env, log, identity = dict(json.loads((work / "env.json").read_text()), **dict(extra)), work / (name + ".log"), (work / "Prefix").stat()
     probe.check_prefix(work, identity, env)
     probe.require(not log.exists(), "Choose a new run name.")
     path = work / (name + ".bin")
@@ -71,8 +71,8 @@ def trial(work, name, arm, frames, rounds, interval, rule):
     return rows, want, passes.read(path) if path.exists() else None, log
 
 
-def check(work, name, rounds):
-    rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0")
+def check(work, name, rounds, extra=()):
+    rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0", extra)
     loss = passes.losses(capture)
     both = passes.cross_check(capture, log)
     probe.require(len(want) == 125 and loss["presents"] >= 235 and loss["frames_with_passes"] == loss["written"] and not any(
@@ -139,13 +139,15 @@ def main():
     parser.add_argument("--frames", type=int, default=460)
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--interval", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--set", type=lambda s: s.split("=", 1), action="append", default=[], metavar="NAME=VALUE",
+                        help="check: also set this renderer option, repeat for more")
     a = parser.parse_args()
     os.umask(0o077)
     work = Path(os.path.abspath(a.work))
     if a.action == "setup":
         setup(work, a.engine.resolve(strict=True), a.build.resolve(strict=True))
     elif a.action == "check":
-        check(work, a.name, a.rounds)
+        check(work, a.name, a.rounds, a.set)
     else:
         bench(work, a.name, a.rounds, a.frames, a.cycles, a.interval)
 

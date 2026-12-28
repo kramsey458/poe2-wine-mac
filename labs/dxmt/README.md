@@ -254,7 +254,7 @@ Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material
 
 ## Read zeros by index instead of by pointer
 
-Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off, and the Finder launcher does not set it. It takes the place of `DXMT_LAB_RECORDS`.
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off. `play.py --near-zero` and `DXMT.command capture --near-zero` set it for one launch of a grid 76 profile. It takes the place of `DXMT_LAB_RECORDS`.
 
 D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the unused third word of the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
 

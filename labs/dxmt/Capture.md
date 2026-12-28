@@ -9,11 +9,11 @@ Use this when the game runs well while you stand still and slows down in combat.
 - Close the game and its patcher.
 - Follow the [Finder guide](Desk.md) once if you have never used this lab. You need its prepared `DXMTInputs` folder.
 - Keep at least 4 GiB free. A recording stops adding passes at 1 GiB.
-- Use your usual display settings, map and effects. Leave other heavy programs closed.
+- Use your usual display settings, map and effects.
 
 ## Build and check
 
-Run these from the top of this checkout. `refresh` rebuilds the driver inside your existing lab profile. It leaves the game files, settings and sign-in alone.
+Run these from the top of this checkout. `refresh` rebuilds the driver inside your existing lab profile. It leaves the game files, settings and sign-in alone. Use the `DXMTInputs` folder your profile was built with. If the Wine build in it has changed since, the refresh stops and your current driver stays in place.
 
 ```sh
 ./DXMT.command refresh --inputs "$HOME/DXMTInputs"
@@ -29,48 +29,54 @@ If you have no lab profile from version 0.17 or later, build a new one instead. 
 
 ## Record
 
-Make two recordings of the same area. Open your companion tools as usual both times, and keep the same display and timing settings.
+Make two recordings, a plain one and one with near-zero reads. Play as you normally do. Use the same area, character, display and timing settings, and the same other programs both times.
 
-**First recording**
+**1. Plain**
 
 ```sh
 ./DXMT.command capture
 ```
 
-Play for about three minutes. Note the time on the clock at each change.
+Play for about three minutes. Fight as usual for most of it, and stand still in a cleared spot for at least 45 seconds. Close the game from its own menu. Keep the Terminal window open until it prints **Pass capture** with a path and **Recorded with** and the options.
 
-1. Enter an area with monsters. Stand still in a cleared spot for **45 seconds**.
-2. Fight as you normally would for **90 seconds**. Stay in the same area, near the same spot if you can. Bigger packs give a clearer answer.
-3. Stand still again for **30 seconds**.
-4. Close the game normally from its own menu. Keep the Terminal window open until it prints **Pass capture** and a path.
+**2. Near-zero reads**
 
-**Second recording**
+Skip this one until you hear that the review of [patch 57](patches/57-near-zero-reads.patch) has passed. It needs a grid 76 profile.
 
 ```sh
-./DXMT.command capture --early-handoff
+./DXMT.command capture --near-zero
 ```
 
-Repeat the same steps in the same area. This option changes when macOS receives each finished frame. It is read at launch, so the game has to be started again. If Terminal reports `unrecognized arguments: --early-handoff`, this checkout does not include the option. The game has not started, and the first recording is still useful on its own.
+Repeat the same three minutes. This option is meant to make some shaders cheaper without changing the picture. [How it works](README.md#read-zeros-by-index-instead-of-by-pointer). If something looks wrong, close the game and go back to a normal start. On a profile without grid 76, the command says so and does not start the game.
 
 If the game crashes or you have to force it closed, the file still holds everything up to the last second or so.
 
 ## Read the result
 
-Run this once for each recording. Use its printed path and replace the times with your own.
+**See which passes make one fight expensive**
 
 ```sh
-python3 -IB labs/dxmt/passes.py "/path/to/Logs/Passes-….bin" \
-  --log "/path/to/Logs/Game.log" \
-  --quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25
+python3 -IB labs/dxmt/passes.py "/path/to/Logs/Passes-….bin"
 ```
 
-Without the two time ranges, the reader compares the quietest and busiest 30% of the seconds it finds. Add `--json result.json` to save every number.
+Use the path printed after the recording. If you noted the time on the clock, give the two parts yourself with `--quiet 21:04:10-21:04:50 --combat 21:05:00-21:06:25`. Add `--json result.json` to save every number.
+
+**Compare the last two recordings**
+
+```sh
+./DXMT.command compare
+```
+
+This prints the options of each recording, then its quiet part and its fight side by side: GPU time, draws, passes, displayed intervals and long gaps. Below that it lists the passes whose cost changed most between the two fights. The reader picks the quietest and busiest 30% of the seconds it finds. Add `--last 3` for three recordings. The first one is always the reference.
+
+The sections of a single result:
 
 | Section | What it tells you |
 | --- | --- |
+| **Options** | The driver and every switch that was on, from the launch that made this file. |
 | **Presents** and **Losses** | How much was recorded. Treat a result with many losses as incomplete. |
 | **Intervals** | The time between displayed frames: median, p95, p99, gaps past 25, 50 and 100 ms, and time past 20 ms per minute. **Observed** is the share of the period those numbers cover. |
-| **GPU end to display** | How long a finished frame waited before it appeared, for the quiet part and the fight. See below. |
+| **GPU end to display** | How long a finished frame waited before it appeared, for the quiet part and the fight. |
 | **Copy**, **targets** and **fence waits** | Copies that involve a render target, which targets live in a heap, and waits for a value that nobody had promised yet. |
 | **Growth** | The passes that got more expensive, largest first. |
 | **Shaders** | Which shaders are drawn more often. These are counts, not costs. |
@@ -85,24 +91,21 @@ Each growth row splits its change into four parts that add up exactly.
 
 Passes are matched by format, size, load and store actions and shaders, never by their position in the frame. A new effect at the start of a frame does not shift everything after it.
 
-### Did macOS hold finished frames back?
-
-When another window or an overlay sits on top of the game, macOS combines them itself, and under Rosetta it can hold each finished frame first. Compare **GPU end to display** between the two recordings.
-
-A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. The reader reports the share of frames past 4.5 ms, which lies between the two.
-
-- If the first recording is high and the second is clearly lower, frames were being held and the option helps.
-- If both are alike, this was not the cause. Waiting for the display's next refresh also raises these numbers, and so does **Smooth** timing. A high share in one recording proves nothing alone.
+Two fights are never the same, so a difference in total GPU time between recordings is not the effect of an option. Near-zero reads can only change **per draw**. Look for passes with similar draws in both fights, and expect the clock and the scene to move them too.
 
 ## Go back
 
-`capture` never becomes your default. The next normal start has the recorder and early handoff off.
+`capture` never becomes your default. The next normal start has the recorder and every option on this page off.
 
 ```sh
 ./DXMT.command start
 ```
 
 To return to the driver you had before `refresh`, run `./DXMT.command restore`, then start the game from the checkout that matches that driver. Recordings stay in the profile's `Logs` folder until you delete them.
+
+## Optional: early frame handoff
+
+`./DXMT.command capture --early-handoff` changes when macOS receives each finished frame. It works with or without `--near-zero`. When another window sits on top of the game under Rosetta, macOS can hold finished frames first, and this avoids the wait. Compare **GPU end to display** with a recording made without it. A [small test program](README.md#early-frame-handoff) showed about 5, 8 and 16 to 18 ms at p10, p50 and p90 when frames were held, and about 2, 2.6 and 3.5 to 4 ms with early handoff. Waiting for the display's next refresh and **Smooth** timing raise these numbers too, so a high value in one recording proves nothing alone.
 
 ## What it records
 

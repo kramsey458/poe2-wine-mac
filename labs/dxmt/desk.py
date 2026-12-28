@@ -166,7 +166,7 @@ def selected_filter(path):
 
 
 def verify_or_play(item, start=False, timing="standard", shaders="off", image_filter="original", passes=False,
-                   early_handoff=False):
+                   early_handoff=False, near_zero=False):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
     need(timing in TIMING, "Choose a listed frame timing.")
@@ -181,8 +181,16 @@ def verify_or_play(item, start=False, timing="standard", shaders="off", image_fi
         extra += ["--passes"]
     if early_handoff:
         extra += ["--early-handoff"]
+    if near_zero:
+        extra += ["--near-zero"]
     call("play" if start else "check", "--profile", path, "--source-sha256", item["sha256"], *extra)
 
+
+def compare(item, last):
+    # File names carry the start time. Reads the recordings and their log only.
+    files = sorted((Path(item["profile"]) / "Logs").glob("Passes-*.bin"))[-last:]
+    need(last > 1 and len(files) == last, f"Found {len(files)} of the {last} recordings to compare.")
+    subprocess.run([sys.executable, "-IB", HERE / "passes.py", *files], check=True)
 
 
 PENDING = "renderer-switch.json"
@@ -304,11 +312,13 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "capture", "check", "timing", "shaders", "filter"):
+        if args.action in ("start", "capture", "compare", "check", "timing", "shaders", "filter"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
             need(slots, "No profile for this recipe. Choose Refresh to reuse a previous build, Build or Use.")
+            if args.action == "compare":
+                return compare(slots[0], args.last)
             pref = timing_file(folder, slots[0])
             if args.action == "timing":
                 verify_or_play(slots[0], timing=args.mode)
@@ -334,7 +344,7 @@ def perform(folder, args):
             capture = args.action == "capture"
             return verify_or_play(slots[0], capture or args.action == "start", selected_timing(pref),
                                   selected_shaders(shader_pref), selected_filter(filter_pref), capture,
-                                  capture and args.early_handoff)
+                                  capture and args.early_handoff, capture and args.near_zero)
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -492,6 +502,9 @@ def main():
     capture = actions.add_parser("capture", allow_abbrev=False,
                                  help="Start once and record numeric GPU pass costs. See Capture.md")
     capture.add_argument("--early-handoff", action="store_true", help="Also pass play.py --early-handoff for this launch")
+    capture.add_argument("--near-zero", action="store_true", help="Also pass play.py --near-zero for this launch. Grid 76 only")
+    compare_ = actions.add_parser("compare", allow_abbrev=False, help="Show the latest recordings of this profile side by side")
+    compare_.add_argument("--last", type=int, default=2, help="How many recordings, newest last")
     image = actions.add_parser("filter", allow_abbrev=False, help="Set the grid 76 picture filter")
     image.add_argument("mode", choices=FILTERS)
     shaders = actions.add_parser("shaders", allow_abbrev=False, help="Set the current profile's shader mode")
