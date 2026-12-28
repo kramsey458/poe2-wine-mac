@@ -10,8 +10,10 @@ age     From start to shown. If it changes from one frame to the next, a moving 
         and shown at another. That is what an uneven start looks like on screen, even if the pictures come evenly.
 """
 import argparse
+import bisect
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 import random
 import statistics
@@ -40,6 +42,11 @@ SCENE_S = 3          # Seconds on either side that say whether the scene rests b
 SHORTEST_S = .15
 LISTED = 4           # Standstills outside fights that are shown, those in the liveliest scenes first
 BEATS = range(6, 41)  # Frames
+FIGHT = .02          # Effects that change this much in 0.1 s make five seconds a fight. Unlike a GPU time, no faster build moves it.
+GAPS = 20, 25, 33, 50
+DRAWS, SWAPS = 200, 999  # Random draws for the range of a change, and random swaps that say how often luck does as much
+SURE = .01           # Shared by the rows behind one word, such as SMOOTHER
+ALIKE = 1.25         # Two scenes whose amount of work differs by more than this are not the same scene
 TRIES, MOST = 200, 40  # MOST: groups of 400 frames that are searched for a beat, those with the most late starts
 
 
@@ -269,6 +276,235 @@ class Motion:
             still=[s for s in self.still if any(a <= s["begin"] < b for a, b in spans)])
 
 
+# ---- Side by side ----
+
+ROWS = (  # name, key, share or None for the mean, digits, title, from which change on it matters, better is (1 more, -1 less, 0 neither)
+    ("fps", "step", None, 1, "pictures a second", 1, 1), ("gpu", "busy", .5, 1, "GPU time of a frame", 0, 0),
+    ("idle", "idle", None, 2, "GPU without work, % of the time", .5, -1),
+    ("age", "age", .5, 1, "age, first GPU command to screen", .5, -1), ("age95", "age", .95, 1, "  in one of 20 frames over", 1, -1),
+    ("done", "done", .5, 1, "age, first GPU command to GPU end", .5, -1), ("done95", "done", .95, 1, "  in one of 20 frames over", 1, -1),
+    ("before", "before", .5, 1, "the game's work before that command", .5, -1),
+    ("jump", "jump", .5, 2, "change between two steps, p50", .2, -1), ("jump95", "jump", .95, 1, "  p95", .5, -1), ("jump99", "jump", .99, 1, "  p99", .5, -1),
+    ("error", "error", .95, 1, "motion error, p95", .5, -1), ("late", "late", None, 1, "late starts, %", 1, -1),
+    *((f"gap{ms}", f"gap{ms}", None, 1, f"gaps over {ms} ms, each minute", 0, -1) for ms in GAPS))
+
+
+def returned(path, heads):
+    """{place: time} when Present gave the game back its thread, for the frames after a long Present.
+
+    The recorder of passes does not know it. That of stalls keeps each call over 5 ms, and shorter ones near slow frames.
+    """
+    import freezes
+    present, best = freezes.KINDS.index("api_present"), {}
+    for p in passes.family(path.with_name(path.name.replace("Passes-", "Stalls-", 1))) if path.name.startswith("Passes-") else []:
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        if len(data) < freezes.FILE.size or data[:8] != freezes.MAGIC:
+            continue
+        body = memoryview(data)[freezes.FILE.size:]
+        calls = sorted((n[4], n[5]) for n in freezes.NOTE.iter_unpack(body[:len(body) // freezes.NOTE.size * freezes.NOTE.size])
+                       if n[0] == freezes.CALL and n[1] == present)
+        begins, found = [a for a, _ in calls], {}
+        for i, (h, after) in enumerate(zip(heads, heads[1:])):
+            k = bisect.bisect_right(begins, h.request) - 1
+            if k >= 0 and h.request <= calls[k][1] <= after.begin:
+                found[i + 1] = calls[k][1]
+        best = max(best, found, key=len)
+    return best
+
+
+def scene(motion, run, heavy=HEAVY_MS):
+    """standing, walking or heavy play, by what moved on the screen. Without counted pixels only the GPU time can tell."""
+    if not motion.counted:
+        return "heavy play" if statistics.median(motion.heads[i].busy for i in run) >= heavy * MS else "the rest"
+    inside = [m for m in motion.moved if run[0] <= m[0] and m[1] <= run[-1]]
+    if len(inside) < 5:
+        return None
+    return ("heavy play" if statistics.median(m[3] for m in inside) >= FIGHT else
+            "standing" if statistics.median(m[2] for m in inside) < RESTING else "walking")
+
+
+def piece(motion, run, back):
+    """The measurements of one run of neighbouring frames: sorted lists, and sums for the rest."""
+    h, out, n = motion.heads, {k: [] for k in ("draws", "busy", "done", "age", "before", "jump", "error", "effects")}, Counter()
+    for i in run:
+        if h[i].draws:
+            out["draws"].append(h[i].draws)
+        out["busy"].append(h[i].busy / 1e6)
+        if h[i].last > h[i].begin:
+            out["done"].append((h[i].last - h[i].begin) / 1e6)
+        if h[i].shown > h[i].begin:
+            out["age"].append((h[i].shown - h[i].begin) / 1e6)
+        if i in back:
+            out["before"].append((h[i].begin - back[i]) / 1e6)
+        if i == run[0] or not motion.steps[i]:
+            continue
+        n["starts"] += 1
+        n["late"] += motion.started_late(i)
+        n["began"] += motion.steps[i]
+        n["idle"] += max(0, h[i].first - h[i - 1].last) / 1e6
+        if motion.off[i] is None:
+            continue
+        step = (h[i].shown - h[i - 1].shown) / 1e6
+        n["shown"] += 1
+        n["time"] += step
+        for ms in GAPS:
+            n[f"gap{ms}"] += step > ms
+        out["error"].append(abs(motion.off[i]))
+        if i - 1 != run[0] and motion.off[i - 1] is not None:
+            out["jump"].append(abs(step - (h[i - 1].shown - h[i - 2].shown) / 1e6))
+    if motion.counted:
+        out["effects"] = [100 * m[3] for m in motion.moved if run[0] <= m[0] and m[1] <= run[-1]]
+    return dict({k: sorted(v) for k, v in out.items()}, n=n)
+
+
+def sums(pieces, rows=ROWS):
+    """{row: number} of some pieces taken together."""
+    n, out, pool = Counter(), {}, {}
+    for p in pieces:
+        n.update(p["n"])
+    for name, key, q, *_ in rows:
+        if q:
+            if key not in pool:
+                pool[key] = sorted(x for p in pieces for x in p[key])
+            if v := pool[key]:
+                out[name] = v[min(len(v) - 1, int(q * len(v)))]
+        elif n["time"] and n["began"]:
+            out[name] = (1000 * n["shown"] / n["time"] if name == "fps" else 100 * n["idle"] / n["began"] if name == "idle" else
+                         100 * n["late"] / n["starts"] if name == "late" else 60000 * n[key] / n["time"])
+    return out
+
+
+def ranks(values):
+    """The place of each value in their order, from 1. Equal ones share the middle of their places."""
+    values = list(values)
+    v = sorted(values)
+    return [(bisect.bisect_left(v, x) + bisect.bisect_right(v, x) + 1) / 2 for x in values]
+
+
+def beside(a, b, paired=False, seed=1):
+    """{row: (first, second, low, high, luck)} of two lists of pieces. paired: a[i] and b[i] were played right after each other.
+
+    low, high  The change in 90 % of random draws of pieces. It depends that much on which seconds were played.
+    luck       Each piece has its own value of the row, and only the order of these values counts, so that one load or death
+               does not decide. This is the share of random swaps of pieces between the sides that set them at least as far
+               apart. Pairs are swapped within themselves, so that a slow drift of the scene does not count. The test is fair,
+               but it cannot know whether two launches showed the same scene.
+    """
+    one, two, rnd, spread = sums(a), sums(b), random.Random(seed), defaultdict(list)
+    for _ in range(DRAWS):
+        x = [rnd.randrange(len(a)) for _ in a]
+        y = x if paired else [rnd.randrange(len(b)) for _ in b]
+        x, y = sums([a[i] for i in x]), sums([b[i] for i in y])
+        for k in x.keys() & y.keys():
+            spread[k].append(y[k] - x[k])
+    each, out = [[sums([p]) for p in side] for side in (a, b)], {}
+
+    def luck(name):
+        if paired:
+            v = [y[name] - x[name] for x, y in zip(*each) if name in x and name in y]
+            v = [math.copysign(r, x) if x else 0 for r, x in zip(ranks(map(abs, v)), v)]
+            far = lambda v: abs(sum(v))
+            swaps = ([x if rnd.random() < .5 else -x for x in v] for _ in range(SWAPS))
+        else:
+            x, y = ([p[name] for p in side if name in p] for side in each)
+            v = ranks(x + y)
+            far = lambda v: abs(statistics.fmean(v[len(x):]) - statistics.fmean(v[:len(x)]))
+            swaps = (rnd.sample(v, len(v)) for _ in range(SWAPS))
+        seen = far(v)
+        return (sum(far(w) >= seen - 1e-9 for w in swaps) + 1) / (SWAPS + 1)
+
+    for name, *_, good in ROWS:
+        if name in one and name in two:
+            v = sorted(spread[name])
+            out[name] = (one[name], two[name], v[len(v) // 20], v[-1 - len(v) // 20], luck(name) if good else None)
+    return out
+
+
+def enough(a, b, paired=False):
+    """Whether the best possible result would be rare enough to count."""
+    ways = 2 ** len(a) if paired else math.comb(len(a) + len(b), len(a))
+    return min(len(a), len(b)) > 1 and 2 / ways < SURE / 3
+
+
+def verdicts(r):
+    """[(what, words)]. A change counts if luck seldom does as much and if it is big enough to matter."""
+    out = []
+    for what, names, better, worse in (("Speed", ("fps",), "FASTER", "SLOWER"), ("Input delay", ("age", "age95", "before"), "SHORTER", "LONGER"),
+                                       ("Smoothness", ("jump95", "error", "late"), "SMOOTHER", "LESS SMOOTH"), ("Gaps", ("gap25", "gap33", "gap50"), "FEWER", "MORE")):
+        found = []
+        for name, _, _, _, title, least, good in ROWS:
+            if name in names and name in r:
+                a, b, _, _, luck = r[name]
+                if luck <= SURE / len(names) and abs(b - a) >= least:
+                    found.append((good * (b - a) > 0, f"{title.strip()} {a:.1f} to {b:.1f}"))
+        sides = {x[0] for x in found}
+        out.append((what, "no clear difference" if not found else (better if sides == {True} else worse if sides == {False} else "MIXED") + ": " + ", ".join(x[1] for x in found)))
+    return out
+
+
+def grouped(motion, runs, back, heavy=HEAVY_MS):
+    out = defaultdict(list)
+    for run in runs:
+        if whole(motion, run) and (kind := scene(motion, run, heavy)):
+            out[kind].append(piece(motion, run, back))
+    return out
+
+
+def whole(motion, run):
+    return len(run) >= 60 and sum(bool(motion.heads[i].shown) for i in run) >= .9 * len(run)
+
+
+def turns(motion, back, heavy=HEAVY_MS):
+    """(off, on) as grouped(), for a launch in which the renderer switched something in blocks of 240 frames.
+
+    Neighbours around one switch are a pair. Without the first 60 frames of each block, and only if both show the same kind of scene.
+    """
+    import abba
+    sides, runs = (defaultdict(list), defaultdict(list)), defaultdict(list)
+    for i, h in enumerate(motion.heads):
+        if (h.ticket - 1) % abba.BLOCK >= abba.SETTLE:
+            runs[(h.ticket - 1) // abba.BLOCK].append(i)
+    for block in range(0, max(runs, default=0), 2):
+        two = [runs.get(block, []), runs.get(block + 1, [])]
+        if all(whole(motion, run) for run in two):
+            kinds = {scene(motion, run, heavy) for run in two}
+            if len(kinds) == 1 and None not in kinds:
+                for k, run in enumerate(two):
+                    sides[abba.switched_on((block + k) * abba.BLOCK)][min(kinds)].append(piece(motion, run, back))
+    return sides
+
+
+def table(name, a, b, titles, say, paired=False):
+    """Print one group and return its numbers."""
+    seconds, r = [sum(p["n"]["time"] for p in side) / 1000 for side in (a, b)], beside(a, b, paired)
+    said, scenes = verdicts(r) if enough(a, b, paired) else [], {}
+    say(f"\n{name}: {seconds[0]:.0f} s {titles[0]}, {seconds[1]:.0f} s {titles[1]}")
+    for what, words in said:
+        say(f"  {what:11} {words}")
+    if not said:
+        say("  Too little play to tell a change from luck. The numbers are only what was seen.")
+    for key, title in (("draws", "draws of a frame"), ("effects", "effects that change in 0.1 s, %")):
+        v = [[x for p in side for x in p[key]] for side in (a, b)]
+        if all(v):
+            scenes[title] = x, y = [statistics.median(w) for w in v]
+            if max(x, y) > ALIKE * min(x, y) and (key == "draws" or max(x, y) >= 100 * FIGHT):
+                say(f"  CAREFUL     Not the same scene: {title.replace(', %', '')} {x:.4g} and {y:.4g}. A part of every change can come from that.")
+    say(f"\n  {'':36} {titles[0]:>9} {titles[1]:>9} {'change':>9}   {'90 % of draws':18} luck")
+    for key, _, _, digits, title, *_ in ROWS:
+        if key in r:
+            x, y, low, high, luck = r[key]
+            say(f"  {title:36} {x:9.{digits}f} {y:9.{digits}f} {y - x:+9.{digits}f}   {f'{low:+.{digits}f} to {high:+.{digits}f}':18} {'' if luck is None else f'{luck:.3f}'}".rstrip())
+    for title, (x, y) in scenes.items():
+        say(f"  {title:36} {x:9.4g} {y:9.4g}")
+    known = [sum(len(p["before"]) for p in side) / max(1, sum(len(p["age"]) for p in side)) for side in (a, b)]
+    say(f"  The game's work before the first GPU command is known for {100 * known[0]:.0f} and {100 * known[1]:.0f} % of the frames"
+        + (", those after a long Present." if any(known) else ". Record with --option stalls."))
+    return dict(seconds=seconds, rows=r, scenes=scenes, words=dict(said))
+
+
 # ---- Words ----
 
 def words(r, counted, say):
@@ -355,24 +591,72 @@ def longest(path):
     return max(found, key=lambda c: len(c.frames))
 
 
+def ranges(motion, texts):
+    """[(name, places)] of what the user asked for."""
+    place, out = {f.head.ticket: i for i, f in enumerate(motion.capture.frames)}, []
+    for text in texts:
+        name, _, span = text.rpartition("=")
+        out.append((name or span, [place[f.head.ticket] for f in passes.pick(motion.capture, span)]))
+    return out
+
+
+def pair(motion, a, say):
+    """Two recordings, or the two kinds of blocks in one."""
+    back = returned(a.capture, motion.heads)
+    if a.turns:
+        titles, sides = ("off", "on"), turns(motion, back, a.heavy)
+        say("Off and on blocks of 240 frames in one launch. If the renderer switched in other steps, as effect-tiles-abba does, this comparison means nothing.")
+    else:
+        old = Motion(longest(a.before))
+        titles, behind = ("before", "now"), returned(a.before, old.heads)
+        if a.range:
+            cut = lambda m, texts, b: {n: [piece(m, run[k:k + 300], b) for k in range(0, len(run), 300) if len(run[k:k + 300]) >= 60] for n, run in ranges(m, texts)}
+            sides = [cut(old, a.before_range, behind), cut(motion, a.range, back)]
+        else:
+            if old.counted != motion.counted:
+                raise ValueError("Only one of the two was recorded with --option pixels, so their scenes cannot be told apart in the same way. Give ranges.")
+            sides = [grouped(m, [v for v, _ in m.blocks()], b, a.heavy) for m, b in ((old, behind), (motion, back))]
+        say("Two launches. Nobody can tell from the files whether both sides show the same scene. Two launches of one build show how much that alone changes.")
+    names = [n for n in ("standing", "walking", "heavy play", "the rest") if any(n in s for s in sides)] or list(sides[0])
+    if not names:
+        raise ValueError("No five seconds of play were shown.")
+    out = {}
+    for name in names:
+        if not all(s.get(name) for s in sides):
+            say(f"\n{name}: only on one side, so there is nothing to compare.")
+            continue
+        out[name] = table(name, sides[0][name], sides[1][name], titles, say, a.turns)
+    if not motion.counted:
+        say("\nWithout --option pixels, heavy play is told by its GPU time. A faster build then moves the easier fights out of that group.")
+    return out or dict(nothing=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("capture", type=Path, help="Passes-….bin of one launch")
     p.add_argument("--range", action="append", default=[], metavar="[NAME=]RANGE",
                    help="a stretch to describe, repeatable: seconds a:b after the first frame, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
     p.add_argument("--heavy", type=float, default=HEAVY_MS, help=f"median GPU ms from which five seconds count as heavy (default {HEAVY_MS})")
+    p.add_argument("--before", type=Path, metavar="FILE", help="compare with this older recording: standing, walking and heavy play side by side")
+    p.add_argument("--before-range", action="append", default=[], metavar="NAME=RANGE", help="the stretch of the older recording for the --range of the same name")
+    p.add_argument("--turns", action="store_true", help="compare the off and on blocks of one launch made with an abba option")
     p.add_argument("--timeline", action="store_true", help="also list the recording in steps of five seconds")
     p.add_argument("--json", type=Path, help="also write every number to a new file")
     a = p.parse_args()
+    if a.turns and (a.before or a.range) or a.before_range and not a.before:
+        p.error("--turns stands alone, and --before-range needs --before.")
+    if a.before and sorted(x.rpartition("=")[0] for x in a.range) != sorted(x.rpartition("=")[0] for x in a.before_range):
+        p.error("With --before, give each --range a --before-range of the same name, or neither.")
     try:
-        motion = Motion(longest(a.capture))
-        place, parts, out = {f.head.ticket: i for i, f in enumerate(motion.capture.frames)}, [], {}
-        for text in a.range:
-            name, _, span = text.rpartition("=")
-            parts.append((name or span, [[place[f.head.ticket] for f in passes.pick(motion.capture, span)]]))
-        heavy, rest = motion.heavy(a.heavy)
-        parts.append((f"all heavy play, {len(heavy)} blocks of {BLOCK} s with a median GPU time of {a.heavy:g} ms or more", heavy))
-        parts.append((f"everything else that was shown, {len(rest)} blocks", rest))
+        motion, parts, out = Motion(longest(a.capture)), [], {}
+        if a.before or a.turns:
+            out = pair(motion, a, print)
+        for name, run in [] if out else ranges(motion, a.range):
+            parts.append((name, [run]))
+        if not out:
+            heavy, rest = motion.heavy(a.heavy)
+            parts.append((f"all heavy play, {len(heavy)} blocks of {BLOCK} s with a median GPU time of {a.heavy:g} ms or more", heavy))
+            parts.append((f"everything else that was shown, {len(rest)} blocks", rest))
         for name, runs in parts:
             print(f"\n{name}")
             try:

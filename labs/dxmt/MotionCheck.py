@@ -14,6 +14,7 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import freezes  # noqa: E402
 import motion  # noqa: E402
 import passes  # noqa: E402
 from PassCheck import MS, START, capture, pack, row  # noqa: E402
@@ -222,6 +223,82 @@ class World(unittest.TestCase):
         self.assertFalse(r["still"])
 
 
+def pixels(solid=.005, effects=.06):
+    """A scene that moves by these shares from one detailed frame to the next."""
+    side = lambda i: 1 if i // 7 % 2 else -1
+    return lambda i: [int(1500000 * (1 + solid * side(i))), int(400000 * (1 + effects * side(i)))]
+
+
+def switched(n, change=lambda i, on: (0, 0), noise=1, **options):
+    """A launch in blocks of 240 frames. change says by how many ms start and picture of a frame move, off or on."""
+    rnd = random.Random(8)
+    both = [(i * STEP + rnd.random() * noise, i * STEP + 40, change(i, bool((i // 240 + 1) & 2))) for i in range(n)]
+    return motion.Motion(film([a + d[0] for a, _, d in both], [b + d[1] for _, b, d in both], covered=options.pop("covered", pixels()), **options))
+
+
+class Beside(unittest.TestCase):
+    def told(self, m, back={}):
+        out, sides = [], motion.turns(m, back)
+        for name in sides[0]:
+            r = motion.table(name, sides[0][name], sides[1][name], ("off", "on"), out.append, True)
+        return r, "\n".join(out)
+
+    def test_a_younger_picture_is_found_and_nothing_else(self):
+        r, text = self.told(switched(6000, lambda i, on: (8 * on, 0)))
+        self.assertRegex(text, r"heavy play: \d+ s off, \d+ s on")
+        self.assertRegex(r["words"]["Input delay"], r"^SHORTER: age, first GPU command to screen 39\.\d to 31\.\d")
+        self.assertEqual([r["words"][k] for k in ("Speed", "Smoothness", "Gaps")], ["no clear difference"] * 3)
+        self.assertAlmostEqual(r["rows"]["done"][1] - r["rows"]["done"][0], -0, 1)  # The GPU ran right after the start in both.
+
+    def test_no_change_is_not_claimed(self):
+        r, text = self.told(switched(6000))
+        self.assertEqual(set(r["words"].values()), {"no clear difference"})
+        self.assertNotIn("CAREFUL", text)
+
+    def test_a_drift_of_the_scene_is_no_change(self):
+        r, _ = self.told(switched(6000, lambda i, on: (0, i / 400)))  # The age grows by 15 ms over the launch.
+        self.assertEqual(r["words"]["Input delay"], "no clear difference")
+
+    def test_new_gaps_and_uneven_starts_are_named(self):
+        r, _ = self.told(switched(6000, lambda i, on: (0, 14 if on and i % 100 == 99 else 0)))
+        self.assertRegex(r["words"]["Gaps"], r"^MORE: gaps over 25 ms, each minute 0\.0 to (39|4\d)\.")
+        r, _ = self.told(switched(6000, lambda i, on: (6 if on and i % 11 == 0 else 0, 0)))
+        self.assertRegex(r["words"]["Smoothness"], r"^LESS SMOOTH: motion error.*late starts")
+
+    def test_work_that_moves_in_front_of_the_first_command_is_no_gain(self):
+        m = switched(6000, lambda i, on: (3 * on, 0), noise=.2)
+        back = {i: h.begin - int((7 if (i // 240 + 1) & 2 else 4) * MS) for i, h in enumerate(m.heads)}
+        self.assertRegex(self.told(m, back)[0]["words"]["Input delay"], "^MIXED: age.* the game's work before")
+
+    def test_what_nobody_would_feel_is_not_named(self):
+        r, _ = self.told(switched(6000, lambda i, on: (0, .3 * on), noise=.05))
+        self.assertLessEqual(r["rows"]["age"][4], motion.SURE / 3)  # Real, but tiny
+        self.assertEqual(r["words"]["Input delay"], "no clear difference")
+
+    def test_the_frames_right_after_a_switch_are_left_out(self):
+        r, _ = self.told(switched(6000, lambda i, on: (0, 30 * (on and i % 240 < 55 and i % 5 == 0))))
+        self.assertEqual(set(r["words"].values()), {"no clear difference"})
+
+    def test_a_pair_needs_the_same_kind_of_scene(self):
+        fight, walk = pixels(), pixels(.005, .004)
+        m = switched(2400, covered=lambda i: (fight if i // 240 % 2 else walk)(i))
+        self.assertEqual([dict(side) for side in motion.turns(m, {})], [{}, {}])
+
+    def test_a_short_launch_claims_nothing(self):
+        r, text = self.told(switched(2400, lambda i, on: (8 * on, 0)))
+        self.assertEqual(r["words"], {})
+        self.assertIn("Too little play", text)
+
+    def test_scenes_are_told_by_what_moves_and_not_by_speed(self):
+        for (solid, effects), want in (((0, 0), "standing"), ((.005, .004), "walking"), ((.005, .06), "heavy play")):
+            for ms in (5, 20):
+                m = motion.Motion(film(even(350), covered=pixels(solid, effects), scene=[row(2000, 1000, ms, 100, shader=1), SCENE[1]]))
+                self.assertEqual(motion.scene(m, range(350)), want)
+        self.assertIsNone(motion.scene(m, range(20)))
+        for ms, want in ((5, "the rest"), (20, "heavy play")):
+            self.assertEqual(motion.scene(motion.Motion(film(even(350), scene=[row(2000, 1000, ms, 100)])), range(350)), want)
+
+
 class Command(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="motion-check-")
@@ -235,6 +312,38 @@ class Command(unittest.TestCase):
         path = self.top / name
         path.write_bytes(capture(frames, every=7))
         return path
+
+    def test_the_return_of_present_comes_from_the_other_file(self):
+        path = self.save([pack(i + 1, SCENE, START + i * STEP * MS, START + (i * STEP + 40) * MS) for i in range(50)])
+        heads = motion.longest(path).frames
+        call = lambda i, a, b, kind="api_present": freezes.NOTE.pack(freezes.CALL, freezes.KINDS.index(kind), 1, i, START + int((i * STEP + a) * MS), START + int((i * STEP + b) * MS), *(0,) * 7)
+        self.assertEqual(motion.returned(path, [f.head for f in heads]), {})
+        # Around the request of the first, not around that of the second, and of another kind around the third.
+        notes = call(10, -2, 6) + call(20, 1, 9) + call(30, -2, 6, "encode") + b"cut"
+        (self.top / "Stalls-x.bin").write_bytes(freezes.FILE.pack(freezes.MAGIC, 2, freezes.NOTE.size, 0, 0, *(0,) * 5) + notes)
+        self.assertEqual(motion.returned(path, [f.head for f in heads]), {11: START + (10 * STEP + 6) * MS})
+
+    def test_two_launches_side_by_side(self):
+        def launch(name, age, draws, seed):
+            rnd = random.Random(seed)
+            scene = [row(2000, 1000, 9, draws, shader=1), SCENE[1]]
+            return self.save([pack(i + 1, scene, int(START + (i * STEP + 1 + rnd.random()) * MS), START + (i * STEP + age) * MS, flags=passes.KEPT if i % 7 == 6 else 0,
+                                   covered=pixels()(i) if i % 7 == 6 else None) for i in range(5000)], f"Passes-{name}.bin")
+        old, new = launch("old", 40, 100, 1), launch("new", 31, 100, 2)
+        got = self.run_it(new, "--before", old, "--json", self.top / "pair.json")
+        self.assertEqual((got.returncode, got.stderr), (0, ""))
+        self.assertRegex(got.stdout, r"Input delay SHORTER: age, first GPU command to screen \d\d\.\d to 3\d\.\d")
+        self.assertIn("Speed       no clear difference", got.stdout)
+        self.assertNotIn("CAREFUL", got.stdout)
+        self.assertNotIn("all heavy play", got.stdout)
+        self.assertEqual(json.loads((self.top / "pair.json").read_text())["heavy play"]["words"]["Speed"], "no clear difference")
+        got = self.run_it(launch("other", 40, 200, 3), "--before", old, "--range", "boss=5:60", "--before-range", "boss=3:58")
+        self.assertRegex(got.stdout, r"\nboss: 5\d s before, 5\d s now\n")
+        self.assertIn("CAREFUL     Not the same scene: draws of a frame 150 and 250.", got.stdout)
+        for wrong in (["--turns", "--before", old], ["--before-range", "a=1:2"], ["--before", old, "--range", "a=1:2"], ["--before", old, "--range", "a=1:2", "--before-range", "b=1:2"]):
+            self.assertEqual(self.run_it(new, *wrong).returncode, 2, wrong)
+        got = self.run_it(new, "--turns")
+        self.assertEqual((got.returncode, got.stdout.count("no clear difference")), (0, 4))
 
     def test_heavy_play_ranges_timeline_and_json(self):
         scene = lambda i: SCENE if i >= 700 else [row(2000, 1000, 5, 100)]
