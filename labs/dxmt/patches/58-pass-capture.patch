@@ -178,7 +178,7 @@
 +static os_unfair_lock p_lock = OS_UNFAIR_LOCK_INIT, p_tag_lock = OS_UNFAIR_LOCK_INIT;
 +static struct p_frame *p_frames, *p_open;
 +static struct p_store *p_free[P_STORES];
-+static unsigned p_free_count, p_pending_count, p_queue_count;
++static unsigned p_store_count, p_free_count, p_pending_count, p_queue_count;
 +static struct p_pending p_pendings[P_PENDING];
 +static struct { uintptr_t queue; bool polled; } p_queues[P_QUEUES];
 +static struct p_tag *p_tags;
@@ -332,7 +332,7 @@
 +  }
 +  p_worker = dispatch_queue_create("dxmt.pass-capture",
 +      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-+  p_ready = p_free_count && p_worker;
++  p_ready = (p_store_count = p_free_count) && p_worker; // The count is for the log. Only p_free_count changes later.
 +  if (!p_ready) fprintf(stderr, "\nLABPASSES off reason=storage\n");
 +}
 +
@@ -788,7 +788,7 @@
 +    }
 +    p_written = sizeof(file);
 +    fprintf(stderr, "\nLABPASSES on every=%u slowUs=%u limitMB=%u block=%u stores=%u\n",
-+            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_free_count);
++            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count);
 +  }
 +  size_t size = 0;
 +  for (int i = 0; i < count; ++i) size += v[i].iov_len;
