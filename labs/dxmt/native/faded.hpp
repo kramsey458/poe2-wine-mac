@@ -11,7 +11,7 @@ static int verifyFaded(NSString *name, bool timed) {
   NSData *before = nil, *after = nil;
   auto plain = translate(name, common, false, &before), test = translate(name, common | SM50_SHADER_FLAG_ZERO_ALPHA, false, &after);
   const bool kept = [before isEqualToData:after];
-  if (![name isEqualToString:@"faded"] && ![name isEqualToString:@"faded-strict"]) {
+  if (![@[ @"faded", @"faded-strict", @"faded-depth" ] containsObject:name]) {
     check(kept, "zero alpha changed a shader that it must leave alone");
     return 0;
   }

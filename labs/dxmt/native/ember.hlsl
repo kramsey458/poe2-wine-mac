@@ -67,7 +67,14 @@ Out ps(In i) {
 #ifdef WRITES
     InterlockedAdd(tally[0], 1);
 #endif
+#if defined(MOVES)
+    if (base.a + .001f < tune.x) { discard; uvA = uvA.yx * 7; }
+#elif defined(SKIPS)
+    if (base.a + .001f < tune.x) discard;
+    else [loop] for (uint q = 0; q < sel.z; ++q) uvA += noiseMap.SampleLevel(wrap, uvA, 2).xy * .1f;
+#else
     clip(base.a + .001f - tune.x);
+#endif
 #else
     if (base.a < tune.x) discard;
 #endif
@@ -125,7 +132,7 @@ Out ps(In i) {
     f.hdr = float4(lerp(c, fog.rgb, haze), alpha);
     f.aux = float4(abs(warp), heat, alpha);
 #ifdef DEEP
-    f.depth = i.pos.z;
+    f.depth = i.pos.z * 1.02f;
 #endif
     return f;
 #endif

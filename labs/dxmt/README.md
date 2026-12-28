@@ -83,11 +83,13 @@ Set `DXMT_LAB_ZERO_ALPHA=1` in a source build with [patch 75](patches/75-zero-al
 
 - Every written target blends with source alpha times color, added to the target or covering it by that alpha.
 - Depth and stencil are not written, and there is one sample per pixel.
-- The DXIL shader has a discard after its alpha is known. It writes no depth and no memory, does not force early tests and compares no other pixels except for gradients.
+- The DXIL shader has a discard after its alpha is known, and no other result depends on that branch, because a neighbor may still need this pixel for a gradient. The shader writes no memory, does not force early tests and compares no other pixels except for gradients. It may compute its own depth.
 
 [The fixtures](RUN.md#effects-that-have-faded-out) found no different color word in normal or strict math. If no pixel had faded, the time changed by less than half a percent. With about a quarter of the pixels faded, large sprites took 13 % less time, and with two thirds 42 %. How many pixels of a real fight have faded out is not known.
 
-Two results can differ. An occlusion query around such draws counts fewer samples, and the log warns about that once. A color of infinity or NaN times an alpha of zero is a NaN, which the target no longer receives.
+The number of pipelines stays the same. A pixel shader gets a second version only if pipelines with and without such blending share it, which is rare. The first launch with the option converts and compiles the affected shaders once more, so warm up before you compare.
+
+Results can differ in three cases. An occlusion query around such draws counts fewer samples, and the log warns about that once. A color of infinity or NaN times an alpha of zero is a NaN, which the target no longer receives. The usual packed and UNORM targets keep every bit under a pixel without alpha, but SNORM, RGB9E5 and float targets can hold values that blending rewrites with other bits, such as denormals. There the option keeps the old bits.
 
 ## Compressed HDR targets
 

@@ -10,14 +10,45 @@ import os
 from pathlib import Path
 import pwd
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import run as probe
 
 OPTION = "DXMT_LAB_ZERO_ALPHA"
+
+
+def helpers(work):
+    """Processes that still use this folder's Wine. Their command lines do not name it."""
+    found = subprocess.run(["/usr/sbin/lsof", "-t", "--", work / "Wine/lib/wine/x86_64-unix/ntdll.so"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, timeout=20).stdout
+    return [int(pid) for pid in found.split()]
+
+
+def end(work, identity, env):
+    """Stop the server of this prefix and leave none of its helpers behind, also after a failure or a signal."""
+    try:
+        if sys.exc_info()[0]:
+            probe.check_prefix(work, identity, env)
+            subprocess.run([env["WINESERVER"], "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        probe.stop_server(work, identity, env)
+    finally:
+        for sign in (None, None, signal.SIGTERM, signal.SIGKILL):
+            left = helpers(work)
+            if not left:
+                break
+            for pid in left if sign else ():
+                try:
+                    os.kill(pid, sign)
+                except ProcessLookupError:
+                    pass
+            time.sleep(1)
+        else:
+            probe.require(not helpers(work), "Wine helpers of this folder are still running.")
 
 
 def setup(work, engine, build, dxc):
@@ -33,13 +64,13 @@ def setup(work, engine, build, dxc):
     drive, identity = work / "Prefix/drive_c", (work / "Prefix").stat()
     subprocess.run([compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-static", HERE / "alpha12.cpp", "-ld3d12",
                     "-ldxgi", "-ldxguid", "-o", drive / "alpha12.exe"], check=True, timeout=120)
-    for entry in ("vs", "ps"):  # DXIL, the only format that the option looks at.
-        subprocess.run([dxc, "-T", entry + "_6_0", "-E", entry, "-O3", HERE / "alpha.hlsl", "-Fo", drive / f"alpha-{entry}.bin"], check=True, timeout=60)
+    for name, entry, flags in (("vs", "vs", ()), ("ps", "ps", ()), ("deep", "ps", ("-DDEEP=1",))):  # DXIL, the only format that the option looks at.
+        subprocess.run([dxc, "-T", entry + "_6_0", "-E", entry, "-O3", *flags, HERE / "alpha.hlsl", "-Fo", drive / f"alpha-{name}.bin"], check=True, timeout=60)
     try:
         probe.command([env["WINELOADER"], "reg.exe", "add", r"HKCU\Software\Wine\WineDbg", "/v", "ShowCrashDialog", "/t",
                        "REG_DWORD", "/d", "0", "/f"], drive, env, work / "setup.log", 120)
     finally:
-        probe.stop_server(work, identity, env)
+        end(work, identity, env)
     (work / "env.json").write_text(json.dumps(env))
     print("Ready", work)
 
@@ -54,7 +85,7 @@ def launch(work, name, value):
     try:
         probe.command([env["WINELOADER"], r"C:\alpha12.exe"], work / "Prefix/drive_c", env, log, 110)
     finally:
-        probe.stop_server(work, identity, env)
+        end(work, identity, env)
     lines = log.read_text(errors="replace").splitlines()
     probe.require("ALPHA12 end" in lines, "Incomplete run. See " + str(log))
     # name, whether zero alpha has no effect, hash of the colors, hash of depth and stencil, samples, changed bytes
@@ -67,7 +98,7 @@ def check(work, name):
     on, told = launch(work, name + "-on", "1")
     probe.require(off == odd and not warned and not still, "Off is not the default.")
     probe.require(told, "No warning about occlusion queries.")
-    probe.require(len(off) == len(on) == 9, "Missing cases")
+    probe.require(len(off) == len(on) == 11, "Missing cases")
     dropped = []
     for a, b in zip(off, on):
         probe.require(a[:4] == b[:4] and a[5] == b[5] and int(a[5]) > 10000, f"{a[0]} differs or is empty: {a} and {b}")
@@ -96,4 +127,5 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("Stopped"))  # so that end() still runs
     main()

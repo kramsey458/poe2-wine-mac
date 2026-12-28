@@ -17,11 +17,11 @@ static std::vector<char> load(const char *name) {
 static void fail(const char *what, HRESULT hr = E_FAIL) { std::printf("ALPHA12 failed %s %08lx\n", what, (unsigned long)hr); std::exit(1); }
 #define OK(x) do { const HRESULT hr_ = (x); if (FAILED(hr_)) fail(#x, hr_); } while (0)
 constexpr UINT width = 641, height = 359;
-enum { Add = 1, Wide = 2, DepthWrite = 4, StencilWrite = 8, Premultiplied = 16, SecondPremultiplied = 32, High = 64, FourSamples = 128 };
+enum { Add = 1, Wide = 2, DepthWrite = 4, StencilWrite = 8, Premultiplied = 16, SecondPremultiplied = 32, High = 64, FourSamples = 128, OwnDepth = 256 };
 struct Case { const char *name; unsigned flags; bool discards; };
 // The last column says whether a pixel without alpha has no effect at all.
 static const Case cases[] = {
-    {"over", 0, true}, {"add", Add, true}, {"with-alpha", Wide, true}, {"higher-limit", High, false},
+    {"over", 0, true}, {"add", Add, true}, {"with-alpha", Wide, true}, {"own-depth", OwnDepth, true}, {"own-depth-write", OwnDepth | DepthWrite, false}, {"higher-limit", High, false},
     {"depth-write", DepthWrite, false}, {"stencil-write", StencilWrite, false}, {"premultiplied", Premultiplied, false},
     {"second-premultiplied", SecondPremultiplied, false}, {"four-samples", FourSamples, false}};
 
@@ -40,8 +40,8 @@ int main() {
   ComPtr<ID3D12RootSignature> root;
   OK(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
   OK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
-  const std::vector<char> code[2] = {load("alpha-vs.bin"), load("alpha-ps.bin")};
-  if (code[0].empty() || code[1].empty()) fail("shader files");
+  const std::vector<char> code[3] = {load("alpha-vs.bin"), load("alpha-ps.bin"), load("alpha-deep.bin")};
+  for (auto &x : code) if (x.empty()) fail("shader files");
   auto make = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_DESC d, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear) {
     D3D12_HEAP_PROPERTIES heap{}; heap.Type = type;
     ComPtr<ID3D12Resource> r;
@@ -82,7 +82,7 @@ int main() {
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g{};
     g.pRootSignature = root.Get();
-    g.VS = {code[0].data(), code[0].size()}; g.PS = {code[1].data(), code[1].size()};
+    g.VS = {code[0].data(), code[0].size()}; auto &ps = code[c.flags & OwnDepth ? 2 : 1]; g.PS = {ps.data(), ps.size()};
     g.BlendState.IndependentBlendEnable = !!(c.flags & SecondPremultiplied);
     for (int i = 0; i < 2; i++) {
       auto &t = g.BlendState.RenderTarget[i];

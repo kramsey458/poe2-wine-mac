@@ -473,9 +473,9 @@ python3 -IB labs/dxmt/tests/check75_wine.py setup /path/to/new-folder --engine /
 python3 -IB labs/dxmt/tests/check75_wine.py check /path/to/new-folder --name first
 ```
 
-`check75.py` runs the renderer's rule on 86,700 blend states and compares each accepted one with the arithmetic of DX12. `check75_wine.py` draws nine kinds of pipeline through DX12 and Wine in a private prefix. Color, depth and stencil must stay the same, and an occlusion query must lose samples for exactly the three kinds that qualify.
+`check75.py` runs the renderer's rule on 86,700 blend states and compares each accepted one with the arithmetic of DX12. `check75_wine.py` draws eleven kinds of pipeline through DX12 and Wine in a private prefix. Color, depth and stencil must stay the same, and an occlusion query must lose samples for exactly the four kinds that qualify.
 
-The native `faded` and `faded-strict` fixtures compare 532,316,160 color words each, from full-screen layers down to specks of one to three pixels, and require the exact number of discarded samples. They also fill the targets with every pattern of the packed format and blend completely faded layers over them, as the GPU does without the option. Everything but the payload of a NaN must survive. Six more fixtures (`faded-solid`, `-late`, `-depth`, `-early`, `-wave`, `-write`) require identical compiled bytes for shaders that the option must leave alone.
+The native `faded`, `faded-strict` and `faded-depth` fixtures compare 532,316,160 color words each, from full-screen layers down to specks of one to three pixels, and require the exact number of discarded samples. They also fill the targets with every pattern of the packed format and blend completely faded layers over them, as the GPU does without the option. Everything but the payload of a NaN must survive. Seven more fixtures (`faded-solid`, `-late`, `-moves`, `-skips`, `-early`, `-wave`, `-write`) require identical compiled bytes for shaders that the option must leave alone.
 
 On one M5 Pro, 20 paired blocks per line gave these median savings for three blended layers into two packed targets:
 

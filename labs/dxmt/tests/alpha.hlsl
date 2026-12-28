@@ -7,7 +7,12 @@ V vs(uint v : SV_VertexID, uint i : SV_InstanceID) {
   float2 c = float2(v == 1 || v == 2 || v == 4, v > 1 && v < 5) * 2 - 1;
   V o; o.pos = float4(r.xy * 2 - 1 + c * (.05 + .2 * r.z), .05 + .3 * r.w, 1); o.at = c; o.id = i; return o;
 }
-struct P { float4 a : SV_Target0, b : SV_Target1; };
+struct P {
+  float4 a : SV_Target0, b : SV_Target1;
+#ifdef DEEP
+  float depth : SV_Depth;
+#endif
+};
 P ps(V v) {
   float wave = 0;
   [loop] for (uint n = 0; n < turns; ++n) wave += .1 * sin(v.at.x * (n + 3) + v.at.y * 5 + v.id);
@@ -19,5 +24,9 @@ P ps(V v) {
     float3 d = float3(v.at - l.xy, l.z);
     lit += l.wzy * exp2(-2 * dot(d, d)) + .01 * sqrt(abs(d));
   }
-  P o; o.a = float4(lit, alpha); o.b = float4(lit.zxy * .5, alpha); return o;
+  P o; o.a = float4(lit, alpha); o.b = float4(lit.zxy * .5, alpha);
+#ifdef DEEP
+  o.depth = v.pos.z * 1.1;
+#endif
+  return o;
 }

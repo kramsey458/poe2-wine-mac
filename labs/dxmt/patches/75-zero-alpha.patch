@@ -8,17 +8,41 @@
  #include "llvm/IR/IRBuilder.h"
  #include "llvm/Analysis/OptimizationRemarkEmitter.h"
  #include "llvm/Analysis/ScalarEvolution.h"
-@@ -425,6 +426,92 @@ retirePixelQuads(Function &fn) {
+@@ -256,7 +257,7 @@ runOptimizationPasses(llvm::Module &M, bool pixelLoops) {
+ // Vote only on a straight sequence of discard diamonds starting at entry.
+ // Keep the original discard diamond intact for mixed quads.
+ static bool
+-ordinaryColorOutputs(Function &fn) {
++ordinaryColorOutputs(Function &fn, SmallVectorImpl<bool> *depths = nullptr) {
+   auto *entry = fn.getParent()->getNamedMetadata("air.fragment");
+   if (!entry || entry->getNumOperands() != 1)
+     return false;
+@@ -272,8 +273,11 @@ ordinaryColorOutputs(Function &fn) {
+     if (!info || !info->getNumOperands())
+       return false;
+     auto *kind = dyn_cast_or_null<MDString>(info->getOperand(0));
+-    if (!kind || kind->getString() != "air.render_target")
++    const bool depth = kind && kind->getString() == "air.depth";
++    if (!kind || (kind->getString() != "air.render_target" && !(depth && depths)))
+       return false;
++    if (depths)
++      depths->push_back(depth);
+   }
+   SmallPtrSet<MDNode *, 32> seen;
+   SmallVector<MDNode *, 16> pending{record};
+@@ -425,6 +429,106 @@ retirePixelQuads(Function &fn) {
      std::fprintf(stderr, "LABQUAD %u %zu\n", discards, pairs.size());
  }
  
 +// The pipeline promises that a pixel changes nothing when all its alphas are
 +// zero. Many effects test alpha for a discard but let zero through, and then
 +// compute light for it. Let that test catch zero too. There is no new branch,
-+// so the code of all other pixels stays as it was.
++// so the code of all other pixels stays as it was. The shader may compute its
++// own depth, because the pipeline promises not to store it.
 +void
 +discardZeroAlpha(Function &fn) {
-+  if (fn.isDeclaration() || fn.hasOptNone() || !ordinaryColorOutputs(fn))
++  SmallVector<bool, 8> depths;
++  if (fn.isDeclaration() || fn.hasOptNone() || !ordinaryColorOutputs(fn, &depths))
 +    return;
 +  ReturnInst *ret = nullptr;
 +  SmallVector<BranchInst *, 8> tests;
@@ -55,10 +79,12 @@
 +      }
 +    }
 +  auto *results = ret && ret->getReturnValue() ? dyn_cast<StructType>(ret->getReturnValue()->getType()) : nullptr;
-+  if (!results || tests.empty())
++  if (!results || results->getNumElements() != depths.size() || tests.empty())
 +    return;
 +  SmallVector<Value *, 4> alphas;
 +  for (unsigned i = 0; i < results->getNumElements(); ++i) {
++    if (depths[i])
++      continue;
 +    auto *type = dyn_cast<FixedVectorType>(results->getElementType(i));
 +    auto *color = type && type->getNumElements() == 4 && type->getElementType()->isFloatTy()
 +                      ? FindInsertedValue(ret->getReturnValue(), {i}) : nullptr;
@@ -68,6 +94,8 @@
 +    if (!is_contained(alphas, alpha))
 +      alphas.push_back(alpha);
 +  }
++  if (alphas.empty())
++    return;
 +  // The first test that knows every alpha.
 +  DominatorTree tree(fn);
 +  BranchInst *first = nullptr;
@@ -85,6 +113,14 @@
 +  const bool taken = drops(first->getSuccessor(0));
 +  if (taken == drops(first->getSuccessor(1)))
 +    return;
++  // A discarded pixel may still run for the slopes of its neighbors. So its
++  // side of the branch must do nothing else, and leave nothing out.
++  auto *side = first->getSuccessor(taken ? 0 : 1), *rest = first->getSuccessor(taken ? 1 : 0);
++  if (side->size() != 2 || side->getSinglePredecessor() != first->getParent() || side->getSingleSuccessor() != rest)
++    return;
++  for (auto &phi : rest->phis())
++    if (phi.getIncomingValueForBlock(side) != phi.getIncomingValueForBlock(first->getParent()))
++      return;
 +  // Ordinary comparisons, so a NaN never counts as zero.
 +  IRBuilder<> b(first);
 +  Value *zero = nullptr;
