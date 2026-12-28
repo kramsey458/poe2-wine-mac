@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import passes
 import run as probe
+import shaders
 
 ARMS = ("off", "intervals", "passes")
 
@@ -72,7 +73,10 @@ def trial(work, name, arm, frames, rounds, interval, rule, extra=()):
 
 
 def check(work, name, rounds, extra=()):
-    rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0", extra)
+    listed = work / (name + ".txt")
+    rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0",
+                                     [*extra, ("DXMT_LAB_SHADER_COUNTS", str(listed))])
+    counted, bad = shaders.counts(listed)
     loss = passes.losses(capture)
     _, lines, rows58 = passes.own_lines(capture, log)
     both = passes.cross_check(capture, rows58)
@@ -88,7 +92,7 @@ def check(work, name, rounds, extra=()):
     probe.require(all(h.waits == 1 for h in heads) and all(h.early == (h.ticket % 8 == 0) for h in heads),
                   f"Fence waits {[(h.ticket, h.waits, h.early) for h in heads[:20]]}")
     want_copy = (512, 256, passes.PACKED, passes.PACKED, passes.WHOLE | passes.COPY_SOURCE | passes.COPY_TARGET | passes.SOURCE_PLACED, 0, 1, 512 * 256)
-    extra = set()
+    extra, uncounted = set(), set()
     for f in capture.frames:
         all_rows = f.rows()
         main = [r for r in all_rows if r.queue == all_rows[-1].queue]
@@ -102,6 +106,14 @@ def check(work, name, rounds, extra=()):
         probe.require([tuple(c)[1:] for c in f.copies()] == [want_copy], f"Copies {f.copies()}")
         named = {s for _, _, s, *_ in f.psos()}
         probe.require(len(named) >= 28, f"Only {len(named)} shaders are told apart")
+        uncounted |= named - set(counted)
+    # Only the renderer's own programs, such as the presenting one, have no counts.
+    probe.require(not bad and len(uncounted) <= 2, f"{bad} bad lines, shaders without counts {sorted(map(hex, uncounted))}")
+    # Every pixel shader of the scene is one loop around two products, a sum and a fraction of four components.
+    pixel = {tuple(v[k] for k in ("loops", "depth", "loop_math", "loop_texture", "inputs", "used", "targets"))
+             for s, (stage, v) in counted.items() if stage == "fragment"}
+    probe.require(pixel == {(1, 1, 16, 0, 1, 1, 1)}, f"Counts {pixel}")
+    print(f"PASS {len(counted)} shaders are counted, and all but {len(uncounted)} of the recorded ones are among them")
     print(f"PASS {len(capture.frames)} frames through DX12. {len(want)} passes, {sum(w[5] for w in want)} draws and their sizes match, as do the copy, "
           f"{len(heads)} fence waits and the discards and aliasing barriers. "
           f"Matched {both['matched']} interval rows. Other passes a frame {sorted(extra)}. Coverage of GPU time {passes.busy_check(capture.frames):.3f}")

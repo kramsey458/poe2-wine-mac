@@ -177,6 +177,12 @@ def main():
         require(len(zeros) == (2 if name == "rows" else int(scene and not raw or near)) and all(n[0] for n in zeros)
                 and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
                 f"{name} unexpected near-zero reads")
+        # The source of these has 3 + 3 * 10 texture reads and three discards.
+        parts = [dict(x.split("=") for x in s.split()[1:]) for s in re.findall(r"^COUNTS (fragment .+)$", run.stdout, re.MULTILINE)]
+        require(parts and all(int(c["math"]) + int(c["integer"]) > 0 for c in parts), f"{name} has no counts")
+        if FIXTURES[name][0] == "native/layer.hlsl":
+            require(all((c["2d:auto"], c["2d:level"], c["discard"], c["targets"], c["loops"]) == ("3", "30", "3", "2", "0") for c in parts),
+                    f"{name} wrong counts")
         if name in ("rows", "short") or scene or whole or near:
             votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
             if name == "near-loop":

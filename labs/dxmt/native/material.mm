@@ -105,6 +105,13 @@ static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSD
   SM50_COMPILED_BITCODE bits{};
   SM50GetCompiledBitcode(obj, &bits);
   check(bits.Size > 64 && bits.Data, "AIR bytes");
+  char entry[64], counts[1536];
+  check(!SM50CountShader(bits.Data, bits.Size / 2, entry, sizeof(entry), counts, sizeof(counts)) &&
+            !SM50CountShader(bits.Data, bits.Size, entry, sizeof(entry), counts, 40),
+        "counts of half a library");
+  check(SM50CountShader(bits.Data, bits.Size, entry, sizeof(entry), counts, sizeof(counts)) && !strcmp(entry, name),
+        "counts");
+  printf("COUNTS %s\n", counts);
   if (capture)
     *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);

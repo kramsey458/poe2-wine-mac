@@ -61,6 +61,8 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+[Patch 69](patches/69-shader-counts.patch) can also write one line for each converted shader with its hash and what it consists of: arithmetic, texture access by kind, loads, branches and loops. It holds no shader code and is off by default. [See what the expensive shaders consist of](Capture.md#see-what-the-expensive-shaders-consist-of).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).

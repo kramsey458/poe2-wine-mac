@@ -49,7 +49,7 @@ WINDOWS = ("dxgi", "d3d12", "d3d11", "winemetal")
 MODULES = {**{f"obj/src/{n}/{n}.dll": f"lib/wine/x86_64-windows/{n}.dll" for n in WINDOWS},
            "winemetal.so": "lib/wine/x86_64-unix/winemetal.so"}
 HEX = re.compile(r"[0-9a-f]{64}")
-KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Game\.log")
+KEPT = re.compile(r"(Passes|Stalls)-[a-z0-9-]{1,40}\.bin(\.[1-9])?|Shaders-[a-z0-9-]{1,40}\.txt(\.[1-9])?|Game\.log")
 SHOTS = ("Home/Documents/My Games/Path of Exile 2/Screenshots", f"Prefix/drive_c/{GAME}/Screenshots")
 SHOT = re.compile(r"[\w][\w .()-]{0,120}\.(png|jpg|jpeg|bmp)", re.I)
 # macOS keeps preferences by app name in the real home folder, whatever HOME says. The first name
@@ -97,6 +97,7 @@ OPTIONS = {
     "records": dict(DXMT_LAB_RECORDS="1"),
     "near-zero": dict(DXMT_LAB_NEAR_ZERO="1"),
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
+    "shader-counts": dict(DXMT_LAB_SHADER_COUNTS="{logs}/Shaders-{run}.txt"),  # Patch 69, for shaders.py.
 }
 
 
@@ -673,7 +674,7 @@ def ready(p):
 
 
 def written(p, run):
-    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.bin(\.[1-9])?$", "", x.name).partition("-")[2] == run
+    return sorted(x for x in p.logs.iterdir() if re.sub(r"\.(bin|txt)(\.[1-9])?$", "", x.name).partition("-")[2] == run
                   and KEPT.fullmatch(x.name))
 
 

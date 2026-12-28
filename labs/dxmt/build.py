@@ -46,6 +46,7 @@ SOURCE_PATCHES = (
     "58-pass-capture",
     "59-stage-store",
     "61-stall-causes",
+    "69-shader-counts",
 )
 
 

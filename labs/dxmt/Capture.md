@@ -71,6 +71,31 @@ Three options change how pixel shaders read structured buffers, or report it. Al
 
 Each choice converts to different shaders, so macOS has to compile them again. Record the route once to warm up **for each choice**, then compare the next recordings. Use `read-log` in the warm-up only. The counts are taken in the translator, after each successful conversion. A shader that comes from the stage store is not converted, so it writes no line and is not counted. To count every shader of a route, record it with `--option stage-store-verify`, which converts them all. A shader that the game creates twice counts twice.
 
+## See what the expensive shaders consist of
+
+The recording names the shaders of every pass, but not what they do. `--option shader-counts` adds `Shaders-….txt`, one line for each converted shader ([patch 69](patches/69-shader-counts.patch)). The reader joins the two files.
+
+```sh
+python3 -IB labs/dxmt/session.py record shaders --option shader-counts
+python3 -IB labs/dxmt/shaders.py ~/PoE2Session/Logs/Passes-shaders-….bin --range 20:60
+```
+
+It lists the most expensive passes and, for each, its shaders by their share of the pass. The share uses covered pixels if the recording has them, and draws otherwise. The shaders themselves do not change, so macOS compiles nothing again, and a shader from the stage store is counted too.
+
+| Column | What it counts |
+| --- | --- |
+| math, half | Arithmetic with 32 and 16 bits, once for each component |
+| div, spec | Divisions, and functions such as square roots, logarithms and sines |
+| mad, strict | Multiply-adds that DXMT leaves unfused, mostly from an explicit `mad()`, and all arithmetic without permission to fuse |
+| int, cmp | Integer arithmetic, comparisons and selections. Bounds checks appear here. |
+| const, buf, handle | Loads from constant buffers, from other buffers, and of the addresses of resources |
+| branch, loops | Branches that depend on data, and loops |
+| in.math, in.tex | Arithmetic and texture access inside loops |
+| inputs | Interpolated inputs that the shader reads |
+| 2d:auto 9 | Nine accesses to 2D textures with automatic level choice. Others are **level**, **bias**, **gradient**, **compare**, **gather**, **read** and **size**. |
+
+**A count is not a cost.** It is taken before Apple's compiler runs. A loop counts once however often it runs, and both sides of a branch count.
+
 ## Name the cause of a freeze
 
 With `--option stalls`, `report` also lists the longest gaps and what each one waited for. [Patch 61](patches/61-stall-causes.patch) records this in a second file.
