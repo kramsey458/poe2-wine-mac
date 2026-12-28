@@ -332,6 +332,32 @@ class FightCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete pairs"):
             fight.alternate(self.alternating(n=700))
 
+    def test_early_vertices_are_compared_by_the_same_halves(self):
+        def launch(on, clear=0, n=3000):
+            """A clear, then a scene whose vertices start in front of it in one half. The shadow pass always starts early."""
+            frames, rng, at = [], random.Random(3), START
+            for i in range(n):
+                rows = scene(effect=4 + rng.gauss(0, .05))
+                rows[0]["early"] = True
+                rows.insert(1, dict(row(600, 300, .05, clear, color=115), small=False))
+                rows[2].update(early=on(i), ms=rows[2]["ms"] - .5 * on(i))
+                at += 20 * MS
+                frames.append(pack(i + 1, rows, at, at + 15 * MS, passes.KEPT if (i + 1) % 7 == 0 else 0, busy=sum(r["ms"] for r in rows)))
+            return passes.read_binary(capture(frames, every=7))
+        r = fight.alternate(launch(fight.turn), waits=True)
+        self.assertEqual((r["pairs"], r["shift"], r["passes"], [x["name"] for x in r["rows"]]), (125, 0, [], ["mean", "p50", "p95", "p99", "heavy"]))
+        self.assertAlmostEqual(r["rows"][0]["change"], -.5, 1)
+        text = self.said(r)
+        self.assertRegex(text, r"Median frames: early vertices were faster, by 0\.\d\d ms")
+        self.assertNotIn("small tiles", text)
+        self.assertEqual(fight.alternate(launch(lambda i: fight.turn(i + 50)), waits=True)["shift"], 50)
+        # Without the option vertices only start early behind a pass that draws, and that marks nothing.
+        for on, pixels, why in ((lambda i: False, 0, "Only 0 .*vertex-waits-abba"), (lambda i: True, 0, "early vertices do not follow"), (fight.turn, 1, "Only 0 ")):
+            with self.assertRaisesRegex(ValueError, why):
+                fight.alternate(launch(on, pixels, 1200), waits=True)
+        with self.assertRaisesRegex(ValueError, "effect-tiles-abba"):
+            fight.alternate(launch(fight.turn, n=1200))
+
     def test_command_and_errors(self):
         c, quiet, fights = recording(lambda i: scene(), lambda i: scene(effect=3, more=2))
         with tempfile.TemporaryDirectory() as d:

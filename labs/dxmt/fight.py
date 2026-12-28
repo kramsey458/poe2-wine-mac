@@ -506,15 +506,20 @@ def tiled(row):
     return row.kind == 0 and row.formats[8] and row.flags & P.SMALL_TILES
 
 
-def line_up(marked):
-    """How far the driver's count of presents is from the recorder's, from the frames that have small tiles."""
+def early(rows):
+    """Vertices that start in front of a pass without draws, usually a clear. Only patch 76 lets them."""
+    return any(a.kind == b.kind == 0 and not a.draws and b.draws and b.flags & P.EARLY for a, b in zip(rows, rows[1:]))
+
+
+def line_up(marked, what="small tiles"):
+    """How far the driver's count of presents is from the recorder's, from the frames that show the option at work."""
     fit = lambda shift, some: sum(turn(f.head.ticket - 1 + shift) for f in some) / len(some)
     if fit(0, marked) >= .98:
         return 0
     few = marked[::max(1, len(marked) // 200)]  # Another count, for example after a second swap chain.
     best = max(range(-4 * PAIR * 60, 4 * PAIR * 60 + 1), key=lambda s: (fit(s, few), -abs(s)))
     if fit(best, marked) < .98:
-        raise ValueError("The small tiles do not follow the order of patch 68. This recording did not alternate them, or an older build made it.")
+        raise ValueError(f"The {what} do not follow the order of patch 68. This recording did not alternate them, or an older build made it.")
     return best
 
 
@@ -578,19 +583,21 @@ def switching(frames, shift=0):
     return found
 
 
-def alternate(capture, part=None, dry=False):
-    """Compare the two halves of a launch in which patch 68 took turns between its tiles.
+def alternate(capture, part=None, dry=False, waits=False):
+    """Compare the two halves of a launch in which patch 68 took turns between its tiles, or patch 76 between its waits.
 
     A fight changes within a second. The halves are so short that neighbours see nearly the same scene.
     """
     frames = [f for f in chosen(capture, part) if f.head.busy]
     kept = [f for f in frames if f.kept and P.complete(f.head)]
-    marked = [f for f in kept if any(map(tiled, f.rows()))]
+    marked = [f for f in kept if (early(f.rows()) if waits else any(map(tiled, f.rows())))]
+    what = "early vertices" if waits else "small tiles"
     if dry and marked:
-        raise ValueError("This recording has small tiles, so it is no dry run.")
+        raise ValueError(f"This recording has {what}, so it is no dry run.")
     if not dry and len(marked) < 30:
-        raise ValueError(f"Only {len(marked)} detailed frames have effects with small tiles. Record with --option effect-tiles-abba, or choose a range with effects.")
-    shift = 0 if dry else line_up(marked)
+        raise ValueError(f"Only {len(marked)} detailed frames have " + ("early vertices behind a clear. Record with --option vertex-waits-abba." if waits else
+                         "effects with small tiles. Record with --option effect-tiles-abba, or choose a range with effects."))
+    shift = 0 if dry else line_up(marked, what)
     at = lambda f: f.head.ticket - 1 + shift
     halves = defaultdict(lambda: ([], []))
     for f in frames:
@@ -610,10 +617,11 @@ def alternate(capture, part=None, dry=False):
     # Ranked by both halves together, so neither tile size can choose its own moments.
     paired("heavy", means[:max(8, len(means) // 10)])
 
+    # Earlier vertices move work between passes, so no pass can serve as a witness.
     # Frames kept for being slow would favour the slower side. Only the regular sample is fair.
     regular = [f for v in full.values() for side in v for f in side if f.kept and P.complete(f.head) and f.head.ticket % capture.every == 0]
     names = P.Signatures([f.rows() for f in regular + marked])
-    changed = {names.key(r) for f in marked for r in f.rows() if tiled(r)}
+    changed = set() if waits else {names.key(r) for f in marked for r in f.rows() if tiled(r)}
     groups = defaultdict(lambda: ([], []))
     for f in regular:
         own = other = pixels = 0.0
@@ -630,7 +638,7 @@ def alternate(capture, part=None, dry=False):
         having = [[[x for x in side if x[2]] for side in v] for v in usable]
         if sum(len(side) for v in having for side in v) >= COUNTED * sum(len(side) for v in usable for side in v) and all(map(all, having)):
             paired("ns", [tuple(1e6 * sum(x[0] for x in side) / sum(x[2] for x in side) for side in v) for v in having])
-    return dict(pairs=len(full), frames=sum(len(side) for v in full.values() for side in v), shift=shift, dry=dry,
+    return dict(pairs=len(full), frames=sum(len(side) for v in full.values() for side in v), shift=shift, dry=dry, what=what,
                 passes=sorted(P.label(k) for k in changed), rows=rows, switching=switching(frames, shift))
 
 
@@ -650,7 +658,7 @@ def words(r):
     for name, title in (("mean", "On average"), ("p50", "Median frames"), ("heavy", "The heaviest tenth of the moments"), ("p95", "Slow frames (p95)"), ("p99", "The slowest frames (p99)")):
         x, seen = rows[name], judge(rows[name])
         if seen:
-            out.append(f"{title}: small tiles were {seen}, by {abs(x['change']):.2f} ms of {x['default']:.2f} "
+            out.append(f"{title}: {r['what']} were {seen}, by {abs(x['change']):.2f} ms of {x['default']:.2f} "
                        f"(95 % interval {x['low']:+.2f} to {x['high']:+.2f})."
                        + ("" if seen == judge(rows["mean"]) else " The average does not agree, so this line alone may be CHANCE. Believe it only if a second recording shows it too."))
         else:
@@ -672,13 +680,13 @@ def words(r):
 
 
 def show_alternate(r, say):
-    say(f"{r['pairs']} pairs of {HALF} + {HALF} frames, one half with default and one with small tiles. "
+    say(f"{r['pairs']} pairs of {HALF} + {HALF} frames, one half with default and one with {r['what']}. "
         f"{r['frames']} frames count. The first {LEAD} and the last {TAIL} of each half do not, because their GPU work can overlap the other half.")
     if r["dry"]:
         say("DRY RUN: nothing changed between the halves. Every difference below is an error of the method.")
     for name in r["passes"]:
         say(f"  {name}")
-    say(f"{'default':>8} {'small':>8} {'change':>8} {'95 % interval':>17} {'detects':>8} | ms, unless named")
+    say(f"{'default':>8} {r['what'].split()[0]:>8} {'change':>8} {'95 % interval':>17} {'detects':>8} | ms, unless named")
     for x in r["rows"]:
         say(f"{x['default']:8.3f} {x['small']:8.3f} {x['change']:+8.3f} {x['low']:+8.3f} {x['high']:+8.3f} {x['limit']:8.3f} | {TITLES[x['name']]}")
     say("")
@@ -703,6 +711,7 @@ def main():
     p.add_argument("--other", type=Path, help="read the quiet side from a second recording")
     p.add_argument("--timeline", action="store_true", help="only list the recording in steps of 5 seconds, to choose ranges")
     p.add_argument("--abba", action="store_true", help="compare the tile sizes of a recording made with --option effect-tiles-abba. Use --fight for the range")
+    p.add_argument("--waits", action="store_true", help="with --abba: read a recording made with --option vertex-waits-abba")
     p.add_argument("--dry", action="store_true", help="with --abba: read a recording made with --option effect-tiles-dry, in which nothing changed")
     p.add_argument("--top", type=int, default=18, help="rows of the pass table")
     p.add_argument("--json", type=Path, help="also write every number to a new file")
@@ -713,7 +722,7 @@ def main():
             show_timeline(timeline(capture), print)
             return
         if a.abba:
-            r = alternate(capture, a.fight, a.dry)
+            r = alternate(capture, a.fight, a.dry, a.waits)
             show_alternate(r, print)
         else:
             r = analyse(capture, a.quiet, a.fight, longest(a.other) if a.other else None)

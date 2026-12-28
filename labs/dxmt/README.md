@@ -73,6 +73,23 @@ Set `DXMT_LAB_EFFECT_TILES=1`. `abba` takes turns between both tile sizes in hal
 
 In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster by about a sixth and passes at reduced size by a tenth to a third. A large pass with little to shade got slower, by up to a tenth of a millisecond. The effect in a real fight has not been measured.
 
+## Vertices behind a clear
+
+*Pending review. Not in a released build.*
+
+With [vertex overlap](#overlap-vertex-and-fragment-work-in-060), vertices can start while earlier passes still shade pixels. Two rules stopped that in the frames of a real fight. A clear ended the overlap, so the next pass waited for every pixel in front of it. And a vertex shader that reads any texture written since then waited for every pass, not only for the one that wrote it. The second wait hides behind the first, so removing one alone gains nothing.
+
+[Patch 76](patches/76-vertex-waits.patch) removes both. Set `DXMT_LAB_VERTEX_WAITS=1` together with `DXMT_LAB_LEAD=1`, `DXMT_LAB_HEAP_LEAD=1` and `DXMT_LAB_TEXTURE_LEAD=1`. It is off by default, and `abba` takes turns in halves of 12 presents. [Compare them in one recording](Capture.md#compare-early-vertices-in-one-recording).
+
+- A clear takes part in the overlap like a draw into the same target. It still ends it next to an aliasing, UAV or split barrier, inside a query, on a heap page that has held a buffer, and at the end of a submission.
+- Each pass has its own fence. A vertex stage waits for the last pass that wrote one of its textures, or for the last possible buffer writer if there is none. Every pass still waits for the pixels of the pass in front of it, so one fence covers all passes up to its own.
+- Placed textures conflict only if they share a 4 KiB page. Before, all textures on one heap conflicted with each other.
+- An empty descriptor or a buffer in place of a texture causes no wait. A descriptor that was never written still waits for everything.
+
+A shader can declare a texture that it never reads. The driver cannot tell, so it treats the texture as read. This only costs time if one of the latest passes wrote that texture.
+
+Pixels wait exactly as before. In [the fixture](RUN.md#vertices-behind-a-clear), removing the first wait alone changed nothing. Removing both made a frame full of small triangles faster by about a fifth, and one with costly vertex shaders by a twenty-fifth: vertices can only use what the pixels leave free. The effect in a real fight has not been measured.
+
 ## Compressed HDR targets
 
 *Pending review. Not in a released build.*

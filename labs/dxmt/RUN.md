@@ -339,6 +339,20 @@ release it. The runner requires the second submission to keep its early
 starts on separate pages and lose them on overlapping pages. All four
 cases compare the three output images with the CPU reference.
 
+### Vertices behind a clear
+
+```sh
+python3 -I labs/dxmt/run.py --engine wine-build/engine --build dxmt-fixed \
+  --scratch lab-waits --bridge-sha256 "$BRIDGE_SHA256" --case vertex-waits --case vertex-waits-off
+python3 -IB labs/dxmt/tests/check76.py /path/to/patched/src
+```
+
+The first command tests [patch 76](README.md#vertices-behind-a-clear) through DX12, with the option on and off. Each of 33 modes draws frames that fill an image slowly, clear another one and then draw with vertices that read a buffer or a texture. Vertices that start too early see the values of the frame before. The inputs include the cleared image itself, another mip level or layer of it, an image on the same bytes of a heap, an older image, one that was written twice and an empty descriptor. The recorded frames run twice. The runner compares all pixels and requires the exact number of clears that kept the overlap open and of vertex stages that waited for one pass.
+
+`check76.py` takes the bookkeeping from the patched source and compares it with a plain model of memory: random textures on heaps, random passes and random vertex inputs. No vertex stage may start before the last pass that wrote one of its bytes. It needs no Wine or GPU.
+
+`vertex-waits.exe cost FRAMES PIXEL_LOOPS VERTEX_LOOPS DRAWS [neighbor]` repeats one frame for timing. With `neighbor`, the vertices read an image next to the cleared one on its heap.
+
 The dispatch probe enables concurrent compute for its own process. It checks
 empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
 compares 4,353,024 results with an

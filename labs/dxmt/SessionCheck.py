@@ -735,7 +735,8 @@ class Record(Case):
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
-                              ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES)):
+                              ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES),
+                              *((name, "VERTEX_WAITS") for name in session.WAITS), ("wait-log", "LEAD_LOG")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -752,14 +753,16 @@ class Record(Case):
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
         for a, b in (("effect-tiles", "effect-tiles-abba"), ("effect-tiles", "effect-tiles-dry"), ("effect-tiles-abba", "effect-tiles-dry")):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
-        for mode, other, reads, setting, off, tiles, value in (
-                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1"),
-                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry"),
-                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
-            left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
+        self.refused("vertex-waits or vertex-waits-abba, not both", "record", "idle", "--option", "vertex-waits-abba", "--option", "vertex-waits")
+        self.refused("effect-tiles-abba or vertex-waits-abba, not both", "record", "idle", "--option", "vertex-waits-abba", "--option", "effect-tiles-abba")
+        for mode, other, reads, setting, off, tiles, value, waits, early in (
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1", "vertex-waits-abba", "abba"),
+                ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry", "vertex-waits-abba", "abba"),
+                ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba", "vertex-waits", "1")):
+            left_out = {"stage-store-" + other, reads, *session.SPRITES, *session.WAITS} - {tiles, waits}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
-            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, "1", "1", "abba", "1", value, "tested"])
+            self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS", "VERTEX_WAITS", "LEAD_LOG")],
+                             ["1", None, "1", "1", "abba", "1", value, "tested", early, "1"])
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -770,7 +773,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS"} & set(self.env))
+        self.assertFalse({"DXMT_LAB_STAGE_STORE", "DXMT_LAB_GROUP_LOG", "DXMT_LAB_RECORDS", "DXMT_LAB_NEAR_ZERO", "DXMT_LAB_PACKED_COLOR", "DXMT_LAB_PASSES_PIXELS", "DXMT_LAB_EFFECT_TILES", "DXMT_LAB_TILE_LAYOUTS", "DXMT_LAB_VERTEX_WAITS", "DXMT_LAB_LEAD_LOG"} & set(self.env))
         names = {"record-reads": "DXMT_LAB_RECORDS", "near-zero-reads": "DXMT_LAB_NEAR_ZERO", "read-log": "DXMT_LAB_GROUP_LOG"}
         self.assertEqual(self.env["DXMT_LAB_BUFFER_GROUPS"], "1")  # Both read options need it.
         for option, name in names.items():

@@ -1,0 +1,592 @@
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 62c8af4..f8b9009 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -82,6 +82,64 @@ struct TextureWrites {
+   }
+ };
+ 
++// Which of the passes since the last possible buffer producer wrote a texture
++// last. A pass whose target cannot be named counts as a writer of everything.
++struct LastWrites {
++  static constexpr uint32_t Everything = UINT32_MAX;
++  std::array<uintptr_t, 256> keys;
++  std::array<uint32_t, 256> steps;
++  struct { uintptr_t key; uint32_t step; } ranges[128];
++  unsigned count = 0;
++  uint64_t heaps = 0;
++  uint32_t unknown = 0;
++
++  void clear() {
++    keys = {};
++    count = unknown = heaps = 0;
++  }
++  static unsigned hash(uintptr_t key) { return unsigned((key * UINT64_C(0x9e3779b97f4a7c15)) >> 56); }
++  static uint64_t bit(uintptr_t key) { return uint64_t(1) << (VertexWaits::heap(key) & 63); }
++
++  void add(uintptr_t key, uint32_t step) {
++    if (VertexWaits::placed(key)) {
++      for (unsigned i = 0; i < count; ++i)
++        if (ranges[i].key == key) {
++          ranges[i].step = step;
++          return;
++        }
++      if (count < std::size(ranges)) {
++        ranges[count++] = {key, step};
++        heaps |= bit(key);
++        return;
++      }
++    } else if (key) {
++      for (unsigned i = hash(key), n = 0; n < keys.size(); ++n, i = (i + 1) % keys.size()) {
++        if (keys[i] && keys[i] != key) continue;
++        keys[i] = key;
++        steps[i] = step;
++        return;
++      }
++    }
++    unknown = step;
++  }
++
++  // 0 if none of them did.
++  uint32_t last(uintptr_t key) const {
++    if (!key) return Everything;
++    if (key == VertexWaits::NoTexture) return 0;
++    uint32_t found = unknown;
++    if (VertexWaits::placed(key)) {
++      if (heaps & bit(key))
++        for (unsigned i = 0; i < count; ++i)
++          if (ranges[i].step > found && VertexWaits::overlap(ranges[i].key, key)) found = ranges[i].step;
++      return found;
++    }
++    for (unsigned i = hash(key), n = 0; n < keys.size() && keys[i]; ++n, i = (i + 1) % keys.size())
++      if (keys[i] == key) return std::max(found, steps[i]);
++    return found;
++  }
++};
++
+ struct VertexAccesses {
+   std::shared_ptr<VertexMirror> table;
+   std::vector<uint32_t> slots;
+@@ -111,9 +169,46 @@ struct VertexAccesses {
+   bool independent(const TextureWrites &writes) const {
+     if (!complete || !table || slots.empty()) return false;
+     for (uint32_t slot : slots)
+-      if (writes.contains(table->entries[slot].load(std::memory_order_acquire))) return false;
++      if (writes.contains(VertexWaits::coarse(table->entries[slot].load(std::memory_order_acquire)))) return false;
+     return true;
+   }
++
++  uint32_t last(const LastWrites &writes) const {
++    if (!complete || !table || slots.empty()) return LastWrites::Everything;
++    uint32_t found = 0;
++    uintptr_t prior = VertexWaits::NoTexture;
++    for (uint32_t slot : slots) {
++      const uintptr_t key = table->entries[slot].load(std::memory_order_acquire);
++      if (key == prior) continue;
++      prior = key;
++      found = std::max(found, writes.last(key));
++      if (found == LastWrites::Everything) break;
++    }
++    return found;
++  }
++
++  // For the log only: why the ordinary rule would let this stage wait.
++  struct Reasons {
++    unsigned textures = 0, written = 0, neighbors = 0, empty = 0, unknown = 0;
++  };
++  Reasons explain(const LastWrites &writes) const {
++    Reasons out;
++    if (!table) return out;
++    for (uint32_t slot : slots) {
++      const uintptr_t key = table->entries[slot].load(std::memory_order_acquire);
++      ++out.textures;
++      if (!key) ++out.unknown;
++      else if (key == VertexWaits::NoTexture) ++out.empty;
++      else if (writes.last(key)) ++out.written;
++      else if (VertexWaits::placed(key))
++        for (unsigned i = 0; i < writes.count; ++i)
++          if (VertexWaits::heap(writes.ranges[i].key) == VertexWaits::heap(key)) {
++            ++out.neighbors;
++            break;
++          }
++    }
++    return out;
++  }
+ };
+ 
+ enum class EncoderType {
+@@ -131,26 +226,6 @@ struct EncoderData {
+   EncoderData *next = nullptr;
+ };
+ 
+-struct ClearEncoderData : EncoderData {
+-  bool barrier_after = false;
+-  bool folded = false;
+-  union {
+-    WMTClearColor color;
+-    std::pair<float, uint8_t> depth_stencil;
+-  };
+-  TextureViewRef attachment;
+-  unsigned clear_dsv = 0;
+-  unsigned array_length = 0;
+-  unsigned width = 0;
+-  unsigned height = 0;
+-  unsigned depth_plane = 0;
+-
+-  ClearEncoderData() {
+-    type = EncoderType::Clear;
+-    color = {0, 0, 0, 0};
+-  }
+-};
+-
+ struct RenderEncoderColorAttachmentData {
+   TextureViewRef attachment;
+   enum WMTLoadAction load_action;
+@@ -243,8 +318,8 @@ struct EffectTiles {
+   }
+ };
+ 
+-struct RenderEncoderData : EncoderData {
+-  VertexAccesses vertex_access;
++// The memory that the attachments of one pass can write.
++struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+   // does not retain its allocation. Consult only owned tokens at replay.
+   struct Placement {
+@@ -255,6 +330,7 @@ struct RenderEncoderData : EncoderData {
+   small_vector<Placement, 1> placements;
+   std::array<uintptr_t, 9> outputs;
+   unsigned output_count = 0;
++  bool placed = false;
+ 
+   void rememberTarget(TextureAllocation *a) {
+     if (TrackVertexTextures()) {
+@@ -271,17 +347,12 @@ struct RenderEncoderData : EncoderData {
+       placements.push_back({});
+   }
+   void recordOutputs(TextureWrites &writes) const {
+-    for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i]);
++    for (unsigned i = 0; i < output_count; ++i) writes.add(VertexWaits::coarse(outputs[i]));
+   }
+-  std::array<uint32_t, 5> color_count{};
+-  std::array<uint64_t, 5> color_pixels{};
+-  TileEdges leading, trailing;
+-  EffectTiles effects;
+-  bool has_draws = false, outputs_only = true, placed = false;
+-  bool textureOnly(bool check_heaps, bool check_pages = false) const {
+-    // A resolve needs its own placement record before it can participate.
+-    for (const auto &color : colors)
+-      if (color.resolve_attachment) return false;
++  void recordOutputs(LastWrites &writes, uint32_t step) const {
++    for (unsigned i = 0; i < output_count; ++i) writes.add(outputs[i], step);
++  }
++  bool apartFromBuffers(bool check_heaps, bool check_pages) const {
+     if (!placed) return true;
+     if (!check_heaps || !placements.size()) return false;
+     for (const auto &p : placements) {
+@@ -291,6 +362,44 @@ struct RenderEncoderData : EncoderData {
+     }
+     return true;
+   }
++};
++
++struct ClearEncoderData : EncoderData, TargetMemory {
++  bool barrier_after = false;
++  // Anything but a plain transition before the first encoder of the list, or
++  // right after this clear, as in TileEdges.
++  bool reseal = false, blocked = false;
++  bool folded = false;
++  union {
++    WMTClearColor color;
++    std::pair<float, uint8_t> depth_stencil;
++  };
++  TextureViewRef attachment;
++  unsigned clear_dsv = 0;
++  unsigned array_length = 0;
++  unsigned width = 0;
++  unsigned height = 0;
++  unsigned depth_plane = 0;
++
++  ClearEncoderData() {
++    type = EncoderType::Clear;
++    color = {0, 0, 0, 0};
++  }
++};
++
++struct RenderEncoderData : EncoderData, TargetMemory {
++  VertexAccesses vertex_access;
++  std::array<uint32_t, 5> color_count{};
++  std::array<uint64_t, 5> color_pixels{};
++  TileEdges leading, trailing;
++  EffectTiles effects;
++  bool has_draws = false, outputs_only = true;
++  bool textureOnly(bool check_heaps, bool check_pages = false) const {
++    // A resolve needs its own placement record before it can participate.
++    for (const auto &color : colors)
++      if (color.resolve_attachment) return false;
++    return apartFromBuffers(check_heaps, check_pages);
++  }
+   bool vertex_buffers = true, vertex_empty = true;
+   bool single_sample = true;
+   unsigned repeated_bindings = 0;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 2981a97..c8d7bc9 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -25,6 +25,13 @@
+ 
+ namespace dxmt {
+ 
++// Any other barrier can activate memory or order unordered writes.
++static bool
++PlainTransition(const D3D12_RESOURCE_BARRIER &b) {
++  return b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
++         b.Transition.pResource;
++}
++
+ // Keep the recorded clear alive for the allocator's ordinary cleanup path.
+ // Only coalesce consecutive full clears at Close, when prepasses, queries
+ // and the complete attachment set are known. Replay stays read-only.
+@@ -1611,8 +1618,7 @@ public:
+                           static_cast<RenderEncoderData *>(prev)->trailing;
+         for (UINT i = 0; i < Count && !edges.blocked; ++i) {
+           const auto &b = barriers[i];
+-          if (b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+-              b.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE || !b.Transition.pResource) {
++          if (!PlainTransition(b)) {
+             edges.blocked = true;
+             break;
+           }
+@@ -1627,6 +1633,8 @@ public:
+           edges.changes.push_back({key, change.Subresource, change.StateBefore, change.StateAfter});
+         }
+       }
++      if (prev && prev->type == EncoderType::Clear && VertexWaits::mode())
++        static_cast<ClearEncoderData *>(prev)->blocked |= !std::all_of(barriers, barriers + Count, PlainTransition);
+     }
+     if (Count && allocator_ && list_current_encoder_type_ == EncoderType::Compute &&
+         ComputeEncoderData::group_dispatches())
+@@ -1876,6 +1884,13 @@ public:
+     targets_ = std::move(next);
+   };
+ 
++  void
++  TrackClear(ClearEncoderData &clear) {
++    if (!VertexWaits::mode() || !TileEdges::track()) return;
++    clear.reseal = before_first_draw_.blocked;
++    clear.rememberTarget(clear.attachment ? clear.attachment->allocation : nullptr);
++  }
++
+   void STDMETHODCALLTYPE
+   ClearDepthStencilView(
+       D3D12_CPU_DESCRIPTOR_HANDLE DSV, D3D12_CLEAR_FLAGS Flags, FLOAT Depth, UINT8 Stencil, UINT RectCount,
+@@ -1913,6 +1928,7 @@ public:
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+     encoder_info->depth_plane = 0;
++    TrackClear(*encoder_info);
+ 
+     EndCommandListPass();
+   };
+@@ -1954,6 +1970,7 @@ public:
+     encoder_info->width = AttachmentDesc.Width;
+     encoder_info->height = AttachmentDesc.Height;
+     encoder_info->depth_plane = AttachmentDesc.DepthPlane;
++    TrackClear(*encoder_info);
+     EndCommandListPass();
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index a2a3e96..cea067f 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -187,6 +187,18 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return lead_vertices() && (option == "1" || (option == "abba" && ((presents_ / 240 + 1) & 2)));
+   }
+ 
++  // One fence for each of the latest passes that only wrote textures. Every
++  // pass waits for the one in front of it, so a fence stands for all passes up
++  // to its own. A fence that is used again only stands for more of them.
++  static constexpr unsigned kSteps = 128;
++  std::array<WMT::Reference<WMT::Fence>, kSteps> steps_;
++  uint32_t step_ = 0;
++  LastWrites last_writes_;
++
++  bool narrow_waits() const {
++    return steps_[0] && lead_textures() && (VertexWaits::mode() == VertexWaits::On || EffectTiles::turn(presents_));
++  }
++
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
+   // Submission lock only.
+@@ -231,6 +243,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     bool texture_lead = false;
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+     unsigned larger_tiles = 0;
++    unsigned kept_clears = 0, narrow_inputs = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -658,7 +671,10 @@ public:
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+       unsigned parallel = 0, joined = 0, distributed = 0, effects = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++      unsigned kept_clears = 0, narrow_inputs = 0;
+       for (const auto &s : samples_) {
++        kept_clears += s.kept_clears;
++        narrow_inputs += s.narrow_inputs;
+         texture_inputs += s.texture_inputs;
+         empty_inputs += s.empty_inputs;
+         buffer_inputs += s.buffer_inputs;
+@@ -683,6 +699,8 @@ public:
+         Logger::info(str::format("LABEFFECTS ", effects));
+       if (TrackVertexTextures())
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
++      if (VertexWaits::mode())
++        Logger::info(str::format("LABNARROW ", kept_clears, " ", narrow_inputs));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       unsigned larger = 0;
+@@ -721,6 +739,8 @@ public:
+     if ((lead_abba_ || lead == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+         metal_device.supportsFamily(WMTGPUFamilyApple9))
+       buffer_fence_ = metal_device.newFence();
++    if (buffer_fence_ && VertexWaits::mode() && TileEdges::trackHeapBuffers())
++      for (auto &fence : steps_) fence = metal_device.newFence();
+ 
+     WMT::Reference<WMT::Error> err;
+     auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
+@@ -802,6 +822,19 @@ public:
+     const bool heap_lead = lead && TileEdges::trackHeapBuffers() && (!heap_abba || ((presents_ / 240 + 1) & 2));
+     const bool track = lead_textures();
+     TextureWrites written;
++    const bool narrow = narrow_waits();
++    if (narrow && step_ >> 31) step_ = 0; // No step outlives its submission.
++    // One present in the middle of 240 explains its vertex stages.
++    static const bool lead_log = env::getEnvVar("DXMT_LAB_LEAD_LOG") == "1";
++    const bool explain = narrow && lead_log && presents_ % 240 == 120;
++    // This pass can only write textures. It has waited for fence_ already.
++    auto advance = [&](bool first) {
++      if (first) {
++        buffer_fence_ = fence_;
++        last_writes_.clear();
++      }
++      fence_ = steps_[++step_ % kSteps];
++    };
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+     bool seeded = false, frozen = false;
+@@ -820,7 +853,7 @@ public:
+         seeded = frozen = false;
+       while (current) {
+         if (current->type != EncoderType::Render &&
+-            !(current->type == EncoderType::Clear && static_cast<ClearEncoderData *>(current)->folded))
++            !(current->type == EncoderType::Clear && (narrow || static_cast<ClearEncoderData *>(current)->folded)))
+           frozen = false;
+         switch (current->type) {
+         case EncoderType::Null:
+@@ -870,6 +903,21 @@ public:
+             auto encoder = cmdbuf.renderCommandEncoder(info);
+             encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
++            if (narrow) {
++              // A clear reads nothing and writes one texture, so it ends the
++              // chain no more than a draw with the same attachment would.
++              // Behind a special barrier it starts a new chain instead, and
++              // later vertices wait for all work in front of it.
++              if (data->reseal) frozen = false;
++              const bool keep = seeded && !visibility_buffer && !data->blocked && data->apartFromBuffers(heap_lead, track);
++              if (keep) {
++                advance(!frozen);
++                data->recordOutputs(last_writes_, step_);
++              }
++              frozen = keep;
++              seeded = true;
++              if (timing_) scope.inflight.stats.kept_clears += keep;
++            }
+             encoder.updateFence(fence_, WMTRenderStageFragment);
+             encoder.endEncoding();
+           }
+@@ -966,8 +1014,12 @@ public:
+           const bool simple = lead && !visibility_buffer && !data->leading.blocked && data->has_draws && data->outputs_only &&
+                               !data->use_visibility_result && data->cmd_prepass_tail->type == WMTComputeCommandNop;
+           bool empty = simple && data->vertex_empty;
++          uint32_t need = 0; // the last step that wrote an input, 0 for none
+           auto check = [&](const RenderEncoderData *stream) {
+-            return stream->vertex_buffers || (track && stream->vertex_access.independent(written));
++            if (!narrow || stream->vertex_buffers)
++              return stream->vertex_buffers || (track && stream->vertex_access.independent(written));
++            need = std::max(need, stream->vertex_access.last(last_writes_));
++            return need != LastWrites::Everything;
+           };
+           auto producer = [&](const RenderEncoderData *stream) {
+             return stream->textureOnly(heap_lead, track);
+@@ -1004,9 +1056,10 @@ public:
+             }
+           }
+           if (empty || early) {
+-            if (!empty) encoder.waitForFence(buffer_fence_, WMTRenderStageVertex);
++            if (!empty) encoder.waitForFence(need ? steps_[need % kSteps] : buffer_fence_, WMTRenderStageVertex);
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
+             if (timing_) {
++              scope.inflight.stats.narrow_inputs += !empty && need;
+               scope.inflight.stats.empty_inputs += empty;
+               scope.inflight.stats.buffer_inputs += !empty && buffers;
+               scope.inflight.stats.texture_inputs += !buffers;
+@@ -1014,11 +1067,24 @@ public:
+           } else {
+             encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+           }
++          if (explain && first->has_draws && !first->vertex_buffers) {
++            const auto r = first->vertex_access.explain(last_writes_);
++            const char *why = empty || early ? "none" : visibility_buffer || data->use_visibility_result ? "query" :
++                              first->leading.blocked ? "edge" : !simple ? "shader" : !frozen ? "order" :
++                              !first->vertex_access.complete ? "inputs" : "unknown";
++            Logger::info(str::format("LABWAIT n=", presents_ + 1, " size=", first->render_target_width, "x",
++                                     first->render_target_height, " colors=", unsigned(first->render_target_count),
++                                     " full=", why, " behind=", early && need ? int(step_ - need) : -1,
++                                     " textures=", r.textures, " written=", r.written, " neighbors=", r.neighbors,
++                                     " empty=", r.empty, " unknown=", r.unknown));
++          }
+           keep &= !data->trailing.blocked;
+-          if (track && keep && !frozen) written = {};
++          if (narrow && keep) advance(!frozen);
++          else if (track && keep && !frozen) written = {};
+           // Two references to the same list can have identical stream pointers.
+           for (auto *stream = first;;) {
+-            if (track && keep) stream->recordOutputs(written);
++            if (narrow && keep) stream->recordOutputs(last_writes_, step_);
++            else if (track && keep) stream->recordOutputs(written);
+             encoder.encodeCommands(&stream->cmd_head);
+             if (list_index == i && stream == data) break;
+             auto *following = stream->next;
+@@ -1029,7 +1095,7 @@ public:
+           // Check all heaps on every submission, even on replay of a closed
+           // list. A possible buffer alias advances both paths. The fragment
+           // wait still orders every texture access against prior outputs.
+-          if (keep && !frozen) std::swap(fence_, buffer_fence_);
++          if (!narrow && keep && !frozen) std::swap(fence_, buffer_fence_);
+           frozen = keep;
+           seeded = true;
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 26e9e88..a01891d 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -86,6 +86,10 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+ 
+   void publish(UINT index, Type type, uintptr_t identity = 0) {
+     kinds_[index] = type;
++    // A null view reads zeros, and a buffer view has no texture to read. An
++    // unwritten slot or a writable texture stays unknown.
++    if (!identity && VertexWaits::mode() && type != Type::SRVTexture && type != Type::UAVTexture && type != Type::Unwritten)
++      identity = VertexWaits::NoTexture;
+     if (vertex_mirror)
+       vertex_mirror->entries[index].store(identity, std::memory_order_release);
+     else if (staging_ids_ && type == Type::SRVTexture)
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index d7b5296..1e9bac1 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -39,13 +39,57 @@ TrackVertexTextures() {
+   return option == "1" || option == "abba";
+ }
+ 
++// DXMT_LAB_VERTEX_WAITS=1: a vertex stage waits for the last pass that wrote
++// one of its textures, not for every pass in front of it. Clears take part.
++// abba switches every few presents, by the same rule as EffectTiles.
++struct VertexWaits {
++  enum Mode { Off, On, Turns };
++  static Mode mode() {
++    static const Mode value = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_VERTEX_WAITS");
++      return !TrackVertexTextures() ? Off : v == "1" ? On : v == "abba" ? Turns : Off;
++    }();
++    return value;
++  }
++
++  // A descriptor that cannot name a texture. No allocation has this address.
++  static constexpr uintptr_t NoTexture = 2;
++
++  // A placed texture is its bytes on the heap: 1, first page, last page, heap.
++  // Tracked heaps stay below 4 GiB, so that 20 bits hold any 4 KiB page.
++  static constexpr unsigned PageShift = 12, PageBits = 20, HeapShift = 1 + 2 * PageBits;
++  static uint32_t first(uintptr_t key) { return uint32_t(key >> 1) & ((1u << PageBits) - 1); }
++  static uint32_t last(uintptr_t key) { return uint32_t(key >> (1 + PageBits)) & ((1u << PageBits) - 1); }
++  static uintptr_t heap(uintptr_t key) { return key >> HeapShift; }
++  static bool placed(uintptr_t key) { return key & 1; }
++  static bool overlap(uintptr_t a, uintptr_t b) {
++    return heap(a) == heap(b) && first(a) <= last(b) && first(b) <= last(a);
++  }
++  static uintptr_t range(const TextureAllocation &a) {
++    const auto *pages = a.heap_buffer_pages.get();
++    const uint64_t begin = a.placement_begin, bytes = a.placement_bytes;
++    if (!pages || pages->id >> (64 - HeapShift) || pages->capacity > UINT32_MAX || !bytes ||
++        begin >= pages->capacity || bytes > pages->capacity - begin)
++      return 0;
++    return uintptr_t(1) | uintptr_t(begin >> PageShift) << 1 |
++           uintptr_t((begin + bytes - 1) >> PageShift) << (1 + PageBits) | uintptr_t(pages->id) << HeapShift;
++  }
++
++  // What the ordinary rule compares: one token for a whole heap, and nothing
++  // for a descriptor that is not a texture.
++  static uintptr_t coarse(uintptr_t key) {
++    return placed(key) ? heap(key) << HeapShift | 1 : key == NoTexture ? 0 : key;
++  }
++};
++
+ // Key by allocation, never by view, mip or slice. Placed textures on a
+ // heap all use the same lifetime token, including different aliases.
+ inline uintptr_t
+ VertexIdentity(TextureAllocation *allocation) {
+   if (!allocation) return 0;
+   if (allocation->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+-    return reinterpret_cast<uintptr_t>(allocation->heap_has_buffers.get());
++    return VertexWaits::mode() ? VertexWaits::range(*allocation)
++                               : reinterpret_cast<uintptr_t>(allocation->heap_has_buffers.get());
+   return reinterpret_cast<uintptr_t>(allocation);
+ }
+ 
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 3c03aa6..5c4e8ca 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -139,10 +139,15 @@ public:
+ struct HeapBufferPages {
+   static constexpr uint64_t Shift = 16;
+   const uint64_t capacity;
++  const uint32_t id = next(); // Never used again, unlike an address.
+   std::atomic_bool unknown{false};
+   std::unique_ptr<std::atomic_bool[]> used;
+   explicit HeapBufferPages(uint64_t bytes) : capacity(bytes),
+       used(new std::atomic_bool[((bytes - 1) >> Shift) + 1]{}) {}
++  static uint32_t next() {
++    static std::atomic<uint32_t> count{0};
++    return count.fetch_add(1, std::memory_order_relaxed) + 1;
++  }
+ 
+   // A size disagreement cannot be treated as evidence of disjoint pages.
+   void observe(uint64_t start, uint64_t bytes) {
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index ee204ea..153fa1b 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -617,7 +617,8 @@ enum { P_FRAMES = 64, P_STORES = 16, P_ROWS = 1024, P_PSOS = 4096, P_BUFFERS = 1
+ enum { P_RENDER, P_COMPUTE, P_BLIT };
+ enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
+        P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048 };
+-enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16 };
++enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16,
++       P_ROW_EARLY = 32 }; // The vertex stage has its own fence and can run beside earlier passes.
+ enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
+ 
+ // On-disk layout, little endian, no implicit padding. passes.py reads it.
+@@ -1186,6 +1187,8 @@ static void p_walk_render(obj_handle_t encoder, const struct wmtcmd_base *next)
+     switch ((enum WMTRenderCommandType)next->type) {
+     default: break;
+     P_CASE(WMTRenderCommandSetPSO, wmtcmd_render_setpso) p_use(t, c->pso); break; }
++    P_CASE(WMTRenderCommandWaitForFence, wmtcmd_render_fence_op)
++      if (c->stages == WMTRenderStageVertex) t->row->flags |= P_ROW_EARLY; break; }
+     P_CASE(WMTRenderCommandSetDSSO, wmtcmd_render_setdsso)
+       const struct p_tag *d = p_get(c->dsso); t->depth = d && d->a; break; }
+     P_CASE(WMTRenderCommandSetDepthStencilState, wmtcmd_render_setdepthstencilstate)
