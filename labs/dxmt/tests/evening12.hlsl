@@ -135,6 +135,26 @@ uint4 ps_none(S s) : SV_Target0 {
   return n[0] ? uint4(0, 0, v) : uint4(v, 0, 0);
 }
 
+// Null and empty views again, for every way they can get into a heap. All of it has to be zero. x: constant fields at the
+// start of a record, y: at its end, up to the last word of the longest one. z: raw and typed buffers. w: textures and sizes.
+uint4 ps_routes(V v) : SV_Target0 {
+  uint4 sum = 0;
+  uint n, s, w, h, levels;
+  [loop] for (uint k = 0; k < 48; ++k) {
+    const uint r = hash(uint(v.p.x) + uint(v.p.y) * 4096 + k * 77777 + seed), i = k & 1 ? r : r & 255;
+    sum.x |= A[i].x | B[i].x | C36[i].p.x | D[i].m[0].x | E[i].a[0].x;
+    sum.y |= A[i].y | B[i].w | C36[i].r | D[i].t.z | E[i].a[127].w | E[i].a[64].x;
+    const uint4 raw = Raw.Load4(i & 1020), typed = Typed[i];
+    sum.z |= raw.x | raw.y | raw.z | raw.w | typed.x | typed.y | typed.z | typed.w;
+    const uint3 c = asuint(Cur.Load(int3(i & 63, i >> 8 & 63, 0)));
+    sum.w |= c.x | c.y | c.z | Words.Load(int3(i & 63, 0, 0));
+  }
+  A.GetDimensions(n, s); sum.w |= n;
+  E.GetDimensions(n, s); sum.w |= n;
+  Cur.GetDimensions(0, w, h, levels); sum.w |= w | h;
+  return sum;
+}
+
 float3 ps_mix(V v) : SV_Target0 { // the next history
   const float2 uv = v.p.xy / float2(size);
   const int3 p = int3(v.p.xy, 0);
@@ -143,19 +163,22 @@ float3 ps_mix(V v) : SV_Target0 { // the next history
 }
 float3 ps_half(V v) : SV_Target0 { return finite(Cur.SampleLevel(Linear, v.p.xy / float2(size), 0)) * .5 + colorOf(B[uint(v.p.y) & 63].x) * .1; }
 float3 ps_edge(V v) : SV_Target0 { return colorOf(hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed)); }
+float4 ps_edge4(V v) : SV_Target0 { const uint h = hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed); return float4(h & 255, h >> 8 & 255, h >> 16 & 255, h >> 24) / 255; }
+float ps_depth(V v) : SV_Depth { return (hash(uint(v.p.x) / 5 + uint(v.p.y) / 3 * 99 + seed) & 0xffff) / 65535.0; }
 
 uint fold(uint h, float3 v) { const uint3 w = asuint(v); return hash(hash(hash(h ^ w.x) + w.y) ^ w.z); }
 uint2 ps_sum(V v) : SV_Target0 { // One changed bit in any target changes this.
   const int2 p = int2(v.p.xy);
   return uint2(fold(fold(fold(1, Cur[p]), Aux[p]), Old[p]), fold(fold(fold(Words[p], Cpu[p]), Half[p / 2]), Flat[p]));
 }
+uint ps_look(V v) : SV_Target0 { return fold(1, Cur[int2(v.p.xy)]); }
 float4 ps_show(V v) : SV_Target0 { return float4(Cur.SampleLevel(Linear, v.p.xy / float2(size), 0), 1); }
 
 [numthreads(64, 1, 1)] void cs_make(uint id : SV_DispatchThreadID) {
   uint n, s, bytes, old;
   Out.GetDimensions(n, s);
   OutRaw.GetDimensions(bytes);
-  Out[id] = hash(id + seed) | 1; // Part of them lies behind the view.
+  if (id < n || tint.x > 0) Out[id] = hash(id + seed) | 1; // Behind the view only for "stray". The driver answers it with noise.
   if (id * 4 + 16 <= bytes) {
     if (id & 1) OutRaw.InterlockedAdd((id & ~15u) * 4, hash(id ^ seed), old);
     else OutRaw.InterlockedMax((id & ~15u) * 4 + 4, hash(id * 3 + seed), old);

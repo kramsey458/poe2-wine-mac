@@ -6,6 +6,9 @@ play   the same frames without the options, with each of them, with all, and wit
        Every frame must have the same bits.
 stray  a compute queue drops stores while a pixel shader reads null views and records behind live views. What the driver
        reads as zero without the options has to stay zero with them.
+routes the same for null and empty views that were copied, replaced or made in other ways.
+edge   one pass writes a part of a target and the next pass reads it. The target is read again when the GPU has been done
+       for long. Both reads have to agree, for every format that a launch makes compressible, and for some that it does not.
 memory makes and releases the same areas many times. The memory must stay at one level.
 """
 import argparse
@@ -30,8 +33,13 @@ import session
 LAUNCHER = {k: v for k, v in session.LAUNCHER.items() if k.startswith("DXMT_LAB_")}
 NEAR, PACKED, TILES = (session.OPTIONS[n] for n in ("near-zero-reads", "packed-color", "effect-tiles"))
 THREE = {**NEAR, **PACKED, **TILES}
-CANDIDATE = ("stage-store-reuse", "stalls", "pixels", "packed-color", "near-zero-reads", "effect-tiles")
-SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_none": "ps",
+CANDIDATE = ("stage-store-reuse", "stalls", "pixels", "packed-color", "effect-tiles")
+# DXGI format, name, arm, settings. Without color every target keeps the viewable layout.
+EDGE = [(26, "RG11B10F", "packed", PACKED), (26, "RG11B10F", "off", {}),
+        *((code, what, arm, extra) for code, what in ((10, "RGBA16F"), (87, "BGRA8"), (91, "BGRA8_SRGB"), (34, "RG16F"), (41, "R32F"))
+          for arm, extra in (("off", {}), ("plain", {"DXMT_LAB_COLOR": "0"}))),
+        (28, "RGBA8", "off", {}), (40, "D32F", "off", {}), (55, "D16", "off", {}), (45, "D24S8", "off", {})]
+SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
            "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs"}
 
 
@@ -73,10 +81,13 @@ def play(work, name, args, extra, watch=None):
     stop = threading.Event()
 
     def look():
-        while not stop.wait(.2):
+        while not stop.wait(.1):
+            count = log.read_bytes().count(b"\nM ") if log.exists() else 0
+            if count <= len(watch):
+                continue
             found = subprocess.run(["/usr/bin/pgrep", "-f", r"C:.evening12.exe"], capture_output=True, text=True).stdout.split()
             size = max((footprint(int(p)) for p in found), default=0)
-            watch.append((time.monotonic(), size))
+            watch.append(size)
     if watch is not None:
         threading.Thread(target=look, daemon=True).start()
     begin = time.monotonic()
@@ -91,20 +102,20 @@ def play(work, name, args, extra, watch=None):
     bad = [s for s in lines if re.search(r"failed assertion|Device error|err:|unhandled|Failed to|cannot|not supported|unsupported", s, re.I) and "winebth" not in s]
     seen = dict(small=sum(int(s.split()[-1]) for s in lines if "LABEFFECTS " in s), near=len(re.findall(r"LABNEAR \d+ \d+", text)),
                 packed=[list(map(int, v)) for v in re.findall(r"LABPACKED (\d+) (\d+) (\d+)", text)],
-                native=[int(v) for v in re.findall(r"LABCOLOR 0 native (\d+)", text)], store=re.findall(r"LABSTORE (.*)", text), lit=Counter(s.split(" ", 5)[5] for s in lines if s.startswith("N ")), seconds=round(time.monotonic() - begin, 1))
+                native=max(map(int, re.findall(r"LABCOLOR \d+ native (\d+)", text)), default=0), store=re.findall(r"LABSTORE (.*)", text), lit=Counter(s.split(" ", 5)[5] for s in lines if s.startswith("N ")), seconds=round(time.monotonic() - begin, 1))
     return [s for s in lines if s.startswith(("F ", "M "))], bad, seen
 
 
-def candidate(work, name):
+def candidate(work, name, more=()):
     """The settings of the launch that somebody will play with."""
-    env = {**session.RECORDER, **{k: v for n in CANDIDATE for k, v in session.OPTIONS[n].items()}}
+    env = {**session.RECORDER, **{k: v for n in (*CANDIDATE, *more) for k, v in session.OPTIONS[n].items()}}
     (work / "Logs").mkdir(exist_ok=True)
     return {k: v.replace("{logs}", str(work / "Logs")).replace("{home}", str(work)).replace("{run}", name) for k, v in env.items()}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=("setup", "play", "stray", "memory"))
+    p.add_argument("action", choices=("setup", "play", "stray", "routes", "edge", "memory"))
     p.add_argument("work", type=Path)
     p.add_argument("--engine", type=Path, help="setup: clean grid Wine engine")
     p.add_argument("--build", type=Path, help="setup: output folder of iterate.py build or build.py")
@@ -113,6 +124,9 @@ def main():
     p.add_argument("--frames", type=int, default=240)
     p.add_argument("--early", type=int, default=160, help="play: from this frame on the queue waits for a signal that nobody has promised yet")
     p.add_argument("--cycles", type=int, default=64)
+    p.add_argument("--format", type=int, action="append", help="edge: only these DXGI formats")
+    p.add_argument("--copies", type=int, help="edge: kinds of copies as in evening12.cpp instead of 3")
+    p.add_argument("--rounds", type=int, default=300, help="edge: every round makes eight copies")
     p.add_argument("--raw", action="store_true", help="play: read every target back in every frame")
     p.add_argument("--arm", action="append", help="only these")
     p.add_argument("--dump", action="append", default=[], help="play: write the pictures of this frame to drive_c/evening")
@@ -123,7 +137,7 @@ def main():
         return setup(work, a.engine.resolve(strict=True), a.build.resolve(strict=True), a.dxc.resolve(strict=True))
     wrong = 0
     if a.action == "play":
-        arms = {"off": {}, "again": {}, "near": NEAR, "packed": PACKED, "tiles": TILES, "three": THREE,
+        arms = {"off": {}, "again": {}, "near": NEAR, "packed": PACKED, "tiles": TILES, "both": {**PACKED, **TILES}, "three": THREE,
                 "cold": candidate(work, a.name + "-cold"), "warm": candidate(work, a.name + "-warm")}
         first = None
         for arm, extra in arms.items():
@@ -136,32 +150,45 @@ def main():
             print(f"{arm:7} {len(rows)} frames, {len(set(rows))} different, {len(differ)} differ from off, messages {len(bad)}, {seen}", flush=True)
             print("".join(f"   {s}\n" for s in differ[:3] + bad[:3]), end="", flush=True)
         print("FAIL" if wrong else f"PASS every frame has the same bits in all arms")
-    elif a.action == "stray":
+    elif a.action in ("stray", "routes"):
         plain = {}
         for arm, extra in {"off": {}, "near": NEAR, "three": THREE}.items():
             if a.arm and arm not in a.arm and arm != "off":
                 continue
-            for kind, what in enumerate(("inside the view", "behind the view", "to a null view")):
-                _, bad, seen = play(work, f"{a.name}-{arm}-{kind}", ["stray", a.frames, kind], extra)
+            for kind, what in enumerate(("inside the view", "behind the view", "to a null view") if a.action == "stray" else ("to a null view",)):
+                _, bad, seen = play(work, f"{a.name}-{arm}-{kind}", [a.action, a.frames, kind], extra)
                 lit = seen["lit"]
                 plain.setdefault(kind, lit)
                 worse = {k: f"{v} of {a.frames} frames" for k, v in lit.items() if k not in plain[kind]}
                 wrong += bool(worse)
                 print(f"{arm:6} stores {what}: frames with a value that is not zero {dict(lit)}, messages {len(bad)}{'  WORSE THAN off: ' + str(worse) if worse else ''}", flush=True)
         print("FAIL reads that are zero today return something else" if wrong else "PASS nothing that is zero without the options is anything else with them")
+    elif a.action == "edge":
+        # About one of 200 partial copies is wrong, so 300 rounds miss a fault only by a very unlikely accident.
+        ways = a.copies or 3
+        for code, what, arm, extra in EDGE:
+            if a.format and code not in a.format or a.arm and arm not in a.arm:
+                continue
+            name = f"{a.name}-{code}-{arm}"
+            _, bad, seen = play(work, name, ["edge", a.rounds, ways, code], extra)
+            text = (work / (name + ".log")).read_text(errors="replace")
+            pairs, blocks = map(int, re.search(r"EDGE format \d+ ways \d+ pairs (\d+) wrong blocks (\d+)", text).groups())
+            rows = re.findall(r"^E .*", text, re.M)
+            wrong += bool(rows) or not pairs
+            print(f"{what:12} {arm:6} {len(rows)} of {pairs} copies are read too early, {blocks} blocks of 16 x 16, messages {len(bad)}", flush=True)
+            print("".join(f"   {s}\n" for s in rows[:2] + bad[:2]), end="", flush=True)
+        print("FAIL the next pass reads old pixels" if wrong else "PASS the next pass reads what the copy wrote")
     else:
-        for arm, extra in {"off": {}, "three": THREE}.items():
+        for arm, extra in {"off": {}, "both": {**PACKED, **TILES}, "three": THREE}.items():
             if a.arm and arm not in a.arm:
                 continue
-            for early in (10 ** 6, 0):
+            for early in ((10 ** 6, 0) if a.early else (0,)):
                 watch = []
                 rows, bad, seen = play(work, f"{a.name}-{arm}-{'late' if early else 'early'}", ["memory", a.cycles, early], extra, watch)
-                level = [float(s.split()[2]) for s in rows]
-                third = max(1, len(watch) // 3)
-                peaks = [max(s for _, s in watch[i:i + third] or [(0, 0)]) for i in (0, third, 2 * third)]
-                print(f"{arm:6} {'early' if not early else 'late':5} device MiB after every eighth cycle {level}, process footprint peaks by thirds "
-                      f"{[round(v) for v in peaks]}, messages {len(bad)} {bad[:2]}, {seen}", flush=True)
-                wrong += level[-1] > level[1] + 8
+                level = [float(s.split()[2]) for s in rows if s.startswith("M ")]
+                print(f"{arm:6} {'early' if not early else 'late':5} device MiB after every eighth cycle {level}, process footprint MiB at the same moments "
+                      f"{[round(v) for v in watch]}, messages {len(bad)} {bad[:2]}, {seen}", flush=True)
+                wrong += level[-1] > level[1] + 8 or watch[-1] > max(watch[1:4]) + 40
         print("FAIL the memory grows" if wrong else "PASS the memory stays at one level")
     sys.exit(bool(wrong))
 
