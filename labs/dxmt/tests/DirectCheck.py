@@ -26,12 +26,15 @@ def program(src):
     handler = cut(unix, "_MTLCommandBuffer_property(void *obj)", "\n}")
     native = cut(handler, "  switch (params->arg)", "  case WMTCommandBufferPropertyKernel")
     native += handler[handler.index("  default:"):]
+    # The stall recorder shares this call. Nothing here uses it.
+    stalls = cut(native, "  case WMT_STALL_OPEN_V1:", "  case WMT_TRY_PRESENT_DIRECT_V1:")
+    native = native.replace(stalls, "")
     for before, after in (
         ("id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)handle;", "assert(handle == 22);"),
         ("[cmdbuf respondsToSelector:@selector(presentDrawable:atTime:)]", "(reply != NoTime)"),
         ("[drawable respondsToSelector:@selector(layer)]", "(reply != NoLayerAPI)"),
         ("[drawable respondsToSelector:@selector(texture)]", "(reply != NoTextureAPI)"),
-        ("layer.", "layer->"), ("trace_drawable(drawable);", "++traced;"),
+        ("layer.", "layer->"), ("trace_drawable(cmdbuf, drawable);", "++traced;"),
         ("[cmdbuf presentDrawable:drawable atTime:CACurrentMediaTime()];", "++timed;"),
     ):
         if before not in native:
@@ -50,7 +53,7 @@ static_assert(sizeof(Packet) == 24 && WMT_TRY_PRESENT_DIRECT_V1 == UINT64_C(0x44
 enum Reply { OK, Old, Untouched, Error, Malformed, NoTime, NoLayerAPI, NoTextureAPI,
              NilLayer, Slots, Sync, Transaction, NilTexture };
 static Reply reply;
-static int calls, plain, traced, timed, duration, logged, resolved;
+static int calls, plain, traced, timed, duration, logged, resolved, said;
 static std::string_view bridge;
 static int WINE_UNIX_CALL(unsigned slot, Packet *params) {
   ++calls;
@@ -93,14 +96,17 @@ struct Queue {
   }
 };
 namespace env {
-std::string_view pacing, mode;
+std::string_view pacing, mode, fresh;
 std::string_view getEnvVar(std::string_view name) {
   if (name == "DXMT_LAB_INPUT_PACING") return pacing;
+  if (name == "DXMT_LAB_FRESH_PACING") return fresh;
+  if (name == "DXMT_LAB_FRESH_RESERVE") return "";
   assert(name == "DXMT_LAB_DIRECT_PRESENT");
   return mode;
 }
 }
-struct Logger { static void info(std::string_view) { ++logged; } };
+namespace str { template<class... T> std::string_view format(T...) { return ""; } }
+struct Logger { static void info(std::string_view text) { text.empty() ? ++said : ++logged; } }; // str::format is empty here.
 using HRESULT = int;
 using UINT = unsigned;
 enum { S_OK = 0, DXGI_STATUS_OCCLUDED = 1, DXGI_PRESENT_TEST = 1, DXGI_PRESENT_ALLOW_TEARING = 512,
@@ -114,6 +120,7 @@ struct Case {
   bool signal_ = false, scaled_ = true, parameters = false;
 ''' + cut(swap, "  bool smooth_ =", "  WMT::Object native_view_") + r'''
   std::shared_ptr<Lead> lead_;
+  struct { unsigned drawables = 2; void getProps(WMTLayerProps &props) { props.drawables = drawables; } } layer_weak_;
   double init_refresh_rate_ = 120;
   int preferred_max_frame_rate = 0;
   unsigned colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -127,6 +134,8 @@ struct Case {
   View presenter;
   std::array<View, 1> backbuffers_;
   Queue queue, *queue_ = &queue;
+  struct StallScope { StallScope(int) {} }; // The recorder is off here.
+''' + cut(swap, "  bool FreshReady(", "  HRESULT\n  PresentBase(") + r'''
   HRESULT
 ''' + cut(swap, "  PresentBase(UINT SyncInterval,", "\n  };") + r'''
   }
@@ -134,7 +143,7 @@ struct Case {
     Test t(11000);
     calls = plain = traced = timed = duration = logged = 0;
     reply = response;
-''' + cut(swap, "    if (grid_ && !signal_ && env::", "    if (desc_.Width == 0") + r'''
+''' + cut(swap, "    const auto fresh = env::", "    if (desc_.Width == 0") + r'''
 ''' + cut(swap, "    const bool scaled = grid_", "    const auto dimension =") + r'''
     if (lead_) lead_ = t.lead;
     t.time = Test::host + 5000;
@@ -166,7 +175,24 @@ int main(int argc, char **argv) {
     Case{}.run(Responsive);
   }
   env::mode = "adaptive";
+  env::fresh = "1"; // Never together with timed presents.
+  Case{}.run(Responsive);
+  env::pacing = "";
 #define CASE(change, expected) do { Case c; change; c.run(expected); } while (false)
+  said = 0;
+  Case{}.run(Responsive);
+  CASE(c.layer_weak_.drawables = 3, Standard);
+  CASE(c.layer_weak_.drawables = 0, Standard); // An older native library does not say.
+  CASE(c.grid_ = 0, Standard);
+  CASE(c.signal_ = true, Standard);
+  CASE(c.interval = 1, Delayed);
+  assert(said == 6); // One line each, on or why not.
+  env::fresh = "";
+  env::pacing = "1";
+  env::mode = "";
+  CASE(c.layer_weak_.drawables = 3, Responsive); // The older pacing does not ask.
+  assert(said == 6);
+  env::mode = "adaptive";
   CASE(c.grid_ = 0, Standard);
   CASE(c.grid_ = 75; c.desc_.Width = 2400; c.desc_.Height = 1350, Responsive);
   CASE(c.signal_ = true, Standard);

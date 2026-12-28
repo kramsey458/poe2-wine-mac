@@ -735,7 +735,7 @@ class Record(Case):
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
-                              ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES)):
+                              ("pixels", "PASSES_PIXELS"), *((name, "EFFECT_TILES") for name in session.SPRITES), *((name, "FRESH_PACING") for name in session.PACED)):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -756,7 +756,7 @@ class Record(Case):
                 ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1"),
                 ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry"),
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba")):
-            left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
+            left_out = {"stage-store-" + other, reads, session.PACED[1], *session.SPRITES} - {tiles}
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "PASSES_PIXELS", "EFFECT_TILES", "TILE_LAYOUTS")],
                              ["1", None, "1", "1", "abba", "1", value, "tested"])
@@ -786,6 +786,18 @@ class Record(Case):
         self.run_tool("record", "none")
         self.assertEqual((lead(), logged()), (["1", "1", "1"], ["DXMT_LAB_LEAD=1"]))
         self.assertFalse([p for p in session.APART if "lead-abba" in p])
+
+    def test_fresh_pacing_is_off_until_chosen(self):
+        pacing = lambda: self.env.get("DXMT_LAB_FRESH_PACING")
+        self.run_tool("record", "none")
+        self.assertIsNone(pacing())
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, session.OPTIONS["fresh-pacing"]) for k in d if k.startswith("DXMT_")])
+        self.prepare()
+        for option, value in zip(session.PACED, ("1", "abba")):
+            self.assertIn(f"Option {option}: DXMT_LAB_FRESH_PACING={value}", self.run_tool("record", "paced", "--option", option))
+            self.assertEqual((pacing(), self.env["POE_WINE_TWO"]), (value, "1"))
+        self.refused("fresh-pacing or fresh-pacing-abba, not both", "record", "none", *(x for n in session.PACED for x in ("--option", n)))
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"

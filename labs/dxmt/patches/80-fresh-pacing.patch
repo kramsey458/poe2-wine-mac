@@ -1,0 +1,158 @@
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -58,6 +58,17 @@ struct PresentTimer {
+     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+   }
+   static void pad() { Sleep(1); }
++  // Sleep knows whole milliseconds only. The call beneath it takes 100 ns units.
++  static void rest(int64_t us) {
++    using Delay = LONG(WINAPI *)(BOOLEAN, const LARGE_INTEGER *);
++    static const auto delay = []() -> Delay {
++      const auto ntdll = ::GetModuleHandleW(L"ntdll.dll");
++      return ntdll ? reinterpret_cast<Delay>(reinterpret_cast<void *>(::GetProcAddress(ntdll, "NtDelayExecution"))) : nullptr;
++    }();
++    LARGE_INTEGER time;
++    time.QuadPart = -10 * us;
++    if (delay) delay(FALSE, &time);
++  }
+ };
+ using PresentLead = FramePacing<PresentTimer>;
+ 
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -426,6 +426,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     std::unique_ptr<WMTTimeRange[]> ranges;
+     if (frames_) ranges.reset(new (std::nothrow) WMTTimeRange[sample_limit]);
+     if (timing_ && !frames_) samples_.reserve(sample_limit);
++    // Fresh pacing needs the end of each frame's last work and its GPU time without the gaps.
++    const auto option = env::getEnvVar("DXMT_LAB_FRESH_PACING");
++    const bool fresh = option == "1" || option == "abba";
++    uint64_t busy = 0, busy_until = 0;
+     uint64_t internal_seq = 1;
+     for (;;) {
+       inflight_cmdbuf_seq_.wait(internal_seq, std::memory_order_acquire);
+@@ -438,10 +442,19 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+ 
++      if (fresh && inflight.cmdbuf.status() == WMTCommandBufferStatusCompleted) {
++        const auto start = MTLCommandBuffer_property(inflight.cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
++        const auto end = inflight.cmdbuf.gpuEndTime();
++        if (start && end > std::max(start, busy_until)) {
++          busy += end - std::max(start, busy_until);
++          busy_until = end;
++        }
++      }
+       if (inflight.lead.source) {
+         const auto gpu = inflight.cmdbuf.status() == WMTCommandBufferStatusCompleted
+-            ? int64_t(inflight.cmdbuf.gpuEndTime() / 1000) : 0;
+-        inflight.lead.source->complete(inflight.lead.id, gpu);
++            ? int64_t((fresh ? busy_until : inflight.cmdbuf.gpuEndTime()) / 1000) : 0;
++        inflight.lead.source->complete(inflight.lead.id, gpu, int64_t(busy / 1000));
++        busy = 0;
+       }
+       if (timing_ && (frames_ || samples_.size() < sample_limit)) {
+         auto &stats = inflight.stats;
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -139,6 +139,9 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   std::shared_ptr<PresentLead> lead_;
+   bool scaled_ = false;
+   bool smooth_ = false, reported_smooth_ = false;
++  bool fresh_ = false;
++  int fresh_reserve_ = 0, fresh_state_ = 0;
++  unsigned drawables_ = 0;
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+@@ -200,9 +203,13 @@ public:
+     frame_latency = kSwapchainLatency;
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+       signal_ = std::make_shared<FrameSignal>(frame_latency);
+-    if (grid_ && !signal_ && env::getEnvVar("DXMT_LAB_INPUT_PACING") == "1") {
+-      lead_ = std::make_shared<PresentLead>();
+-      smooth_ = grid_ == 76 && env::getEnvVar("DXMT_LAB_DIRECT_PRESENT") == "adaptive";
++    const auto fresh = env::getEnvVar("DXMT_LAB_FRESH_PACING"); // Replaces the older one.
++    fresh_ = fresh == "1" || fresh == "abba";
++    const auto reserve = PresentLead::reserve(env::getEnvVar("DXMT_LAB_FRESH_RESERVE"));
++    fresh_reserve_ = int(reserve / 1000);
++    if (grid_ && !signal_ && (fresh_ || env::getEnvVar("DXMT_LAB_INPUT_PACING") == "1")) {
++      lead_ = std::make_shared<PresentLead>(fresh_, fresh == "abba", reserve);
++      smooth_ = !fresh_ && grid_ == 76 && env::getEnvVar("DXMT_LAB_DIRECT_PRESENT") == "adaptive";
+     }
+ 
+     if (desc_.Width == 0 || desc_.Height == 0) {
+@@ -739,6 +746,29 @@ public:
+     return PresentBase(SyncInterval, PresentFlags, pPresentParameters);
+   }
+ 
++  // Fresh pacing needs exactly two drawables. With three, the waits of several frames add up, and one stall costs more.
++  // Wine sets the number, so ask the layer, and again now and then. The log says on or off and why, whenever that changes.
++  bool FreshReady(bool suits) {
++    if (!drawables_ || (drawables_ != 2 && presentation_count_ < 120) || presentation_count_ % 600 == 0) {
++      WMTLayerProps props{};
++      layer_weak_.getProps(props);
++      drawables_ = props.drawables;
++    }
++    const int state = !grid_ ? 1 : signal_ ? 2 : drawables_ != 2 ? 3 : !suits ? 4 : 5;
++    if (state != fresh_state_) {
++      fresh_state_ = state;
++      static constexpr const char *why[] = {"", "no pixel grid", "the game waits for frames itself", "needs two drawables, the layer has ",
++                                            "another size, vertical sync or a frame limit"};
++      if (state == 5)
++        Logger::info(str::format("LABFRESH on, reserve ", fresh_reserve_, " ms"));
++      else if (state == 3)
++        Logger::info(str::format("LABFRESH off: ", why[state], drawables_));
++      else
++        Logger::info(str::format("LABFRESH off: ", why[state]));
++    }
++    return state == 5;
++  }
++
+   HRESULT
+   PresentBase(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
+     StallScope stall(WMT_STALL_API_PRESENT);
+@@ -755,8 +785,9 @@ public:
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+     PresentLead::Sample stamp;
+-    if (lead_ && scaled_ && !SyncInterval && vsync_duration == 0 &&
+-        (PresentFlags == 0 || PresentFlags == DXGI_PRESENT_ALLOW_TEARING)) {
++    const bool suits = scaled_ && !SyncInterval && vsync_duration == 0 &&
++        (PresentFlags == 0 || PresentFlags == DXGI_PRESENT_ALLOW_TEARING);
++    if ((!fresh_ || FreshReady(suits)) && lead_ && suits) {
+       stamp = PresentLead::begin(lead_, uint64_t(presentation_count_) + 1);
+       stamp.direct_requested = smooth_ &&
+           (!PresentFlags || (fullscreen_desc_.Windowed && (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))) &&
+@@ -773,6 +804,11 @@ public:
+         reported_smooth_ = true;
+         Logger::info("LABDIRECT active");
+       }
++      if (fresh_ && presentation_count_ % 1200 == 0) {
++        const auto c = lead_->counts();
++        Logger::info(str::format("LABFRESH frames ", c.frames, " paced ", c.paced, " waited ", c.waited / 1000,
++                                 " ms late ", c.late, " pauses ", c.pauses, " stalls ", c.stalls));
++      }
+     }
+ 
+     return hr;
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2095,6 +2095,7 @@ struct WMTLayerProps {
+   bool opaque;
+   bool display_sync_enabled;
+   bool framebuffer_only;
++  uint8_t drawables; // maximumDrawableCount, only read. It sits in padding, so the layout is as before.
+   enum WMTPixelFormat pixel_format;
+ };
+ 
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -4123,6 +4123,7 @@ _MetalLayer_getProps(void *obj) {
+   props->device = (obj_handle_t)layer.device;
+   props->opaque = layer.opaque;
+   props->framebuffer_only = layer.framebufferOnly;
++  props->drawables = layer.maximumDrawableCount;
+   props->contents_scale = layer.contentsScale;
+   props->display_sync_enabled = layer.displaySyncEnabled;
+   props->drawable_height = layer.drawableSize.height;

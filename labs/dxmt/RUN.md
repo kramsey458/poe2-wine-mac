@@ -9,6 +9,18 @@ out="$(mktemp -d)" &&
   "$out/present-lead"
 ```
 
+For [fresh pacing](README.md#fresh-pacing), build `tests/fresh_pacing.cpp` the same way. It runs the driver's header against a simulated CPU, GPU and display, with the late wakeups we measured under Wine. Without arguments it plays invented loads and CPU stalls and fails if pacing costs more than its limits. With a file, it plays recorded frames, compares reserves of 0, 5 and 8 ms, and counts the gaps over 25 and 33 ms that pacing made.
+
+`tests/check80_wine.py` repeats frame times in a real DX12 window. It needs LLVM-MinGW on the `PATH`, the output of an [iterative build](Iteration.md#compile-only-the-affected-files) and a display that is on:
+
+```sh
+python3 -IB labs/dxmt/tests/check80_wine.py setup "$RUN/fight" --engine grid-wine/engine --build "$RUN/edited"
+python3 -IB labs/dxmt/iterate.py --workspace "$RUN/cache" measure -- \
+  python3 -IB labs/dxmt/tests/check80_wine.py bench "$RUN/fight" --loads blocks
+```
+
+`--loads stalls --frames 1400` puts CPU frames of 12, 26 and 47 ms into an even load, far enough apart for pacing to come back. `--arms turns --frames 1960` compares the on and off blocks within one process. If macOS composes the window (`screen95` over 5 ms), read `done`, the time to the end of the GPU's work, instead of `age`.
+
 ## Graphics pipeline reuse
 
 Use a trusted [source build](Play.md#build-and-prove-the-local-combination) to run these optional checks from the repo root. Set `BRIDGE_SHA256` to the bridge digest printed **during** that build. This differs from the final `--source-sha256` used for launching. The scratch path must be new.

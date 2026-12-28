@@ -17,7 +17,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 HERE = Path(__file__).resolve().parent
 # Fixed, reviewable CPU-only input list. Never enumerate a checkout for export.
 FILES = ("quick.py", "IterationCheck.py", "iterate.py", "TraceCheck.py", "present.py",
-         "report.py", "run.py", "present_lead.hpp", "tests/present_lead.cpp")
+         "report.py", "run.py", "present_lead.hpp", "tests/present_lead.cpp", "tests/fresh_pacing.cpp")
 INDEX = ('BackbufferSizeMatched', 'HDRPQ', 'WithHDRMetadata', 'BackbufferIsSRGB',
          'BackbufferIsMS', 'GammaEnabled', 'Reconstruct', 'Linear', 'Stable')
 
@@ -120,14 +120,15 @@ def run(args):
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         folder = Path(tmp)
         (folder / "tests").mkdir()
-        source = folder / "tests/present_lead.cpp"
         header = folder / "present_lead.hpp"
-        shutil.copyfile(HERE / "tests/present_lead.cpp", source)
         shutil.copyfile(args.tree / "src/d3d12/present_lead.hpp" if args.tree else HERE / header.name, header)
-        exe = compile_test(cache, "clock", [source, header], ["-fsanitize=undefined", "-fno-sanitize-recover=all"])
-        proof = subprocess.check_output([exe], text=True, cwd=folder, timeout=10).strip()
-        require(proof.startswith("PASS "), "Clock tests did not complete")
-        result["pacing"] = proof
+        for name, key in (("present_lead", "pacing"), ("fresh_pacing", "fresh pacing")):
+            source = folder / "tests" / (name + ".cpp")
+            shutil.copyfile(HERE / "tests" / source.name, source)
+            exe = compile_test(cache, name, [source, header], ["-fsanitize=undefined", "-fno-sanitize-recover=all"])
+            proof = subprocess.check_output([exe], text=True, cwd=folder, timeout=30).strip().splitlines()[-1]
+            require(proof.startswith("PASS "), "Clock tests did not complete")
+            result[key] = proof
     if args.tree:
         code = shader(args.tree)
         if args.negative:

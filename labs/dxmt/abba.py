@@ -5,6 +5,7 @@ DXMT_LAB_LEAD=abba turns early vertex work off, on, on, off in blocks of 240
 presents. Each comparison uses two neighbouring blocks around one switch, and
 the order alternates, so slow drift cancels. The interval comes from the spread
 between those pairs, never from single frames, which are not independent.
+With --pacing it reads DXMT_LAB_FRESH_PACING=abba, which takes the same turns.
 """
 import argparse
 import json
@@ -24,6 +25,10 @@ ON, OFF = .5, .1  # Share of passes with an early vertex stage that marks a fram
 UNKNOWN = passes.PAUSED | passes.LIMIT | passes.GPU_ERROR | passes.NO_BUFFER | passes.UNFINISHED
 ROWS = (("gpu", "median", "GPU elapsed, median"), ("gpu", "mean", "GPU elapsed, mean"),
         ("interval", "mean", "Frame interval, mean"), ("interval", "median", "Frame interval, median"))
+
+# The age of a frame counts from its first commands. The game started it a little earlier.
+PACING = (("age", "median", "First command to screen, median"), ("age", "p95", "First command to screen, p95"),
+          ("start", "p95", "Uneven starts, p95"), ("shown", "p95", "Uneven pictures, p95"), *ROWS[2:])
 
 
 def switched_on(present):
@@ -67,20 +72,43 @@ def find_blocks(frames):
     return dict(shift=shift, agree=fit(shift), detailed=len(marks), unclear=len(seen) - len(marks), early_on=side(True), early_off=side(False))
 
 
+def find_paced(frames):
+    """The same for the wait after Present, checked against the age of the frames."""
+    ages = [(f.head.ticket - 1, min((f.head.shown - f.head.begin) / 1e6, 100)) for f in frames if f.head.shown > f.head.begin > 0]
+    if len(ages) < CYCLE:
+        raise ValueError("Too few frames.")
+
+    def gain(shift):
+        sides = [], []
+        for n, age in ages:
+            sides[switched_on(n + shift)].append(age)
+        return statistics.fmean(sides[0]) - statistics.fmean(sides[1]) if all(sides) else 0
+    shift, first = 0, gain(0)
+    best = max(range(0, CYCLE, 20), key=gain)
+    if gain(best) > max(3, 2 * first):  # Another count, for example after a second swap chain.
+        shift = best
+    return dict(shift=shift, gain=gain(shift))
+
+
 def gather(frames, shift, settle=SETTLE):
     """{block number: {name: [ms]}} without the first presents after each switch."""
-    out, prior = {}, None
+    out, prior, steps = {}, None, None
     for f in frames:
         h = f.head
         present = h.ticket - 1 + shift
         hidden = h.flags & passes.DROPPED  # Never displayed, so neither interval next to it is one frame long.
         whole = prior and not hidden and prior.ticket + 1 == h.ticket and prior.shown and h.shown > prior.shown
         if present % BLOCK >= settle:
-            b = out.setdefault(present // BLOCK, dict(gpu=[], interval=[]))
+            b = out.setdefault(present // BLOCK, dict(gpu=[], interval=[], age=[], start=[], shown=[]))
             if h.first and h.last > h.first and not h.flags & UNKNOWN:
                 b["gpu"].append((h.last - h.first) / 1e6)
             if whole:
                 b["interval"].append((h.shown - prior.shown) / 1e6)
+                b["age"].append((h.shown - h.begin) / 1e6)
+            if whole and steps:  # How much one step differs from the one before.
+                b["start"].append(abs(h.begin - prior.begin - steps[0]) / 1e6)
+                b["shown"].append(abs(h.shown - prior.shown - steps[1]) / 1e6)
+        steps = (h.begin - prior.begin, h.shown - prior.shown) if whole else None
         prior = None if hidden else h
     return out
 
@@ -94,7 +122,7 @@ def pairs(blocks, name, kind, settle=SETTLE, on=switched_on):
         sides = [blocks[x][name] for x in (b, b + 1)]
         if min(map(len, sides)) < .9 * (BLOCK - settle):
             continue
-        a, c = (getattr(statistics, kind)(s) for s in sides)
+        a, c = (sorted(s)[int(.95 * len(s))] if kind == "p95" else getattr(statistics, kind)(s) for s in sides)
         out.append((b * BLOCK, c, a) if on(b * BLOCK) else (b * BLOCK, a, c))
     return out
 
@@ -137,11 +165,11 @@ def interval(values, level=.95, draws=4000, seed=1):
     return mean, min(mean - half, means[cut]), max(mean + half, means[-1 - cut])
 
 
-def compare(frames, settle=SETTLE):
-    found = find_blocks(frames)
+def compare(frames, settle=SETTLE, pacing=False):
+    found = find_paced(frames) if pacing else find_blocks(frames)
     blocks = gather(frames, found["shift"], settle)
     out = []
-    for name, kind, title in ROWS:
+    for name, kind, title in PACING if pacing else ROWS:
         p = pairs(blocks, name, kind, settle)
         row = dict(title=title, pairs=len(p))
         if len(p) >= PAIRS:
@@ -157,18 +185,22 @@ def compare(frames, settle=SETTLE):
 
 def show(r, out=sys.stdout):
     say = lambda s: print(s, file=out)
-    say(f"Early vertex work: {r['early_on']:.0%} of the drawing passes in on blocks, {r['early_off']:.0%} in off blocks. "
-        f"{r['agree']:.1%} of {r['detailed']} detailed frames match the blocks" + (f", count shifted by {r['shift']}" if r["shift"] else "") +
-        (f", {r['unclear']} unclear" if r["unclear"] else "") + ".")
+    shifted = f", count shifted by {r['shift']}" if r["shift"] else ""
+    if "gain" in r:
+        say(f"Wait after Present: frames of the on blocks are {r['gain']:.1f} ms younger on average{shifted}.")
+    else:
+        say(f"Early vertex work: {r['early_on']:.0%} of the drawing passes in on blocks, {r['early_off']:.0%} in off blocks. "
+            f"{r['agree']:.1%} of {r['detailed']} detailed frames match the blocks" + shifted +
+            (f", {r['unclear']} unclear" if r["unclear"] else "") + ".")
     say(f"Left out {r['settle']} of {BLOCK} presents after each switch.\n")
-    say(f"{'ms a frame':24} {'off':>8} {'on':>8} {'on - off':>9}   95 % interval       pairs")
+    say(f"{'ms a frame':32} {'off':>8} {'on':>8} {'on - off':>9}   95 % interval       pairs")
     for x in r["rows"]:
         if "change" not in x:
-            say(f"{x['title']:24} too few complete pairs ({x['pairs']})")
+            say(f"{x['title']:32} too few complete pairs ({x['pairs']})")
             continue
         clear = "" if x["low"] <= 0 <= x["high"] else "  clear"
-        say(f"{x['title']:24} {x['off']:8.3f} {x['on']:8.3f} {x['change']:+9.3f}   {x['low']:+.3f} to {x['high']:+.3f}  {x['pairs']:5}{clear}")
-    say("\nNegative means that on is faster. An interval across 0 shows no difference, not that there is none.")
+        say(f"{x['title']:32} {x['off']:8.3f} {x['on']:8.3f} {x['change']:+9.3f}   {x['low']:+.3f} to {x['high']:+.3f}  {x['pairs']:5}{clear}")
+    say("\nNegative means that on is faster, younger or more even. An interval across 0 shows no difference, not that there is none.")
     say("One launch and one scene. Repeat it before you trust a small number.")
 
 
@@ -177,13 +209,14 @@ def main():
     p.add_argument("capture", type=Path)
     p.add_argument("--range", default="0:", help="where you stood still: seconds a:b after the first present, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
     p.add_argument("--settle", type=int, default=SETTLE, help=f"presents to leave out after each switch, default {SETTLE}")
+    p.add_argument("--pacing", action="store_true", help="the recording was made with --option fresh-pacing-abba")
     p.add_argument("--json", type=Path, help="also write every pair to a new file")
     a = p.parse_args()
     try:
         if not 1 <= a.settle <= BLOCK // 2:
             raise ValueError(f"Leave out 1 to {BLOCK // 2} presents.")
         capture = passes.read(a.capture)
-        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle)
+        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle, a.pacing)
         show(r)
         if a.json:
             with open(a.json, "x") as f:
