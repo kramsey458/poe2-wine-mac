@@ -31,21 +31,34 @@ import run as probe
 import session
 
 LAUNCHER = {k: v for k, v in session.LAUNCHER.items() if k.startswith("DXMT_LAB_")}
+FORCED = {}  # from --set, stronger than the settings of an arm
 NEAR, PACKED, TILES = (session.OPTIONS[n] for n in ("near-zero-reads", "packed-color", "effect-tiles"))
 THREE = {**NEAR, **PACKED, **TILES}
+# The two launches that somebody may play with, and all of it.
+SMALL, COLOR = {**NEAR, **TILES, "DXMT_LAB_TILE_LAYOUTS": "tested"}, {**NEAR, **PACKED}
+ALL = {**SMALL, **PACKED}
 CANDIDATE = ("stage-store-reuse", "stalls", "pixels", "packed-color", "effect-tiles")
 # How a part of a target is written, as WAYS in evening12.cpp.
-COPY, UPLOAD, FILTER, WHOLE, SPRITES = 1, 513, 10248, 8200, 50184
+COPY, UPLOAD, FILTER, WHOLE, SPRITES, COPIES, COVER = 1, 513, 10248, 8200, 50184, 1048577, 548872
 WAYS = {COPY: "partial copy from a texture", UPLOAD: "partial copy from a buffer", FILTER: "small filter over a part", WHOLE: "small filter over all",
-        SPRITES: "blended sprites with depth"}
+        SPRITES: "blended sprites with depth", COPIES: "four partial copies",
+        COVER: "sprites below an opaque one"}
 FLAT = (COPY, UPLOAD, FILTER, WHOLE)
+# With --set DXMT_LAB_COPY_BLOCKS=off the partial copies have to fail, and with DXMT_LAB_TILE_LAYOUTS=off the small filters. The two kinds of
+# sprites pass either way, so they only show that the rule does no harm. Their fault needs the action play or check_ready.py.
 # DXGI format, name, arm, settings, ways. "plain" keeps the viewable layout of every color target, "narrow" the default tiles.
 EDGE = [(26, "RG11B10F", "packed", PACKED, FLAT), (26, "RG11B10F", "off", {}, FLAT), (26, "RG11B10F", "both", {**PACKED, **TILES}, (SPRITES,)),
         *((code, what, arm, extra, ways) for code, what in ((10, "RGBA16F"), (87, "BGRA8"), (91, "BGRA8_SRGB"), (34, "RG16F"), (41, "R32F"))
           for arm, extra, ways in (("off", {}, FLAT), ("plain", {"DXMT_LAB_COLOR": "0"}, FLAT), ("narrow", {"DXMT_LAB_DISTRIBUTE": ""}, (FILTER, WHOLE)))),
         (10, "RGBA16F", "tiles", TILES, (SPRITES,)), (28, "RGBA8", "off", {}, FLAT), (16, "RG32F", "off", {}, FLAT),
         *((code, what, "off", {}, (COPY, UPLOAD)) for code, what in ((40, "D32F"), (55, "D16"), (45, "D24S8"), (20, "D32FS8"))),
-        (20, "D32FS8", "tiles", TILES, (SPRITES,))]
+        (20, "D32FS8", "tiles", TILES, (SPRITES,)),
+        *((code, what, arm, extra, (*ways, SPRITES, COVER)) for arm, extra in (("small", SMALL), ("color", COLOR), ("all", ALL))
+          for code, what, ways in ((26, "RG11B10F", FLAT), (10, "RGBA16F", FLAT), (87, "BGRA8", FLAT), (91, "BGRA8_SRGB", FLAT), (34, "RG16F", FLAT), (41, "R32F", FLAT),
+                                   (40, "D32F", (COPY, UPLOAD)), (55, "D16", (COPY, UPLOAD)), (20, "D32FS8", (COPY, UPLOAD))))]
+# Patch 71 does not cover several copies into one target. These fail about once in 20,000 reads, so they need many rounds.
+EDGE += [(41, "R32F", "several", {}, (COPIES,)), (40, "D32F", "several", {}, (COPIES,)), (26, "RG11B10F", "several", PACKED, (COPIES,)), (28, "RGBA8", "several", {}, (COPIES,))]
+LAYOUTS = 15  # cases of the action layouts
 SHADERS = {"vs_full": "vs", "vs_sprite": "vs", "ps_read": "ps", "ps_scene": "ps", "ps_sprite": "ps", "ps_mix": "ps", "ps_half": "ps", "ps_edge": "ps", "ps_edge4": "ps", "ps_edge2": "ps", "ps_depth": "ps", "ps_none": "ps", "ps_routes": "ps", "ps_look": "ps",
            "ps_sum": "ps", "ps_show": "ps", "cs_make": "cs", "cs_fx": "cs", "cs_edge": "cs", "cs_tally": "cs"}
 
@@ -82,7 +95,7 @@ def footprint(pid):
 
 def play(work, name, args, extra, watch=None):
     env, log, identity = dict(json.loads((work / "env.json").read_text()), **LAUNCHER), work / (name + ".log"), (work / "Prefix").stat()
-    env.update(DXMT_LAB_COLOR_LOG="1", DXMT_LAB_GROUP_LOG="1", **extra)
+    env.update(DXMT_LAB_COLOR_LOG="1", DXMT_LAB_GROUP_LOG="1", **{**extra, **FORCED})
     probe.check_prefix(work, identity, env)
     probe.require(not log.exists(), "Choose a new run name.")
     stop = threading.Event()
@@ -122,7 +135,7 @@ def candidate(work, name, more=()):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("action", choices=("setup", "play", "stray", "routes", "edge", "memory"))
+    p.add_argument("action", choices=("setup", "play", "stray", "routes", "edge", "layouts", "cuts", "memory"))
     p.add_argument("work", type=Path)
     p.add_argument("--engine", type=Path, help="setup: clean grid Wine engine")
     p.add_argument("--build", type=Path, help="setup: output folder of iterate.py build or build.py")
@@ -132,8 +145,10 @@ def main():
     p.add_argument("--early", type=int, default=160, help="play: from this frame on the queue waits for a signal that nobody has promised yet")
     p.add_argument("--cycles", type=int, default=64)
     p.add_argument("--format", type=int, action="append", help="edge: only these DXGI formats")
-    p.add_argument("--way", type=int, action="append", choices=sorted(WAYS), help="edge: only these ways to write")
+    p.add_argument("--way", type=int, action="append", choices=sorted({*WAYS, *range(LAYOUTS)}), help="edge: only these ways to write, layouts: only these cases")
     p.add_argument("--rounds", type=int, default=300, help="edge: every round makes eight writes, or two large ones")
+    p.add_argument("--seed", type=int, default=0, help="other random numbers")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="another setting for every arm, wins over the arm's own")
     p.add_argument("--raw", action="store_true", help="play: read every target back in every frame")
     p.add_argument("--arm", action="append", help="only these")
     p.add_argument("--dump", action="append", default=[], help="play: write the pictures of this frame to drive_c/evening")
@@ -143,8 +158,10 @@ def main():
     if a.action == "setup":
         return setup(work, a.engine.resolve(strict=True), a.build.resolve(strict=True), a.dxc.resolve(strict=True))
     wrong = 0
+    # Every run gets these, also the one without options.
+    FORCED.update(dict(s.split("=", 1) for s in a.set), **({"EVENING_SEED": str(a.seed)} if a.seed else {}))
     if a.action == "play":
-        arms = {"off": {}, "again": {}, "near": NEAR, "packed": PACKED, "tiles": TILES, "both": {**PACKED, **TILES}, "three": THREE,
+        arms = {"off": {}, "again": {}, "near": NEAR, "packed": PACKED, "tiles": TILES, "both": {**PACKED, **TILES}, "three": THREE, "small": SMALL, "color": COLOR, "all": ALL,
                 "cold": candidate(work, a.name + "-cold"), "warm": candidate(work, a.name + "-warm")}
         first = None
         for arm, extra in arms.items():
@@ -159,7 +176,7 @@ def main():
         print("FAIL" if wrong else f"PASS every frame has the same bits in all arms")
     elif a.action in ("stray", "routes"):
         plain = {}
-        for arm, extra in {"off": {}, "near": NEAR, "three": THREE}.items():
+        for arm, extra in {"off": {}, "near": NEAR, "three": THREE, "small": SMALL, "color": COLOR, "all": ALL}.items():
             if a.arm and arm not in a.arm and arm != "off":
                 continue
             for kind, what in {0: "inside the view", 1: "behind the view", 2: "to a null view", 4: "to the counters of copied null views"}.items() if a.action == "stray" else ((0, "to a null view"),):
@@ -171,10 +188,42 @@ def main():
                 wrong += bool(worse)
                 print(f"{arm:6} stores {what}: frames with a value that is not zero {dict(lit)}, messages {len(bad)}{'  WORSE THAN off: ' + str(worse) if worse else ''}", flush=True)
         print("FAIL reads that are zero today return something else" if wrong else "PASS nothing that is zero without the options is anything else with them")
+    elif a.action == "cuts":
+        for arm, extra in {"off": {}, "small": SMALL, "color": COLOR, "whole": {**COLOR, "DXMT_LAB_COPY_BLOCKS": "off"}}.items():
+            if a.arm and arm not in a.arm:
+                continue
+            if arm == "off":
+                play(work, f"{a.name}-spoil", ["cuts", 60, 1], extra)
+                text = (work / f"{a.name}-spoil.log").read_text(errors="replace")
+                probe.require(all(n != "0" for n in re.findall(r"^CUTS .* copies [1-9]\d* wrong (\d+)", text, re.M)), "The check misses a wrong pixel")
+            _, bad, _ = play(work, f"{a.name}-{arm}", ["cuts", a.frames, 0], extra)
+            text = (work / f"{a.name}-{arm}.log").read_text(errors="replace")
+            rows = re.findall(r"^CUTS (.*) copies (\d+) wrong (\d+)", text, re.M)
+            wrong += len(rows) != 12 or any(int(n) for _, _, n in rows)
+            print(f"{arm:6} {sum(int(n) for _, n, _ in rows)} copies, wrong {({k: int(n) for k, _, n in rows if int(n)})}, {re.search(r'CUTS ways (.*)', text)[1]}, messages {len(bad)}", flush=True)
+            print("".join(f"   {s}\n" for s in re.findall(r"^C .*", text, re.M)[:4] + bad[:2]), end="", flush=True)
+        print("FAIL a copy differs from the result of the CPU" if wrong else "PASS every copy has the bits that the CPU expects")
+    elif a.action == "layouts":
+        for case in range(LAYOUTS):
+            if a.way and case not in a.way:
+                continue
+            first = None
+            for arm, extra in {"off": {}, "tiles": TILES, "small": SMALL, "all": ALL}.items():
+                _, bad, seen = play(work, f"{a.name}-{case}-{arm}", ["layouts", a.frames, case], extra)
+                text = (work / f"{a.name}-{case}-{arm}.log").read_text(errors="replace")
+                early, bits, some, what = re.search(r"^LAYOUT \d+ frames \d+ wrong (\d+) hash (\w+) expect (\d+) (.*)", text, re.M).groups()
+                small, refused = (sum(map(int, re.findall(rf"{k} (\d+)", text))) for k in ("LABEFFECTS", "LABLARGER"))
+                want = int(some) * a.frames if arm == "small" else 0
+                first = first or bits
+                ok = not int(early) and bits == first and small == want and not bad
+                wrong += not ok
+                print(f"{what:42} {arm:5} small tiles {small}, expected {want}, refused {refused}, depth read too early {early}, "
+                      f"{'same pixels' if bits == first else 'OTHER PIXELS'}, messages {len(bad)}{'' if ok else '  FAIL'}", flush=True)
+        print("FAIL" if wrong else "PASS only passes that cannot change depth or stencil get small tiles")
     elif a.action == "edge":
         # One of 100 to 1000 writes is read too early. Run an arm three times before you call it clean.
         for code, what, arm, extra, ways in EDGE:
-            if a.format and code not in a.format or a.arm and arm not in a.arm:
+            if a.format and code not in a.format or a.arm and arm not in a.arm or arm == "several" and not a.arm:
                 continue
             for way in ways:
                 if a.way and way not in a.way:

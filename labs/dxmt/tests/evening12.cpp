@@ -16,6 +16,10 @@
 //   such stores. KIND 4 counts through null views that came by copies instead, which has to do nothing. At the same time
 //   a pixel shader reads null views and records behind live views. All of that has to be zero.
 // routes FRAMES  the same stores next to null and empty views that came into the heap in different ways.
+// layouts FRAMES CASE  passes of blended layers whose depth and stencil may or may not change, see "shapes". Prints how many of them may
+//   get small tiles. The next pass reads the depth, and it is read again later.
+// cuts COUNT SPOIL  copies between mips, slices, planes, 3D textures and buffers. The CPU makes the expected result. With SPOIL 1 it expects one wrong bit in
+//   every copy, so all of them have to fail.
 // edge FRAMES WAYS [FORMAT]  one pass writes a target and the next pass reads it. The target is read again when the GPU has
 //   been done with it for long. Both reads have to agree. FORMAT is the DXGI number of a color or depth format, 26 is the
 //   packed one. The printed "same" counts writes that changed nothing, so it has to be 0 unless the depth is not written.
@@ -34,6 +38,7 @@
 //          32768 the shape of a real one: 128 instances, stencil and, for packed targets, two of them
 //          65536 the depth is tested but not written   131072 one draw instead of four
 //         262144 no depth at all                       524288 the last draw is opaque
+//        1048576 three more copies into the same target before anybody reads it
 // memory CYCLES EARLY  makes, uses and releases the same areas again and again and prints the memory of the device.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -68,6 +73,8 @@ constexpr auto RT = D3D12_RESOURCE_STATE_RENDER_TARGET, SRC = D3D12_RESOURCE_STA
                UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMMON = D3D12_RESOURCE_STATE_COMMON;
 constexpr auto READ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
+// EVENING_SEED=N gives other numbers everywhere.
+static const UINT64 salt = [] { const char *v = std::getenv("EVENING_SEED"); return v ? std::strtoull(v, nullptr, 10) * 0xd1342543de82ef95ull : 0; }();
 struct Random {
   UINT64 s;
   UINT operator()() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return UINT(s * 0x2545f4914f6cdd1dull >> 32); }
@@ -110,7 +117,7 @@ struct Game {
   ComPtr<ID3D12CommandQueue> queue, side;
   ComPtr<ID3D12Fence> fence, gate;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, tally, edgeFx, edgeCrowd, edgeLast;
+  ComPtr<ID3D12PipelineState> read, scene, sprite, nothing, routes, mixer, halver, edge, sum, show, look, edgeOne, edgeDepth, make, fx, tally, edgeFx, edgeCrowd, edgeLast, edge2;
   ComPtr<ID3D12DescriptorHeap> views, staging, rtvs, dsvs;
   ComPtr<ID3D12CommandAllocator> alloc[Slots][3];
   ComPtr<ID3D12GraphicsCommandList> list[2], async;
@@ -139,7 +146,7 @@ struct Game {
     std::fclose(f);
     return v;
   }
-  ComPtr<ID3D12PipelineState> draws(const char *vs, const char *ps, std::initializer_list<DXGI_FORMAT> to, bool blend = false, UINT samples = 1, bool depth = false, DXGI_FORMAT z = Z, bool writes = false) {
+  ComPtr<ID3D12PipelineState> draws(const char *vs, const char *ps, std::initializer_list<DXGI_FORMAT> to, bool blend = false, UINT samples = 1, bool depth = false, DXGI_FORMAT z = Z, bool writes = false, int stencil = 0) {
     const auto v = load(vs), p = load(ps);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC g{};
     g.pRootSignature = root.Get();
@@ -161,6 +168,12 @@ struct Game {
       g.DepthStencilState.DepthEnable = TRUE;
       g.DepthStencilState.DepthFunc = writes ? D3D12_COMPARISON_FUNC_ALWAYS : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
       g.DepthStencilState.DepthWriteMask = writes ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    }
+    if (stencil) { // 1 tests only, 2 counts up, 3 the same behind a mask of 0
+      const D3D12_DEPTH_STENCILOP_DESC face{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, stencil > 1 ? D3D12_STENCIL_OP_INCR : D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+      g.DepthStencilState.StencilEnable = TRUE;
+      g.DepthStencilState.StencilReadMask = 255; g.DepthStencilState.StencilWriteMask = stencil == 3 ? 0 : 255;
+      g.DepthStencilState.FrontFace = g.DepthStencilState.BackFace = face;
     }
     ComPtr<ID3D12PipelineState> o;
     OK(d->CreateGraphicsPipelineState(&g, IID_PPV_ARGS(&o)));
@@ -216,6 +229,7 @@ struct Game {
     edgeCrowd = two ? draws("vs_full", "ps_edge2", {P, P}, true, 1, true, deepFormat, writes)
                     : draws("vs_full", "ps_edge4", {ed ? P : ef}, true, 1, true, flavor & NoTest ? N : deepFormat, writes);
     if (flavor & Opaque) edgeLast = draws("vs_full", "ps_edge4", {ed ? P : ef}, false, 1, !(flavor & NoTest), deepFormat, writes);
+    edge2 = draws("vs_full", "ps_edge4", {P});
     make = computes("cs_make"); fx = computes("cs_fx"); tally = computes("cs_tally"); edgeFx = computes("cs_edge");
     auto heap = [&](D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n, bool visible) {
       D3D12_DESCRIPTOR_HEAP_DESC h{t, n, visible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -525,7 +539,7 @@ struct Game {
     const UINT f = UINT(serial), slot = f % Slots;
     collect(slot);
     Area &a = *area;
-    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull};
+    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull ^ salt};
     for (auto &x : alloc[slot]) OK(x->Reset());
     at = slot * Part + rnd(9);
     rtvAt = slot * 64;
@@ -647,7 +661,7 @@ struct Game {
       c->DrawInstanced(6, 10 + rnd(40), 0, 0);
     }
     { // Reads that must give zero, with views that are all null and with short live views.
-      Random other{(UINT64(f) + 7) * 0x2545f4914f6cdd1dull};
+      Random other{(UINT64(f) + 7) * 0x2545f4914f6cdd1dull ^ salt};
       const UINT nulls = at;
       at += 14;
       for (UINT i = 0; i < 5; ++i) {
@@ -857,7 +871,7 @@ struct Game {
     return table;
   }
   // ---- A write to a packed target and a read right behind it ----
-  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Through = 512, Large = 1024, Inside = 2048, Compute = 4096, Small = 8192, Crowd = 16384, Shape = 32768, NoDepth = 65536, Single = 131072, NoTest = 262144, Opaque = 524288, Pairs = 8 };
+  enum { FromPacked = 1, FromPlain = 2, FromWords = 4, Draws = 8, Whole = 16, Aligned = 32, Beside = 64, Strict = 128, Odd = 256, Through = 512, Large = 1024, Inside = 2048, Compute = 4096, Small = 8192, Crowd = 16384, Shape = 32768, NoDepth = 65536, Single = 131072, NoTest = 262144, Opaque = 524288, Again = 1048576, Pairs = 8 };
   UINT flavor = 0;
   UINT EW = 640, EH = 360;
   DXGI_FORMAT er = P, ef = P, ed = N; // resource, view and depth format
@@ -1002,7 +1016,7 @@ struct Game {
       proof[slot] = buffer(D3D12_HEAP_TYPE_READBACK, each * 2 * count);
     }
     if (done[slot]) waitFor(done[slot]);
-    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull};
+    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull ^ salt};
     at = slot * Part; rtvAt = slot * 64;
     // Everything of the last round is done for long. Read its targets again.
     OK(alloc[slot][0]->Reset());
@@ -1084,6 +1098,12 @@ struct Game {
             b.Transition = {x.carry.Get(), 0, SRC, COMMON};
             c->ResourceBarrier(1, &b);
           } else if (ways & Whole) c->CopyResource(x.into.r.Get(), s.r.Get()); else c->CopyTextureRegion(&into, l2, t2, 0, &from, &box);
+          for (UINT n = 0; ways & Again && n < 3; ++n) {
+            const UINT w2 = 40 + rnd(EW - 40), h2 = 40 + rnd(EH - 40), l3 = rnd(EW - w2 + 1), t3 = rnd(EH - h2 + 1), l4 = rnd(EW - w2 + 1), t4 = rnd(EH - h2 + 1);
+            const D3D12_BOX next{l3, t3, 0, l3 + w2, t3 + h2, 1};
+            c->CopyTextureRegion(&into, l4, t4, 0, &from, &next);
+            x.box = {l4, t4, 0, l4 + w2, t4 + h2, 1};
+          }
         }
       }
       if (ways & Strict) {
@@ -1113,7 +1133,7 @@ struct Game {
     Area &a = *area;
     for (auto &x : alloc[slot]) OK(x->Reset());
     at = slot * Part; rtvAt = slot * 64;
-    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull};
+    Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull ^ salt};
     OK(async->Reset(alloc[slot][2].Get(), nullptr));
     c = async.Get();
     prepare(true);
@@ -1240,6 +1260,220 @@ struct Game {
     OK(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m));
     return m.CurrentUsage / 1048576.0;
   }
+
+  // ---- Passes that may or may not change depth ----
+  // Every case draws blended layers over two targets with depth and stencil. The small tiles of patch 68 are fine only where
+  // nothing can change depth or stencil. Afterwards the next pass reads the depth, and it is read again later.
+  static constexpr const char *shapes[] = {"only tests", "writes last", "writes first", "tests stencil", "writes stencil in between", "stencil behind a mask of 0",
+    "a copy in between, then writes", "the next list writes", "cleared right before", "an indirect draw writes", "targets set again, then writes", "targets set again after a write",
+    "a writing pipeline without a draw", "writes only stencil, last", "cleared, with a barrier behind"};
+  // Whether a pass of the frame may get small tiles. An indirect draw excludes them in any case, and setting the same targets
+  // again does not end a pass.
+  static constexpr UINT expect[] = {1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 1};
+  void layouts(UINT count, UINT which) {
+    const auto D = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    Tex z = texture(EW, EH, er, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), a = texture(EW, EH, P, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), b = texture(EW, EH, P, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+        soon = texture(EW, EH, U1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), later = texture(EW, EH, U1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), spare = texture(EW, EH, P, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    const auto pso = [&](bool writes, int stencil) { return draws("vs_full", "ps_edge2", {P, P}, true, 1, true, ed, writes, stencil); };
+    const auto tests = pso(false, 0), changes = pso(true, 0), looks = pso(false, 1), counts = pso(false, 2), masked = pso(false, 3);
+    D3D12_INDIRECT_ARGUMENT_DESC arg{};
+    arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    const D3D12_COMMAND_SIGNATURE_DESC sd{sizeof(D3D12_DRAW_ARGUMENTS), 1, &arg, 0};
+    ComPtr<ID3D12CommandSignature> sig;
+    OK(d->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&sig)));
+    const D3D12_DRAW_ARGUMENTS one3{3, 1, 0, 0};
+    std::memcpy(ringPtr, &one3, sizeof(one3));
+    const UINT64 each = UINT64(pitch(EW, 4)) * EH;
+    Buf back2 = buffer(D3D12_HEAP_TYPE_READBACK, each * 4);
+    UINT64 hash = 0;
+    UINT wrong = 0;
+    for (UINT f = 0; f < count; ++f) {
+      Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull ^ salt};
+      OK(alloc[0][0]->Reset()); OK(alloc[0][1]->Reset());
+      open(0, 0);
+      at = 0; rtvAt = 0;
+      const D3D12_CPU_DESCRIPTOR_HANDLE h{dsvs->GetCPUDescriptorHandleForHeapStart().ptr};
+      if (f % 8 == 0) { fill(z, rnd()); fullscreen(edge2.Get(), a, rnd()); fullscreen(edge2.Get(), b, rnd()); }
+      D3D12_DEPTH_STENCIL_VIEW_DESC v{ed, D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_FLAG_NONE, {}};
+      d->CreateDepthStencilView(z.r.Get(), &v, h);
+      to(z, D);
+      const auto draw = [&](const ComPtr<ID3D12PipelineState> &p, UINT n = 1, bool indirect = false) {
+        c->SetPipelineState(p.Get());
+        for (UINT i = 0; i < n; ++i) {
+          const UINT w = 40 + rnd(EW - 40), hh = 40 + rnd(EH - 40), x = rnd(EW - w + 1), y = rnd(EH - hh + 1);
+          const D3D12_RECT s{LONG(x), LONG(y), LONG(x + w), LONG(y + hh)};
+          const float depth = (1 + rnd(65000)) / 65535.f;
+          const D3D12_VIEWPORT all{0, 0, float(EW), float(EH), depth, depth};
+          c->RSSetScissorRects(1, &s); c->RSSetViewports(1, &all);
+          constants(rnd(), 0, EW, EH);
+          if (indirect) c->ExecuteIndirect(sig.Get(), 1, ring.Get(), 0, nullptr, 0); else c->DrawInstanced(3, 1, 0, 0);
+        }
+      };
+      const auto pass = [&](const ComPtr<ID3D12PipelineState> &p) { begin(p.Get(), {&a, &b}, &h); };
+      if (which == 8) { to(a, RT); to(b, RT); }
+      if (which == 14) { to(a, READ); to(b, READ); }
+      if (which == 8 || which == 14) c->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, .5f, 3, 0, nullptr);
+      pass(tests);
+      if (which == 2) { draw(changes); draw(tests, 4); }
+      else if (which == 3) draw(looks, 5);
+      else if (which == 5) draw(masked, 5);
+      else if (which == 11) { draw(tests, 2); draw(changes); pass(tests); draw(tests, 4); }
+      else draw(tests, 4);
+      if (which == 1) draw(changes);
+      if (which == 4) { draw(counts); draw(tests, 2); }
+      if (which == 13) draw(counts);
+      if (which == 9) draw(changes, 1, true);
+      if (which == 12) c->SetPipelineState(changes.Get());
+      if (which == 6) { to(a, SRC); to(spare, DST); c->CopyResource(spare.r.Get(), a.r.Get()); }
+      ID3D12CommandList *ours[] = {list[0].Get(), list[1].Get()};
+      if (which == 7) { OK(c->Close()); open(0, 1); }
+      if (which == 6 || which == 7 || which == 10) { pass(changes); draw(changes, 3); draw(tests); }
+      fullscreen(look.Get(), soon, 0, &z);
+      toBuffer(soon, back2.Get(), 0, 4);
+      OK(c->Close());
+      queue->ExecuteCommandLists(which == 7 ? 2 : 1, ours);
+      OK(queue->Signal(fence.Get(), ++serial));
+      waitFor(serial);
+      OK(alloc[0][0]->Reset());
+      open(0, 0);
+      fullscreen(look.Get(), later, 0, &z);
+      toBuffer(later, back2.Get(), each, 4); toBuffer(a, back2.Get(), each * 2, 4); toBuffer(b, back2.Get(), each * 3, 4);
+      OK(c->Close());
+      queue->ExecuteCommandLists(1, ours);
+      OK(queue->Signal(fence.Get(), ++serial));
+      waitFor(serial);
+      const BYTE *p;
+      OK(back2->Map(0, nullptr, (void **)&p));
+      wrong += std::memcmp(p, p + each, each) != 0;
+      hash = mix(hash, p + each, each * 3);
+      back2->Unmap(0, nullptr);
+    }
+    std::printf("LAYOUT %u frames %u wrong %u hash %016llx expect %u %s\n", which, count, wrong, (unsigned long long)hash, expect[which], shapes[which]);
+    std::fflush(stdout);
+  }
+
+  // ---- Copies against a result that the CPU makes ----
+  struct Kind { DXGI_FORMAT resource, words; UINT bytes, plane; D3D12_RESOURCE_FLAGS flags; const char *name; };
+  void cuts(UINT count, bool spoil) {
+    const auto C = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    const Kind kinds[] = {{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 0, C, "RGBA16F"}, {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, 4, 0, C, "BGRA8"},
+      {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, 4, 0, C, "RG16F"}, {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, 4, 0, C, "R32F"}, {P, P, 4, 0, C, "RG11B10F"},
+      {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0, C, "RGBA8"}, {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, 4, 0, D, "D32F"},
+      {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, 2, 0, D, "D16"}, {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS, 4, 0, D, "D32FS8 depth"},
+      {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R8_TYPELESS, 1, 1, D, "D32FS8 stencil"}, {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM, 8, 0, D3D12_RESOURCE_FLAG_NONE, "BC1"},
+      {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 0, C, "RGBA16F 3D"}};
+    constexpr UINT Kinds = sizeof(kinds) / sizeof(*kinds);
+    UINT64 copies[Kinds]{}, bad[Kinds]{}, across = 0, within = 0, buffers = 0;
+    for (UINT f = 0; f < count; ++f) {
+      Random rnd{(UINT64(f) + 1) * 0x9e3779b97f4a7c15ull ^ salt};
+      const UINT k = rnd(Kinds);
+      const Kind &K = kinds[k];
+      const UINT cell = k == 10 ? 4 : 1;
+      const bool volume = k == 11;
+      struct Part { Tex t; UINT levels, slices; } part[2];
+      for (Part &x : part) {
+        const UINT w = cell * 4 * (1 + rnd(120)) + (cell == 1 ? rnd(4) : 0), h = cell * 4 * (1 + rnd(80)) + (cell == 1 ? rnd(4) : 0);
+        x.levels = 1;
+        while (x.levels < 5 && std::max(w, h) >> x.levels && rnd(3)) ++x.levels;
+        if (cell > 1) x.levels = 1;
+        x.slices = volume ? 2 + rnd(7) : rnd(3) ? 1 : 2 + rnd(3);
+        auto r = describe(w, h, K.resource, K.flags);
+        r.MipLevels = UINT16(x.levels); r.DepthOrArraySize = UINT16(x.slices);
+        if (volume) r.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        x.t = Tex{nullptr, K.resource, w, h, COMMON};
+        const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, {}, {}, 1, 1};
+        OK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &r, COMMON, nullptr, IID_PPV_ARGS(&x.t.r)));
+      }
+      const bool own = !volume && rnd(3) == 0; // from another subresource of the same texture
+      struct Sub { Part *x; UINT level, slice, w, h; std::vector<BYTE> data; UINT row; UINT64 at; };
+      const auto sub = [&](Part &x) {
+        Sub o{&x, rnd(x.levels), 0, 0, 0, {}, 0, 0};
+        o.w = std::max(x.t.w >> o.level, 1u); o.h = std::max(x.t.h >> o.level, 1u);
+        o.slice = rnd(volume ? std::max(x.slices >> o.level, 1u) : x.slices);
+        o.row = pitch((o.w + cell - 1) / cell, K.bytes);
+        o.data.resize(size_t(o.row) * ((o.h + cell - 1) / cell));
+        for (size_t i = 0; i + 4 <= o.data.size(); i += 4) { // no NaN in any of the formats
+          const UINT v = rnd() & (k == 9 || k == 10 || k == 7 || k == 1 || k == 5 ? ~0u : k == 4 ? 0x7fdffbffu : k == 3 || k == 6 || k == 8 ? 0x3f7fffffu : 0x7bff7bffu);
+          std::memcpy(&o.data[i], &v, 4);
+        }
+        return o;
+      };
+      Sub from = sub(part[0]), into = sub(own ? part[0] : part[1]);
+      if (own && from.level == into.level && from.slice == into.slice) continue;
+      const UINT64 half = align(from.data.size()) , total = half + align(into.data.size());
+      Buf up = buffer(D3D12_HEAP_TYPE_UPLOAD, total * 2), down = buffer(D3D12_HEAP_TYPE_READBACK, total);
+      from.at = 0; into.at = half;
+      std::vector<BYTE> loose(from.data.size() + 4); // what copies from a buffer read
+      for (size_t i = 0; i < from.data.size(); ++i) loose[i] = from.data[(i + 4 * 1023) % from.data.size()];
+      BYTE *p;
+      OK(up->Map(0, nullptr, (void **)&p));
+      std::memcpy(p, from.data.data(), from.data.size()); std::memcpy(p + half, into.data.data(), into.data.size()); std::memcpy(p + total, loose.data(), from.data.size());
+      up->Unmap(0, nullptr);
+      const auto index = [&](const Sub &o) { return o.level + (volume ? 0 : o.slice) * o.x->levels + K.plane * o.x->levels * o.x->slices; };
+      const auto place = [&](const Sub &o) { auto l = whole(o.x->t.r.Get()); l.SubresourceIndex = index(o); return l; };
+      const auto footprint = [&](ID3D12Resource *r, UINT64 at2, UINT w, UINT h, UINT row) {
+        D3D12_TEXTURE_COPY_LOCATION l{};
+        l.pResource = r; l.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        l.PlacedFootprint = {at2, {K.words, (w + cell - 1) / cell * cell, (h + cell - 1) / cell * cell, 1, row}};
+        return l;
+      };
+      const auto state = [&](const Sub &o, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER x{};
+        x.Transition = {o.x->t.r.Get(), index(o), a, b};
+        c->ResourceBarrier(1, &x);
+      };
+      OK(alloc[0][0]->Reset());
+      open(0, 0);
+      for (Sub *o : {&from, &into}) {
+        state(*o, COMMON, DST);
+        const auto a = footprint(up.Get(), o->at, o->w, o->h, o->row), b = place(*o);
+        c->CopyTextureRegion(&b, 0, 0, volume ? o->slice : 0, &a, nullptr);
+      }
+      state(from, DST, SRC);
+      const UINT number = 1 + rnd(4);
+      for (UINT n = 0; n < number; ++n) {
+        const bool raw = rnd(2);
+        const auto cells = [&](UINT v) { return (v + cell - 1) / cell; };
+        const UINT w = 1 + rnd(std::min(cells(from.w), cells(into.w))), h = 1 + rnd(std::min(cells(from.h), cells(into.h)));
+        UINT x = rnd(cells(into.w) - w + 1), y = rnd(cells(into.h) - h + 1);
+        if (rnd(4) == 0) x &= ~15u;
+        if (rnd(4) == 0) y &= ~15u;
+        if (rnd(4) == 0) x = cells(into.w) - w;
+        if (rnd(4) == 0) y = cells(into.h) - h;
+        const UINT l = rnd(cells(from.w) - w + 1), t = rnd(cells(from.h) - h + 1);
+        const D3D12_BOX box{l * cell, t * cell, volume && !raw ? from.slice : 0, (l + w) * cell, (t + h) * cell, (volume && !raw ? from.slice : 0) + 1};
+        const auto b = place(into);
+        const auto a = raw ? footprint(up.Get(), total, from.w, from.h, from.row) : place(from);
+        c->CopyTextureRegion(&b, x * cell, y * cell, volume ? into.slice : 0, &a, &box);
+        const std::vector<BYTE> &src = raw ? loose : from.data;
+        for (UINT i = 0; i < h; ++i) std::memcpy(&into.data[size_t(y + i) * into.row + x * K.bytes], &src[size_t(t + i) * from.row + l * K.bytes], w * K.bytes);
+        if (spoil) into.data[size_t(y) * into.row + x * K.bytes] ^= 1;
+        ++copies[k]; (raw ? buffers : own ? within : across)++;
+      }
+      state(into, DST, SRC);
+      for (Sub *o : {&from, &into}) {
+        const auto a = footprint(down.Get(), o->at, o->w, o->h, o->row), b = place(*o);
+        const D3D12_BOX box{0, 0, o->slice, std::max(o->w, cell), std::max(o->h, cell), o->slice + 1};
+        c->CopyTextureRegion(&a, 0, 0, 0, &b, volume ? &box : nullptr);
+      }
+      OK(c->Close());
+      ID3D12CommandList *ours[] = {c};
+      queue->ExecuteCommandLists(1, ours);
+      OK(queue->Signal(fence.Get(), ++serial));
+      waitFor(serial);
+      const BYTE *q;
+      OK(down->Map(0, nullptr, (void **)&q));
+      bool wrong = false;
+      for (Sub *o : {&from, &into}) for (UINT i = 0; i < (o->h + cell - 1) / cell; ++i)
+        wrong |= std::memcmp(q + o->at + UINT64(i) * o->row, &o->data[size_t(i) * o->row], size_t((o->w + cell - 1) / cell) * K.bytes) != 0;
+      down->Unmap(0, nullptr);
+      if (wrong && ++bad[k] <= 3) std::printf("C %u %s %ux%u level %u slice %u, %u copies, %s\n", f, K.name, into.w, into.h, into.level, into.slice, number, own ? "same texture" : "two textures");
+    }
+    for (UINT k = 0; k < Kinds; ++k) std::printf("CUTS %s copies %llu wrong %llu\n", kinds[k].name, (unsigned long long)copies[k], (unsigned long long)bad[k]);
+    std::printf("CUTS ways between textures %llu within one %llu from buffers %llu\n", (unsigned long long)across, (unsigned long long)within, (unsigned long long)buffers);
+    std::fflush(stdout);
+  }
+  static UINT64 align(UINT64 v) { return (v + 511) & ~511ull; }
 };
 
 int main(int argc, char **argv) {
@@ -1259,6 +1493,7 @@ int main(int argc, char **argv) {
   if (!window) fail("window");
   {
     Game g;
+    if (mode == "layouts") g.format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
     if (mode == "edge") {
       if (argc > 4) g.format(UINT(std::atoi(argv[4])));
       g.flavor = early;
@@ -1277,6 +1512,11 @@ int main(int argc, char **argv) {
       std::printf("EDGE format %u ways %u pairs %llu wrong blocks %llu same %llu pixels %llu old %llu\n", UINT(g.ed ? g.ed : g.ef), early, (unsigned long long)g.checked, (unsigned long long)g.blocks,
                   (unsigned long long)g.same, (unsigned long long)g.wrongPixels, (unsigned long long)g.oldPixels);
       for (auto &x : g.done) x = 0;
+    } else if (mode == "layouts") {
+      if (early >= sizeof(Game::shapes) / sizeof(*Game::shapes)) fail("case");
+      g.layouts(count, early);
+    } else if (mode == "cuts") {
+      g.cuts(count, early);
     } else if (mode == "stray" || mode == "routes") {
       g.byWay = mode == "routes";
       g.change(640, 360);
