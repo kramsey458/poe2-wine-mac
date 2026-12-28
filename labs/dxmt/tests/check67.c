@@ -8,7 +8,7 @@
 
 enum { FRAMES = 6000 };
 static const double DIRECT = 1400, FLUSH = 1800, PIPE = 1.45;
-struct result { uint32_t frames, quick, slow, ruled, late, episodes; double sd, age, worst, hold; };
+struct result { uint32_t frames, quick, slow, ruled, late, tail, episodes; double sd, age, worst, hold; };
 
 static uint32_t seed;
 static double unit(void) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.; }
@@ -43,11 +43,15 @@ static struct result display(const char *rules, bool ramps, uint32_t start) {
     const bool ramp = ramps && phase > 3e6 && phase < 5e6;
     if (ramp != inside) { inside = ramp; grid = ramp; change = now + 60000; }
     if (ramp && now >= change) { grid = !grid; change = now + (grid ? 40000 + 120000 * unit() : 15000 + 30000 * unit()); }
-    for (; ask <= FRAMES && request[ask] <= now; ++ask) rule[ask] = used ? even_rule(&e) : 0;
+    for (; ask <= FRAMES && request[ask] <= now; ++ask) rule[ask] = used ? even_rule(&e, (uint64_t)ask, request[ask]) : 0;
     for (; done <= FRAMES && end[done] <= now; ++done)
-      if (rule[done] >= '0' && rule[done] <= '8') {
+      if (rule[done] && rule[done] != 'o' && rule[done] != 'm') {
         target[done] = even_target(&e, rule[done], (uint64_t)done, end[done]);
         r.hold = fmax(r.hold, target[done] - end[done]);
+        assert(target[done] >= target[done - 1] && target[done] >= end[done]);
+        r.tail += rule[done] == '-';
+      } else if (rule[done] == 0) {
+        for (int i = done - 1; i > 0 && i > done - 8; --i) assert(target[i] <= end[done]); // An ordinary picture never overtakes a held one.
       }
     const bool refresh = (uint64_t)(now / EVEN_GRID) != slot;
     slot = (uint64_t)(now / EVEN_GRID);
@@ -63,7 +67,7 @@ static struct result display(const char *rules, bool ramps, uint32_t start) {
     shown[next] = at;
     if (rule[next]) ++r.ruled;
     if (rule[next] && !ramps_near(ramps, request[next])) ++r.late;
-    if (even_seen(&e, (uint64_t)next, request[next], end[next], at)) assert(!e.open && !even_rule(&e));
+    if (even_seen(&e, (uint64_t)next, request[next], end[next], at)) assert(!e.open);
     last = at;
     ++next;
   }
@@ -96,7 +100,7 @@ static void values(void) {
   struct even e;
   static const char *const bad[] = {NULL, "", "x", "o1", "t", "8 ", "!", "8!", "o80o80o80o80o80o80o80o80o80o80o80"};
   for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) assert(!even_init(&e, bad[i]));
-  assert(even_init(&e, "o80o80o80o80o80o80o80o80o80o80mm") && !e.window && !e.open && !even_rule(&e));
+  assert(even_init(&e, "o80o80o80o80o80o80o80o80o80o80mm") && !e.window && !e.open && !even_rule(&e, 1, 1e6));
   assert(even_init(&e, "!8") && e.window && !strcmp(e.rules, "8"));
 }
 
@@ -106,45 +110,60 @@ static void detector(void) {
   assert(even_init(&e, "8m"));
   uint64_t n = 1;
   double t = 1e6;
+  #define RULE even_rule(&e, n, t)
+  #define DONE (e.known = e.asked, e.due = 0) // The held pictures are out.
   #define SHOW(step, lag) (t += (step), even_seen(&e, n, t - (lag) - 12000, t - (lag), t), ++n)
   for (int i = 0; i < 40; ++i) SHOW(10400, 1400);
-  SHOW(EVEN_GRID, 9000); SHOW(EVEN_GRID, 9000); // Two proofs are not enough.
-  assert(!e.open && e.proofs == 2);
-  for (int i = 0; i < 6; ++i) SHOW(10400, 1400);
-  SHOW(EVEN_GRID, 9000);                       // Nor are three if one is far away.
-  SHOW(EVEN_GRID, 9000);
-  assert(!e.open && e.proofs == 2);
+  for (int i = 0; i < 3; ++i) SHOW(EVEN_GRID, 9000); // Three proofs are not enough.
+  assert(!e.open && e.proofs == 3);
+  for (int i = 0; i < 12; ++i) SHOW(10400, 1400);
+  SHOW(EVEN_GRID, 9000);                       // Nor are four if one is far away.
+  assert(!e.open && e.proofs == 1);
+  for (int i = 0; i < 3; ++i) SHOW(10400, 1400);
+  SHOW(EVEN_GRID, 9000); SHOW(EVEN_GRID, 9000); // A few direct pictures between them do not matter.
+  assert(!e.open && e.proofs == 3);
   SHOW(2 * EVEN_GRID, 16000);
-  assert(e.open && e.episodes == 1 && even_rule(&e) == '8' && e.waits);
+  assert(e.open && e.episodes == 1 && RULE == '8' && e.waits);
   SHOW(1800, 9000);
-  assert(even_rule(&e) == '8' && !e.waits);    // The changes inside a ramp do not end it.
+  assert(RULE == '8' && !e.waits);    // The changes inside a ramp do not end it.
   for (int i = 0; i < 11; ++i) SHOW(10400, 1400);
-  assert(even_rule(&e) == '8');
+  assert(RULE == '8');
   assert(!even_seen(&e, n, t, 0, 0) && e.last == n - 1); // Never shown.
   SHOW(10400, 1400);
-  assert(!even_rule(&e) && e.open);            // Over after 0.12 s, but the same episode if it comes back.
+  DONE;
+  assert(!RULE && e.open);            // Over after 0.12 s, but the same episode if it comes back.
+  e.asked = n;                                 // An earlier picture may still be held: keep the order, no more.
+  assert(RULE == '-' && even_target(&e, '-', n + 1, t) == t && RULE == '-');
+  e.known = n;
+  e.due = t + 5000;
+  assert(RULE == '-' && even_target(&e, '-', n + 1, t) == t + 5000 && e.asked == n);
+  e.due = t;
+  assert(!RULE);
   SHOW(EVEN_GRID, 9000);
-  assert(even_rule(&e) == '8' && e.episodes == 1);
+  assert(RULE == '8' && e.episodes == 1);
   for (int i = 0; i < 100; ++i) SHOW(10400, 1400);
-  assert(!e.open && !even_rule(&e) && e.kept.frames == 15); // The quiet end is not counted.
-  SHOW(EVEN_GRID, 1400); SHOW(EVEN_GRID, 1400); SHOW(EVEN_GRID, 1400);
+  DONE;
+  assert(!e.open && !RULE && e.kept.frames == 15); // The quiet end is not counted.
+  for (int i = 0; i < 5; ++i) SHOW(EVEN_GRID, 1400);
   assert(!e.open);                             // On the grid, but not late.
-  SHOW(EVEN_GRID + 60, 9000); SHOW(EVEN_GRID + 60, 9000); SHOW(7 * EVEN_GRID, 9000);
+  for (int i = 0; i < 5; ++i) SHOW(EVEN_GRID + 60, 9000);
+  for (int i = 0; i < 5; ++i) SHOW(7 * EVEN_GRID, 9000);
   assert(!e.open);                             // Late, but not on the grid, or a load.
   for (int i = 0; i < 4; ++i) { ++n; SHOW(EVEN_GRID, 9000); }
   assert(!e.open);                             // Steps between frames that do not follow each other.
   for (int i = 0; i < 64; ++i) SHOW(10400, 1400);
-  for (int i = 0; i < 3; ++i) SHOW(EVEN_GRID, 9000);
-  assert(e.open && e.episodes == 2 && even_rule(&e) == 'm');
+  for (int i = 0; i < 4; ++i) SHOW(EVEN_GRID, 9000);
+  assert(e.open && e.episodes == 2 && RULE == 'm');
+  e.asked = n + 5;
   even_reset(&e);                              // A new layer.
-  assert(!even_rule(&e) && e.episodes == 2);
+  assert(!RULE && e.episodes == 2);
   for (int i = 0; i < 300; ++i) {              // A window is composited all the time, on and off the grid.
     SHOW(i % 7 < 5 ? EVEN_GRID : 9700, 9000);
     assert(!e.open);
   }
   e.window = true;                             // Unless a test asks for it.
   for (int i = 0; i < 4; ++i) SHOW(EVEN_GRID, 9000);
-  assert(even_rule(&e) == '8' && e.episodes == 3);
+  assert(RULE == '8' && e.episodes == 3);
 }
 
 static void target(void) {
@@ -170,7 +189,8 @@ static void target(void) {
     assert(now - was >= EVEN_SPACE - 1 && now >= end);
     was = now;
   } while (e.held && ++frames < 20);
-  assert(frames >= 1 && frames <= 4 && even_rule(&e) == 0);
+  e.asked = e.known;
+  assert(frames >= 1 && frames <= 4 && even_rule(&e, 400, was + 1) == 0);
 }
 
 int main(void) {
@@ -181,12 +201,13 @@ int main(void) {
   for (uint32_t s = 1; s <= 8; ++s) {
     const struct result plain = display(NULL, false, s), clean = display("8", false, s);
     // The clean state: not one frame takes the rule, and every number is the same.
-    assert(!clean.ruled && !clean.episodes && !clean.hold && clean.sd == plain.sd && clean.age == plain.age && clean.worst == plain.worst);
+    assert(!clean.ruled && !clean.episodes && !clean.hold && !clean.tail && clean.sd == plain.sd && clean.age == plain.age && clean.worst == plain.worst);
     const struct result none = display(NULL, true, s);
     struct result r[6];
     for (int i = 0; i < 6; ++i) {
       r[i] = display(rules[i], true, s);
       assert(r[i].episodes == 10 && !r[i].late && r[i].hold < EVEN_MOST * EVEN_GRID + 1);
+      assert(r[i].tail <= 40); // About one picture at the end of each ramp.
       if (s == 1) print(rules[i], r[i]);
     }
     assert(none.sd == r[0].sd && none.age == r[0].age && none.quick == r[0].quick);

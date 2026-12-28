@@ -18,11 +18,11 @@
 //   m        a picture stays for at least 8 ms, enforced by Core Animation
 // This trades age for evenness, and only while macOS composites the game. Every other
 // frame takes the ordinary call. No frame is dropped, added or kept from the GPU, no
-// thread waits here, and no picture is held for more than 2.5 refreshes.
+// thread waits in this code, and no picture is held for more than 2.5 refreshes.
 //
 // A picture that is late and exactly one or more refreshes after the one before it
-// is proof of the grid. Three in a row begin an episode, less than 50 ms apart, since
-// one alone is sometimes chance. The rule acts until 0.12 s after the last proof and then lets
+// is proof of the grid. Four begin an episode, each less than 0.12 s after the last,
+// since one alone is sometimes chance. The rule acts until 0.12 s after the last proof and then lets
 // its delay run out. Nothing begins unless most of the last 64 pictures were shown
 // directly: a game in a window is always composited, and nothing changes there. "!"
 // in front of the rules lifts that, for tests in a small window.
@@ -33,8 +33,8 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { EVEN_RULES = 32, EVEN_KEEP = 16, EVEN_PROOFS = 3 };
-static const double EVEN_GRID = 25000. / 3, EVEN_NEAR = 40, EVEN_LATE = 5000, EVEN_DIRECT = 2500, EVEN_TWICE = 50000,
+enum { EVEN_RULES = 32, EVEN_KEEP = 16, EVEN_PROOFS = 4 };
+static const double EVEN_GRID = 25000. / 3, EVEN_NEAR = 40, EVEN_LATE = 5000, EVEN_DIRECT = 2500, EVEN_NEXT = 120000,
                     EVEN_QUIET = 120000, EVEN_SAME = 1000000, EVEN_SPACE = 8000, EVEN_FREE = 2000;
 // On the grid a picture appears at the first refresh after this many refreshes.
 // Measured in the game, 1.45 at the least. A little less can only err towards early.
@@ -47,11 +47,13 @@ struct even {
   bool window;                 // act in a window too
   uint64_t direct;             // the last 64 pictures, one bit each, set if shown directly
   uint32_t episodes;
-  uint32_t proofs;             // in a row, less than 50 ms apart
+  uint32_t proofs;             // each less than 0.12 s after the last
   bool open;                   // an episode has begun and is still counted
   bool near, held;             // the last proof is recent; the last target was later than needed
   bool waits;                  // the last picture came through the grid
   uint64_t last;               // ticket of the last picture shown
+  uint64_t asked, known;       // the last ticket with a target time, and the last whose time is known
+  double due;                  // that time
   double shown, proof, began;  // its time, the last proof of the grid, the episode's first proof
   struct even_sum run, kept;   // kept ends at the last proof
   struct even_picture ring[EVEN_KEEP];
@@ -72,9 +74,14 @@ static char even_letter(const struct even *e) {
   return e->rules[(e->episodes - 1) % strlen(e->rules)];
 }
 
-// The rule for a picture that is presented now, or 0 for the ordinary call.
-static char even_rule(const struct even *e) {
-  return e->open && (e->near || e->held) ? even_letter(e) : 0;
+// The rule for a picture that is presented now, or 0 for the ordinary call. '-' only
+// keeps the order: it follows while an earlier picture's time is unknown or still to
+// come, because an ordinary picture could overtake that one.
+static char even_rule(struct even *e, uint64_t ticket, double now) {
+  const char rule = e->open && (e->near || e->held) ? even_letter(e) : 0;
+  if (rule >= '0' && rule <= '8') e->asked = ticket;
+  else if (e->asked != e->known || e->due > now) return '-';
+  return rule;
 }
 
 static bool even_on_grid(double step) {
@@ -92,12 +99,19 @@ static double even_guess(const struct even *e, const struct even_picture *p) {
 // Called when the GPU has finished a picture. Returns the time it may be shown.
 static double even_target(struct even *e, char rule, uint64_t ticket, double end) {
   const struct even_picture *before = &e->ring[(ticket - 1) % EVEN_KEEP];
+  if (rule == '-') {
+    const double target = fmax(end, e->due);
+    e->ring[ticket % EVEN_KEEP] = (struct even_picture){.ticket = ticket, .end = end, .target = target};
+    return target;
+  }
   double target = end + (e->near ? (rule - '0') * 1000. : 0);
   if (before->ticket == ticket - 1)
     target = fmax(target, (before->shown > 0 ? before->shown : even_guess(e, before)) + EVEN_SPACE);
   // Also the answer to a wrong guess, or to news that never comes.
   target = fmin(target, end + EVEN_MOST * EVEN_GRID);
   e->held = target > end + EVEN_FREE;
+  e->known = ticket;
+  e->due = target;
   e->ring[ticket % EVEN_KEEP] = (struct even_picture){.ticket = ticket, .end = end, .target = target};
   return target;
 }
@@ -115,7 +129,7 @@ static bool even_seen(struct even *e, uint64_t ticket, double request, double en
   const bool grid = next && end > 0 && shown - end > EVEN_LATE && even_on_grid(step), proof = grid && !ours;
   const bool closed = e->open && since > EVEN_SAME;
   if (closed) e->open = e->held = false;
-  if (proof) e->proofs = e->proof > 0 && since < EVEN_TWICE ? e->proofs + 1 : 1;
+  if (proof) e->proofs = e->proof > 0 && since < EVEN_NEXT ? e->proofs + 1 : 1;
   const bool direct = e->window || __builtin_popcountll(e->direct) > 32;
   e->direct = e->direct << 1 | (end > 0 && shown - end < EVEN_DIRECT);
   if (proof && !e->open && !closed && direct && e->proofs >= EVEN_PROOFS) {
@@ -146,8 +160,8 @@ static bool even_seen(struct even *e, uint64_t ticket, double request, double en
 // The layer changed, so no earlier picture says anything about the next one.
 static void even_reset(struct even *e) {
   e->open = e->near = e->held = e->waits = false;
-  e->last = 0;
-  e->shown = e->proof = 0;
+  e->last = e->asked = e->known = 0;
+  e->shown = e->proof = e->due = 0;
   e->proofs = 0;
   e->direct = 0;
   memset(e->ring, 0, sizeof(e->ring));

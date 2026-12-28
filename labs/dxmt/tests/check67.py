@@ -16,14 +16,16 @@ HERE = Path(__file__).resolve().parent
 HEADER = HERE.parent / "present_even.h"
 FLAGS = ["-std=gnu11", "-Wall", "-Wextra", "-Werror"]
 MUTANTS = {
-    "one proof is enough": ("EVEN_PROOFS = 3", "EVEN_PROOFS = 1"),
-    "proofs may be far apart": ("since < EVEN_TWICE ? e->proofs + 1 : 1", "since < 1e9 ? e->proofs + 1 : 1"),
+    "one proof is enough": ("EVEN_PROOFS = 4", "EVEN_PROOFS = 1"),
+    "proofs may be far apart": ("since < EVEN_NEXT ? e->proofs + 1 : 1", "since < 1e9 ? e->proofs + 1 : 1"),
     "early pictures count": ("shown - end > EVEN_LATE && ", ""),
     "any step counts": ("&& even_on_grid(step), proof", "&& step > 0, proof"),
     "frames may be missing": ("ticket == e->last + 1 && ", ""),
     "windows are not left alone": ("__builtin_popcountll(e->direct) > 32", "true"),
     "the rule never stops": ("shown - e->proof <= EVEN_QUIET", "e->proof > 0"),
     "the rule stops at once": ("shown - e->proof <= EVEN_QUIET", "proof"),
+    "a held picture can be overtaken": ("e->asked != e->known || e->due > now", "now < 0"),
+    "the end of the rule never comes": ("  if (rule == '-') {\n", "  if (rule == '-') {\n    e->known = 0;\n"),
     "episodes never close": ("since > EVEN_SAME", "since > 1e12"),
     "no space between pictures": ("even_guess(e, before)) + EVEN_SPACE", "even_guess(e, before))"),
     "waiting pictures are not foreseen": ("if (!e->waits || p->ticket <= e->last) return", "if (true) return"),
@@ -31,7 +33,7 @@ MUTANTS = {
     "the delay is ignored": ("(rule - '0') * 1000.", "(rule - rule) * 1000."),
     "the delay ends in a jump": ("  e->held = target > end + EVEN_FREE;\n", ""),
     "our own delay counts as proof": ("proof = grid && !ours", "proof = grid || ours"),
-    "a new layer keeps the state": ("  e->open = e->near = e->held = e->waits = false;\n  e->last = 0;\n", ""),
+    "a new layer keeps the state": ("  e->open = e->near = e->held = e->waits = false;\n  e->last = e->asked = e->known = 0;\n", ""),
 }
 
 
