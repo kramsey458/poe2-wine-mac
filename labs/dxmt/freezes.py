@@ -20,6 +20,9 @@ Work on another thread without such a link is an overlap, never a cause.
 A cause that covers less than half of the extra time is not named. Time that no
 record explains stays unexplained.
 
+With DXMT_LAB_PAUSES (patch 65) each gap also says how much of it threads spent in
+their own code, in the kernel, asleep, or waiting for a processor. See pauses.py.
+
 A game can present from any thread of a job pool. The pool sleeps and wakes
 together, so a list that closed after a thread woke did not wake it. The pause
 is then followed on the thread that prepared the frame and was awake before.
@@ -37,7 +40,7 @@ import time
 MAGIC = b"LABSTALL"
 FILE = struct.Struct("<8s4I5Q")
 NOTE = struct.Struct("<BBHI4Q4IQ")
-CALL, OUTSIDE, SUM, LIST, ARM, FIRE, PACE, FRAME, FRAME_GPU, END = range(1, 11)
+CALL, OUTSIDE, SUM, LIST, ARM, FIRE, PACE, FRAME, FRAME_GPU, END, SLICE, TASK = range(1, 13)
 KINDS = ("bridge shader library render_pso compute_pso buffer texture heap residency release upload drawable layer commit "
          "encode gpu_wait cache state api_pipeline api_resource api_heap api_descriptors api_allocator grow api_list "
          "api_record api_execute api_present api_signal api_fence fence_wait slot_wait queue_lock memory_lock api_resize "
@@ -105,7 +108,7 @@ class Recording:
         self.page, self.threshold, self.limit, self.opened, self.wall = head[4], head[6], head[7], head[8], head[9]
         self.counted = head[1] > 1  # Version 1 said nothing about threads without a slot.
         self.torn = (len(data) - FILE.size) % NOTE.size  # an abrupt exit in the last write
-        self.frames, self.ended, self.full, self.wrong_clock = [], None, None, 0
+        self.frames, self.ended, self.full, self.wrong_clock, self.looks = [], None, None, 0, []
         self.threads, self.lists, self.fires, self.paces, self.sums = defaultdict(list), defaultdict(list), [], [], defaultdict(list)
         self.by_ticket, arms, waiting = {}, {}, []
         for i, n in enumerate(map(Note._make, NOTE.iter_unpack(data[FILE.size:len(data) - self.torn]))):
@@ -131,6 +134,8 @@ class Recording:
                 self.fires.append(n)
             elif n.type == PACE:
                 self.paces.append(n.begin)
+            elif n.type in (SLICE, TASK):
+                self.looks.append(n)
             elif n.type == END:
                 self.ended = n.begin
         self.keep(waiting, max((max(f.request, f.shown) for f in self.frames[-1:]), default=None))
@@ -1089,6 +1094,16 @@ def report_locks(waits, say):
             f"{w['holder_ms']:8.1f} {w['unheld_ms']:9.1f}  {w['gap'] or 'no'}")
 
 
+def looked(recording):
+    """A function that says what patch 65 saw in a gap. Nothing if the recording has no looks."""
+    if not recording.looks:
+        return lambda g: ()
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import pauses  # It needs this module itself.
+    looks = pauses.Looks(recording)
+    return lambda g: pauses.of_gap(looks, g)
+
+
 def report(recording, r, top=12, out=sys.stdout):
     say = lambda *a: print(*a, file=out)
     all_ = r["all"]
@@ -1102,6 +1117,7 @@ def report(recording, r, top=12, out=sys.stdout):
     for line in r["not_recorded"] or ["Every thread, note and present was recorded."]:
         say("NOT RECORDED: " * bool(r["not_recorded"]) + line)
     say("\nWorst gaps. Each part is the increase over the usual frames nearby. Queued frames can hide some of it.")
+    found = looked(recording)
     for g in sorted(r["gaps"], key=lambda g: -g.ns)[:top]:
         say(f"\n{g.ns / MS:7.1f} ms  frame {g.cur.ticket}  {recording.clock(g.cur.request)}  {g.place:5}  "
             f"{g.side}: {g.proof}:{g.cause}  {MEANING.get(g.cause, '')}")
@@ -1119,6 +1135,10 @@ def report(recording, r, top=12, out=sys.stdout):
         notes += g.doubts()
         if notes:
             say("           " + ", ".join(notes))
+        for p in found(g):
+            say(f"           looks at thread {p.thread}, over the {(p.end - p.begin) / MS:.1f} ms from one present to the next:")
+            for line in p.lines():
+                say("             " + line)
         if g.paging:
             say(f"           hint, not a cause: {g.page_ms:.2f} ms of waiting for each extra page-in. That fits one thread that reads page after page from disk while the frame waits.")
     say(f"\nExtra time in gaps over {LONG_MS} ms, by cause. The second column counts the gaps named after it")
@@ -1163,7 +1183,8 @@ def main():
         for g in sorted(result["gaps"] + result["small"], key=lambda g: g.cur.ticket):
             print(g.line())
     elif a.json:
-        print(json.dumps({**result, **{k: [dict(g.data(recording), place=g.place) for g in result[k]] for k in ("gaps", "small")},
+        found = looked(recording)
+        print(json.dumps({**result, **{k: [dict(g.data(recording), place=g.place, looks=[p.data() for p in found(g)]) for g in result[k]] for k in ("gaps", "small")},
                           "totals": [dict(side=k[0], proof=k[1], cause=k[2], ms=ms, gaps=n) for k, ms, n in result["totals"]]}, indent=1))
     else:
         report(recording, result, a.top)

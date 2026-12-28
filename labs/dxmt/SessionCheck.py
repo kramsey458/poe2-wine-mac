@@ -733,7 +733,7 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
-        for name, setting in (("stalls", "STALLS"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
+        for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")

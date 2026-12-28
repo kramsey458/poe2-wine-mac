@@ -87,7 +87,7 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, and stalls needs patch 61. The three experiments need patches 53, 57 and 56.
+# The shader store needs patch 59, stalls needs patch 61, and pauses needs patch 65. The three experiments need patches 53, 57 and 56.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
@@ -97,6 +97,7 @@ OPTIONS = {
     VERIFY: dict(DXMT_LAB_STAGE_STORE="verify", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     REUSE: dict(DXMT_LAB_STAGE_STORE="reuse", DXMT_LAB_STAGE_STORE_PATH="{home}/Stages"),
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
+    "pauses": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin", DXMT_LAB_PAUSES="1"),
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
     NEAR: dict(DXMT_LAB_NEAR_ZERO="1"),
     "packed-color": dict(DXMT_LAB_PACKED_COLOR="1"),
@@ -862,7 +863,7 @@ def remarks(log, name):
         out.append(f"Overlay: above the game in {above} of {game} seconds." + ("" if game and above >= CLOSE * game else
                    " WARNING: it did not cover the game all the time, so do not use this launch as the one with an overlay.")
                    + ("" if focus == b"0" else f" WARNING: it had the focus {int(focus)} times."))
-    for line in re.findall(r"^(?:LABSTORE|LABSTALLS) .+$", data.decode("ascii", "replace"), re.M):
+    for line in re.findall(r"^(?:LABSTORE|LABSTALLS|LABPAUSES) .+$", data.decode("ascii", "replace"), re.M):
         if "/" in line:  # A sentence with a folder in it stays in the log.
             line = line[:line.index("/")].rpartition(". ")[0] + "."
         n = {k: int(v) for k, v in re.findall(r" (\w+)=(\d+)", line)}

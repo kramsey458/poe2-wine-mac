@@ -364,7 +364,8 @@ struct App {
 };
 
 int main(int argc, char **argv) {
-  if (argc != 4) fail("expected frames, rounds and a sync interval");
+  const bool corner = argc == 5 && !std::strcmp(argv[4], "corner"); // covers four pixels of the screen
+  if (argc != 4 && !corner) fail("expected frames, rounds and a sync interval");
   const UINT frames = std::strtoul(argv[1], nullptr, 10), rounds = std::strtoul(argv[2], nullptr, 10), interval = std::strtoul(argv[3], nullptr, 10);
   if (!frames || frames > 20000 || rounds > 4096 || interval > 1) fail("arguments");
   static char output[1 << 16];
@@ -377,7 +378,8 @@ int main(int argc, char **argv) {
   if (!RegisterClassW(&wc)) fail("class");
   // Takes neither focus nor input.
   HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Capture fixture",
-                                WS_POPUP | WS_CLIPCHILDREN, 40, 60, 480, 270, nullptr, nullptr, wc.hInstance, nullptr);
+                                WS_POPUP | WS_CLIPCHILDREN, corner ? GetSystemMetrics(SM_CXSCREEN) - 2 : 40,
+                                corner ? GetSystemMetrics(SM_CYSCREEN) - 2 : 60, 480, 270, nullptr, nullptr, wc.hInstance, nullptr);
   if (!window || !SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)) fail("window");
   {
     App app;

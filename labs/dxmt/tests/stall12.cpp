@@ -18,7 +18,7 @@
 
 using Microsoft::WRL::ComPtr;
 constexpr UINT Width = 1280, Height = 720, Slots = 3, Every = 36;
-constexpr double Pause = 70; // milliseconds
+static double Pause = 70; // milliseconds
 [[noreturn]] static void fail(const char *where, HRESULT hr = E_FAIL) {
   std::fprintf(stderr, "STALL12 error %s 0x%08lx\n", where, (unsigned long)hr);
   std::fflush(stderr);
@@ -75,6 +75,7 @@ static ComPtr<ID3DBlob> compile(const D3D_SHADER_MACRO *macros) {
   return code;
 }
 
+constexpr UINT Warm = 2000, Functions = 60000, FunctionSize = 512;
 struct Record {
   ComPtr<ID3D12CommandAllocator> alloc;
   ComPtr<ID3D12GraphicsCommandList> list;
@@ -100,6 +101,11 @@ struct App {
   std::atomic<ID3D12PipelineState *> fresh{nullptr}; // the next frame must use it
   UINT64 serial = 0, promised = 0;
   double base = 0; // the game's own work in every frame
+  // For the owners of patch 65: memory nobody used, file pages nobody read, code nobody ran.
+  const volatile char *pages = nullptr;
+  UINT64 page = 0, page_count = 0;
+  unsigned char *code = nullptr;
+  std::atomic<UINT> function{Warm};
   UINT rounds = 1000;
 
   Record make() {
@@ -162,6 +168,57 @@ struct App {
     OK(fence->SetEventOnCompletion(value, event));
     if (WaitForSingleObject(event, 5000) != WAIT_OBJECT_0) fail("GPU wait");
   }
+  static void fresh_memory(double milliseconds) {
+    const SIZE_T size = 4ull << 30;
+    char *data = static_cast<char *>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!data) fail("memory");
+    const double start = now();
+    for (SIZE_T i = 0; i < size && now() - start < milliseconds; i += 1 << 20) std::memset(data + i, 1, 1 << 20);
+    VirtualFree(data, 0, MEM_RELEASE);
+  }
+  // A scattered order, so that reading ahead helps little. No page twice in one process.
+  void file_pages(double milliseconds) {
+    if (!pages) fail("C:\\stall12.map is missing");
+    for (const double start = now(); now() - start < milliseconds; ++page) {
+      if (page >= page_count) fail("out of unread pages");
+      (void)pages[(page * 7919 % page_count) << 14];
+    }
+  }
+  static UINT call(const unsigned char *f) { return reinterpret_cast<UINT (*)()>(reinterpret_cast<ULONG_PTR>(f))(); }
+  void new_code(double milliseconds) {
+    for (const double start = now(); now() - start < milliseconds;) {
+      const UINT i = function.fetch_add(1);
+      if (i >= Functions) fail("out of new code");
+      call(code + size_t(i) * FunctionSize);
+    }
+  }
+  void old_code(double milliseconds) {
+    for (const double start = now(); now() - start < milliseconds;)
+      for (UINT i = 0; i < Warm; ++i) call(code + size_t(i) * FunctionSize);
+  }
+  void make_code() {
+    code = static_cast<unsigned char *>(VirtualAlloc(nullptr, size_t(Functions) * FunctionSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) fail("code");
+    for (UINT f = 0; f < Functions; ++f) {
+      unsigned char *p = code + size_t(f) * FunctionSize, *end = p + FunctionSize - 12;
+      for (UINT k = f * 2654435761u; p < end; k = (k ^ k >> 7) * 1103515245u + 12345u) {
+        *p++ = 0x05; std::memcpy(p, &k, 4); p += 4; // add eax, k
+        *p++ = 0x35; std::memcpy(p, &k, 4); p += 4; // xor eax, k
+      }
+      *p = 0xc3;
+    }
+    for (int i = 0; i < 3; ++i) for (UINT f = 0; f < Warm; ++f) call(code + size_t(f) * FunctionSize);
+  }
+  void map_file() {
+    HANDLE f = CreateFileW(L"C:\\stall12.map", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER size{};
+    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &size)) fail("C:\\stall12.map is missing");
+    HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    pages = m ? static_cast<const volatile char *>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+    if (!pages) fail("mapping");
+    page_count = UINT64(size.QuadPart) >> 14;
+    if (page_count % 7919 == 0) fail("mapping size");
+  }
   static void spin(double milliseconds) { for (const double start = now(); now() - start < milliseconds;) {} }
   Record &reset(Record &r) {
     OK(r.alloc->Reset());
@@ -216,6 +273,12 @@ struct App {
         std::memset(data, 1, 512u << 20);
         VirtualFree(data, 0, MEM_RELEASE);
         continue;
+      } else if (task == "filler") {
+        fresh_memory(Pause);
+      } else if (task == "loader") {
+        file_pages(Pause);
+      } else if (task == "coder") {
+        new_code(Pause);
       } else if (task == "apart") {
         SetEvent(done);
         pipelines(Pause);
@@ -335,6 +398,12 @@ struct App {
       CloseHandle(h);
       submit(extra[1]);
     }
+    else if (name == "fresh") fresh_memory(Pause);
+    else if (name == "mapped") file_pages(Pause);
+    else if (name == "newcode") new_code(Pause);
+    else if (name == "oldcode") old_code(Pause);
+    else if (name == "filler" || name == "loader" || name == "coder") { hand(name.c_str()); join(); }
+    else if (name == "mixed") { fresh_memory(Pause / 2); file_pages(Pause / 2); }
     else if (name == "two") { pipelines(Pause / 2); Sleep(DWORD(Pause / 2)); }
     else if (name == "heap") {
       for (const double start = now(); now() - start < Pause;) kept.push_back(bytes(64 << 20, D3D12_HEAP_TYPE_DEFAULT));
@@ -417,14 +486,23 @@ struct App {
 int main(int argc, char **argv) {
   std::vector<std::string> names;
   double base = 0;
+  int x = 40, y = 60;
   for (int i = 1; i < argc; ++i) {
-    if (std::strncmp(argv[i], "base=", 5)) names.push_back(argv[i]);
-    else base = std::atof(argv[i] + 5);
+    if (!std::strncmp(argv[i], "base=", 5)) base = std::atof(argv[i] + 5);
+    else if (!std::strncmp(argv[i], "pause=", 6)) Pause = std::atof(argv[i] + 6);
+    else if (!std::strcmp(argv[i], "corner")) { // Covers four pixels of the screen, and still has display times.
+      x = GetSystemMetrics(SM_CXSCREEN) - 2;
+      y = GetSystemMetrics(SM_CYSCREEN) - 2;
+    }
+    else names.push_back(argv[i]);
   }
   if (names.empty() || names.size() > 64) fail("expected the pauses to cause");
   unsigned shaders = 0;
+  bool code = false, map = false;
   for (const auto &n : names) {
     for (const char *one : {"pipeline", "maker", "list", "apart", "own", "ahead", "two", "early", "late", "signal", "new"}) if (n == one) shaders += 40;
+    code |= n == "newcode" || n == "oldcode" || n == "coder";
+    map |= n == "mapped" || n == "loader" || n == "mixed";
     if (n == "file") {
       HANDLE f = CreateFileW(L"C:\\stall12.tmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
       void *data = VirtualAlloc(nullptr, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -443,11 +521,13 @@ int main(int argc, char **argv) {
   if (!RegisterClassW(&wc)) fail("class");
   // Takes neither focus nor input.
   HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Stall fixture",
-                                WS_POPUP | WS_CLIPCHILDREN, 40, 60, 480, 270, nullptr, nullptr, wc.hInstance, nullptr);
+                                WS_POPUP | WS_CLIPCHILDREN, x, y, 480, 270, nullptr, nullptr, wc.hInstance, nullptr);
   if (!window || !SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)) fail("window");
   {
     App app;
     app.base = base;
+    if (code) app.make_code();
+    if (map) app.map_file();
     app.init(window, shaders);
     app.run(window, names);
   }

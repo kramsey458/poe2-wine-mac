@@ -61,6 +61,8 @@ The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Me
 
 [Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
 
+[Patch 65](patches/65-pause-owner.patch) divides the time a frame spent outside the renderer: running code, the kernel, the disk, waiting, or no free processor. It is off by default and only works while a frame is late. [See who used the time of a freeze](Capture.md#see-who-used-the-time-of-a-freeze).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
