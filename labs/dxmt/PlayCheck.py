@@ -213,6 +213,48 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 play.environment(Path("trial"), "tester", True, game=True, textures="parallel")
 
+    def test_stage_store_is_explicit_private_and_game_only(self):
+        names = ("DXMT_LAB_STAGE_STORE", "DXMT_LAB_STAGE_STORE_PATH", "DXMT_LAB_STAGE_STORE_MB")
+        with patch.dict(os.environ, {k: "reuse" for k in names}):
+            for scaled in (False, True):
+                base = play.environment(Path("trial"), "tester", scaled, game=True)
+                for name in names:
+                    self.assertNotIn(name, base)
+                self.assertEqual(play.environment(Path("trial"), "tester", scaled, game=True, stage_store="off"), base)
+                for mode in ("reuse", "verify"):
+                    env = play.environment(Path("trial"), "tester", scaled, game=True, stage_store=mode)
+                    self.assertEqual(env.pop(names[0]), mode)
+                    self.assertEqual(env.pop(names[1]), "trial/Home/Shaders/stages")
+                    self.assertEqual(env, base)
+                    with self.assertRaises(ValueError):
+                        play.environment(Path("trial"), "tester", scaled, stage_store=mode)
+            with self.assertRaises(ValueError):
+                play.environment(Path("trial"), "tester", True, game=True, stage_store="1")
+
+    def test_the_launch_line_takes_every_feature_without_a_path(self):
+        root, path = Path("/trial"), Path("/trial/Logs/Passes-1.bin")
+        for passes in (None, path):
+            for store in play.STORES:
+                env = play.environment(root, "tester", True, game=True, passes=passes, stage_store=store)
+                line = play.options(env)
+                self.assertNotIn("/trial", line)
+                self.assertEqual("DXMT_LAB_STAGE_STORE=" in line, store != "off")
+                self.assertEqual("DXMT_LAB_PASSES" in env, bool(passes))
+
+    def test_a_distrusted_stage_store_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print") as shown:
+            root = Path(tmp)
+            play.distrusted(root)
+            stages = root / "Home/Shaders/stages"
+            stages.mkdir(parents=True)
+            (stages / ("0" * 64)).touch()
+            play.distrusted(root)
+            shown.assert_not_called()
+            (stages / ("distrust-" + "0" * 32)).touch()
+            play.distrusted(root)
+            shown.assert_called_once()
+            self.assertIn("Home/Shaders/stages", shown.call_args[0][0])
+
     def test_stable_filter_is_only_for_scaled_gameplay(self):
         name = "DXMT_LAB_STABLE"
         with patch.dict(os.environ, {name: "1"}):
@@ -242,7 +284,7 @@ class Recipe(unittest.TestCase):
                          "companion.c", "37-input-pacing.patch", "38-direct-present.patch",
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
-                         "52-heap-payloads.patch", "58-pass-capture.patch"} <= names)
+                         "52-heap-payloads.patch", "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

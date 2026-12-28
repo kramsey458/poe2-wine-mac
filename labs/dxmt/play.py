@@ -22,6 +22,8 @@ REPO = HERE.parents[1]
 STAMP = "dxmt-source.json"
 CASES = ("draw", "companion", "dxil")
 TEXTURES = ("off", "verify", "reuse")
+STORES = ("off", "verify", "reuse")
+PATHS = ("DXMT_LAB_PASSES", "DXMT_LAB_STAGE_STORE_PATH")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
 SHA = re.compile("[a-f0-9]{64}")
@@ -50,7 +52,8 @@ def bind(root):
 
 def recipe():
     files = [HERE / name for name in ("run.py", "report.py", "build.py", "llvm.py",
-                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp")]
+                                      "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp",
+                                      "stage_store.h")]
     # The draw probe includes the pattern and shader headers. The dxil case
     # extracts HLSL from filter-dxil.cpp and compiles it with the pinned DXC.
     fixtures = [probe.SOURCES[case] for case in CASES] + ["pattern.h", "shaders.h"]
@@ -207,7 +210,7 @@ def display_ok():
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
                 image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
-                passes=None, early_handoff=False):
+                passes=None, early_handoff=False, stage_store="off"):
     require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
             "Pass capture requires a game launch and a local file.")
     require(isinstance(early_handoff, bool) and (game or not early_handoff), "Early handoff requires a game launch.")
@@ -218,6 +221,7 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
     require(textures in TEXTURES and (game or textures == "off"), "Invalid texture mode or context.")
+    require(stage_store in STORES and (game or stage_store == "off"), "Invalid stage store mode or context.")
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -248,6 +252,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             # translated process otherwise gives the compositor each frame only after
             # its GPU work ends, unless the window has the display to itself.
             env["CA_DISABLE_PRESENT_ON_FINISH"] = "1"
+        if stage_store != "off":
+            env.update(DXMT_LAB_STAGE_STORE=stage_store, DXMT_LAB_STAGE_STORE_PATH=str(home / "Shaders/stages"))
         if ready_batches:
             env["POE_WINE_READY_BATCHES"] = "1"
         if read_tickets:
@@ -276,8 +282,8 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
 
 
 def options(env):
-    """Every experiment switch of one launch, names and values only. The capture path stays out."""
-    names = sorted(k for k in env if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and k != "DXMT_LAB_PASSES")
+    """Every experiment switch of one launch, names and values only. Paths stay out."""
+    names = sorted(k for k in env if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and k not in PATHS)
     require(all(re.fullmatch(r"[\w./-]{1,16}", env[k]) for k in names), "Unexpected option value.")
     return " ".join(f"{k}={env[k]}" for k in names)
 
@@ -311,6 +317,13 @@ def profile_files(root, data, account, ready):
     if ready:
         probe.regular(prefix / "system.reg")
     return drive
+
+
+def distrusted(root):
+    # The renderer leaves this marker after a stored stage disagreed with a fresh conversion.
+    if any((root / "Home/Shaders/stages").glob("distrust-*")):
+        print("The stage store held a wrong entry and stays off for that renderer build. "
+              "Delete Home/Shaders/stages in this profile to start again.")
 
 
 def wait_idle(root, env, timeout):
@@ -407,6 +420,7 @@ def launch(args, account):
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
         textures = getattr(args, "textures", "off")
+        stage_store = getattr(args, "stage_store", "off")
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
@@ -419,14 +433,16 @@ def launch(args, account):
         env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
                           textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
-                          passes=passes, early_handoff=early_handoff)
+                          passes=passes, early_handoff=early_handoff, stage_store=stage_store)
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
-                  f"Shader mode {shaders}. Texture mode {textures}. Picture filter {image_filter}. "
+                  f"Shader mode {shaders}. Stage store {stage_store}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
                   f"Early handoff {'on' if early_handoff else 'off'}. "
                   f"Read tickets {'on' if read_tickets else 'off'}. Frame diagnostics {'on' if hitches else 'off'}. "
                   f"Pass capture {'on' if passes else 'off'}. No launch.")
+            if stage_store != "off":
+                distrusted(root)
             return
         wait_idle(root, env, 10)
         exe = "C:\\" + str(client.GAME / "PathOfExile.exe").replace("/", "\\")
@@ -450,6 +466,8 @@ def launch(args, account):
             for path in files or ["was not written. See Logs/Game.log."]:
                 print("Pass capture", path)
             print("Recorded with", run, flush=True)
+        if stage_store != "off":
+            distrusted(root)
         require(child.returncode == 0, "Client exited with an error. Inspect the private Logs/Game.log.")
 
 
@@ -467,6 +485,8 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
+            p.add_argument("--stage-store", choices=STORES, default="off",
+                           help="Keep converted shader stages across launches")
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
             p.add_argument("--early-handoff", action="store_true",

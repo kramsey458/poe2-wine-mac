@@ -66,6 +66,25 @@ To try translating new stages concurrently, pass `--shaders parallel`. To reuse 
 
 If companion tools or other windows sit above the game, try `--early-handoff` with **check** and **play**. It works on both display modes and with any timing choice. Pair it with `--timing responsive` on grid 76 to limit how far the CPU gets ahead. Omit the flag to return to normal. [Why this matters under Rosetta](README.md#early-frame-handoff).
 
+## Stages kept between launches
+
+For a source build that includes patch 59, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
+
+After the second session exits normally, find the last `LABSTORE` line in the local log. Use `reuse` only if `checked` is above 0 and `mismatches` is 0. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
+
+A mismatch removes the wrong entry and turns the store off for that renderer build. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
+
+Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translation would come from the store, so the comparison would prove nothing.
+
+| Count | Meaning |
+| --- | --- |
+| `lookups`, `hits` | Stages requested, and those found in the store |
+| `stored`, `unwritten` | New entries, and entries that could not be saved |
+| `checked`, `mismatches` | Stored stages that matched a fresh conversion, and those that did not |
+| `bad` | Damaged entries that were removed and converted again |
+
+Outside this launcher, set `DXMT_LAB_STAGE_STORE` to `verify` or `reuse` on the DX12 process. `DXMT_LAB_STAGE_STORE_PATH` selects an absolute folder that only your account can write to. `DXMT_LAB_STAGE_STORE_MB` sets the size limit from 16 to 4096.
+
 ## Optional file read experiment
 
 With a fresh grid Wine build, append `--read-tickets` to **check** and **play** to skip unnecessary completion checks on eligible regular files. Use `--ready-batches` to pick up several already queued results in one server call. The switches work independently. Omit both to restore the normal path. [See the measurements and limitations](../../docs/ReadCompletions.md).
