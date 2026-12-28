@@ -357,13 +357,15 @@ static void again() {
   Device d;
   Queue q;
   d.attach(q);
-  auto a = metal.make(), b = metal.make();
-  d.RegisterResidency(as(a));
-  d.RegisterResidency(as(b));
+  auto a = metal.make(), b = metal.make(), c = metal.make();
   auto &first = *metal.sets[0];
-  first.hold = true;
-  Loader loader(d);
-  until([&] { return first.held.load(); }, "loader");
+  std::thread owner([&] {
+    d.RegisterResidency(as(a));
+    d.RegisterResidency(as(b));
+    first.hold = true;
+    d.RegisterResidency(as(c));
+  });
+  until([&] { return first.held.load(); }, "the owner did not start");
   d.UnregisterResidency(as(a));
   NSObject_release(a);
   const unsigned before = metal.commits;
@@ -372,8 +374,46 @@ static void again() {
   d.UnregisterResidency(as(b));
   NSObject_release(b);
   first.hold = false;
-  loader.end();
+  owner.join();
+  d.UnregisterResidency(as(c));
+  NSObject_release(c);
   need(metal.live == 0 && first.has.empty(), "an allocation stayed behind");
+}
+
+// A thread that comes back finds its own set, so it seldom has to free what
+// another thread created. A new thread takes the set unused for longest.
+static void own() {
+  option = "sets";
+  Device d;
+  Queue q;
+  d.attach(q);
+  std::vector<obj_handle_t> all;
+  auto here = [&] {
+    all.push_back(metal.make());
+    d.RegisterResidency(as(all.back()));
+    return object(all.back())->resident.load();
+  };
+  auto elsewhere = [&] {
+    Set *set = nullptr;
+    std::thread([&] { set = here(); }).join();
+    return set;
+  };
+  Set *const mine = here();
+  std::set<Set *> seen{mine};
+  for (unsigned i = 1; i < ResidencySets::count; ++i) need(seen.insert(elsewhere()).second, "a new thread took a used set while others were unused");
+  need(here() == mine, "a thread did not go back to its set");
+  need(elsewhere() == metal.sets[1].get(), "a new thread did not take the set unused for longest");
+  need(here() == mine, "a thread lost its set to one that had another choice");
+  // Its own set has an owner now. It must take another one and not wait.
+  mine->hold = true;
+  std::thread leaver([&] { d.UnregisterResidency(as(all[0])); });
+  until([&] { return mine->held.load(); }, "a removal did not start");
+  need(here() != mine, "two threads share a set");
+  mine->hold = false;
+  leaver.join();
+  for (size_t i = 1; i < all.size(); ++i) d.UnregisterResidency(as(all[i]));
+  for (auto h : all) NSObject_release(h);
+  need(metal.live == 0, "an allocation leaked");
 }
 
 // Without all sets the device works as if the option were off.
@@ -519,6 +559,7 @@ int main(int argc, char **argv) {
   std::puts("PASS one thread makes the same Metal calls as before");
   apart();
   again();
+  own();
   std::puts("PASS no wait behind 15 threads in Metal, late removal, address reuse, all sets in use");
   refused();
   std::puts("PASS off by default and without all sets");

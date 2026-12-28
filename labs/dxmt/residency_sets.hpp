@@ -30,8 +30,8 @@ public:
   // More than the ten threads seen behind one commit while a game loads.
   static constexpr unsigned count = 16;
 
-  // The device's own set comes first. With one thread at a time only that one
-  // is used, with the same Metal calls as without this option.
+  // The device's own set comes first. A single thread uses only that one, with
+  // the same Metal calls as without this option.
   bool
   initialize(WMT::Device device, WMT::ResidencySet first) {
     sets_[0].metal = first;
@@ -98,22 +98,37 @@ private:
   struct Set {
     WMT::Reference<WMT::ResidencySet> metal; // for the owner only
     bool busy = false;                       // it has an owner
+    uint32_t user = 0;                       // the thread that last added to it
+    uint64_t last = 0;                       // and when, as a count of additions
     Allocations leaving;                     // the owner must remove these
   };
 
-  // Needs lock_. Returns count while every set has an owner.
+  // Needs lock_. Returns count while every set has an owner. A thread goes back
+  // to the set it added to last, or else takes the one unused for longest. So a
+  // set mostly holds the memory of one thread, and its owner seldom has to free
+  // what another thread created.
   unsigned
   pick(obj_handle_t allocation) {
-    unsigned i = 0;
-    while (i < count && sets_[i].busy)
-      ++i;
+    const uint32_t self = this_thread::get_id();
+    unsigned i = count;
+    for (unsigned k = 0; k < count; ++k) {
+      if (sets_[k].busy)
+        continue;
+      if (sets_[k].user == self) {
+        i = k;
+        break;
+      }
+      if (i == count || sets_[k].last < sets_[i].last)
+        i = k;
+    }
     if (i == count)
       return i;
     if (i) {
       where_.insert_or_assign(allocation, uint8_t(i));
       ++elsewhere_;
     }
-    ++added_;
+    sets_[i].user = self;
+    sets_[i].last = ++added_;
     sets_[i].busy = true;
     return i;
   }

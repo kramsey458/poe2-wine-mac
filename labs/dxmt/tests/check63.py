@@ -12,8 +12,9 @@ import tempfile
 
 BUILDS = {"plain": (), "address": ("-fsanitize=address,undefined", "-fno-sanitize-recover=all"), "thread": ("-fsanitize=thread",)}
 STUBS = {
-    "thread.hpp": "#pragma once\n#include <condition_variable>\n#include <mutex>\n#include <thread>\n"
-                  "namespace dxmt {\nusing mutex = std::mutex;\nusing condition_variable = std::condition_variable;\n}\n",
+    "thread.hpp": "#pragma once\n#include <atomic>\n#include <condition_variable>\n#include <mutex>\n#include <thread>\n"
+                  "namespace dxmt {\nusing mutex = std::mutex;\nusing condition_variable = std::condition_variable;\nnamespace this_thread {\n"
+                  "inline uint32_t get_id() {\n  static std::atomic<uint32_t> last{0};\n  thread_local const uint32_t id = ++last;\n  return id;\n}\n}\n}\n",
     "util_string.hpp": "#pragma once\n#include <sstream>\nnamespace dxmt::str {\ntemplate <typename... A> std::string format(const A &...a) {\n"
                        "  std::stringstream s;\n  (s << ... << a);\n  return s.str();\n}\n}\n",
     "log/log.hpp": '#pragma once\n#include <cstdio>\n#include <string>\nnamespace dxmt {\nstruct Logger {\n'

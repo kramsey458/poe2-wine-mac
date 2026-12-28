@@ -61,15 +61,18 @@ DXMT keeps all memory of a DX12 device in one Metal residency set. When a resour
 
 [Patch 63](patches/63-residency-sets.patch) and the [set header](residency_sets.hpp) can use 16 residency sets instead. It's experimental and off by default. Set `DXMT_LAB_RESIDENCY=sets` on the DX12 process, or add `--option residency-sets` to a [recording session](Capture.md#extra-settings-for-one-launch). [Run the checks](RUN.md#residency-sets).
 
-A thread that adds or removes memory owns one set during its own Metal calls. If another thread owns the first set, it takes the next free one. Metal allows 32 sets for each command queue but only one thread at a time in a set.
+A thread that adds or removes memory owns one set during its own Metal calls. It goes back to the set it added to last. If that one is in use, it takes the free set that was unused for longest. Metal allows 32 sets for each command queue but only one thread at a time in a set.
 
 - **Residency.** Creating a resource still returns only after its memory was committed to a set, as before, and a game cannot use a resource earlier. Every queue gets all 16 sets before its first submission.
 - **Frees.** Memory leaves the set it was added to. If another thread owns that set, the releasing thread leaves a reference with the owner and goes on. The owner removes the memory from the set after its current call, and only then lets go of it. Memory is never freed earlier than before, and its address is not reused while a set still holds it.
 - **Locks.** Two short locks remain, one for the address table and one for the owners of the sets. No thread holds both, and neither is held during a Metal call on a set or while memory is freed. So neither can be part of a deadlock.
-- **One thread at a time.** Only the first set is used, with the same Metal calls as without the option.
+- **A single thread.** It uses only the first set, with the same Metal calls as without the option.
 
-SPEED
-There are three limits. A thread still waits for Metal to map the memory of its own resources. If all 16 sets have owners, the next thread that creates a resource waits for the first one that is free. And a thread that owns a set can end up freeing another thread's buffer, which takes longer for a large one. A thread that creates small resources rarely gets one, because it owns a set only for microseconds.
+Some waits remain:
+
+- **macOS.** It changes the memory map of a process for one thread at a time. A thread that creates or releases even a small resource can wait while other threads allocate or free large ones. Threads that only call `mmap` and `munmap` hold each other up in the same way, so no change to a lock in DXMT can prevent this. Binding a buffer makes no such change and doesn't wait for one.
+- **All 16 sets in use.** The next thread that creates a resource waits for the first set that is free.
+- **Another thread's buffer.** A thread that owns a set can still end up freeing a buffer that another thread released. This is rare, because a set mostly holds the memory of one thread.
 
 This does not shorten loading, and it does nothing for a thread that waits for a pipeline or for the GPU.
 
