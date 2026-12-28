@@ -74,6 +74,10 @@ Some waits remain:
 - **All 16 sets in use.** The next thread that creates a resource waits for the first set that is free.
 - **Another thread's buffer.** A thread that owns a set can still end up freeing a buffer that another thread released. This is rare, because a set mostly holds the memory of one thread.
 
+[The fixture](tests/residency12.cpp) loads far harder than a game: ten threads create, fill and release buffers of 4 to 64 MiB. In five runs of 3 seconds each way on an M5 Pro, the longest frame of each run took 19.7 to 26.1 ms without the option and 2.7 to 3.9 ms with it. All values that the shaders read were right.
+
+**A game gained nothing you would notice.** Two recorded launches each way into the same map showed that the drawing thread's waits for this lock were gone. The pause while the map loads and the frame rate afterwards stayed within what differs between launches anyway. No loading thread created memory during the long part of that pause, so the option had nothing to shorten there. Leave it off unless a [recording](Capture.md#name-the-cause-of-a-freeze) names `via_lock:memory_lock` for the gaps you want to remove.
+
 This does not shorten loading, and it does nothing for a thread that waits for a pipeline or for the GPU.
 
 ## Finding what slows a fight down
