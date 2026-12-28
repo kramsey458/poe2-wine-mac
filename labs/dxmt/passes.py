@@ -27,11 +27,17 @@ COPY = struct.Struct("<5H2BIQ")
 MAGIC, VERSION, FRAME = b"LABPASS2", 1, 0x46534150
 RUN = re.compile(rb"^LABRUN (\S+) ([\w./= -]+)$", re.M)
 HINTS = re.compile(rb"LABHINTS presents=(\d+) discards=(\d+) aliases=(\d+)")
-KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR = [1 << i for i in range(10)]
+AMBIGUOUS = b"LABHITCH ambiguous=1"
+# Kept free for a later patch that logs why a gap happened: the present ticket
+# of the late frame, one word for the cause and optional numbers.
+CAUSE = re.compile(rb"LABGAP n=(\d+) cause=([\w+.-]+)((?: \w+=[\w.+-]+)*)")
+KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER = [
+    1 << i for i in range(11)]
 RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
 WHOLE, COPY_SOURCE, COPY_TARGET, SOURCE_PLACED, TARGET_PLACED = [1 << i for i in range(5)]
 PACKED = 92 # R11G11B10_FLOAT
 HELD_MS = 4.5
+LONG_MS = 25  # A display interval worth naming. The 120 Hz panel steps by 8.3 ms.
 KINDS = ("render", "compute", "blit")
 NAMES = {10: "R8", 20: "R16", 25: "R16F", 30: "RG8", 53: "R32", 55: "R32F", 60: "RG16", 65: "RG16F", 70: "RGBA8",
          71: "RGBA8s", 80: "BGRA8", 81: "BGRA8s", 90: "RGB10A2", 92: "RG11B10F", 93: "RGB9E5", 105: "RG32F",
@@ -183,6 +189,18 @@ def read(path):
     return capture
 
 
+def family(path):
+    """Every file one launch wrote. A second process, such as the game after its patcher, adds .1, .2 and so on."""
+    path = Path(path)
+    if re.search(r"\.bin\.[1-9]$", path.name):
+        return [path]  # One process was asked for by name.
+    return [path] + [p for p in (path.with_name(f"{path.name}.{i}") for i in range(1, 10)) if p.is_file()]
+
+
+def launch_name(name):
+    return re.sub(r"(\.bin)\.[1-9]$", r"\1", name) if name else name
+
+
 def launches(path):
     """{capture name: options} from the lines play.py adds to its log."""
     return {m[1].decode(): m[2].decode() for m in RUN.finditer(path.read_bytes())} if path.is_file() else {}
@@ -191,16 +209,50 @@ def launches(path):
 def section(path, name=None):
     """(options, lines) of the launch that wrote a capture. Game.log keeps every launch, and play.py names each one.
 
-    Options are None in a log without names. Its last launch is used then.
+    Options are None in a log without names. It may hold several launches then.
     """
     data = Path(path).read_bytes()
     marks = list(RUN.finditer(data))
     if not marks or name is None:
         return None, data.splitlines()
+    name = launch_name(name)
     for m, after in zip(marks, marks[1:] + [None]):
         if m[1].decode() == name:
             return m[2].decode(), data[m.end():after.start() if after else None].splitlines()
     raise ValueError(f"{path} does not mention {name}.")
+
+
+def intervals_log():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))  # python3 -I leaves this folder out
+    import hitches
+    return hitches
+
+
+def own_lines(capture, path):
+    """(options, lines, LABHITCH rows) of the process that wrote this capture.
+
+    Present tickets start again in each process, which divides the log. The
+    part that agrees with the most recorded display times is the right one.
+    """
+    hitches = intervals_log()
+    options, lines = section(path, capture.name)
+    parts, prior = [[0, []]], 0
+    for at, line in enumerate(lines):
+        m = hitches.ROW.search(line)
+        if not m:
+            continue
+        row = dict(zip(hitches.FIELDS, map(int, m.groups())))
+        if row["n"] <= prior:
+            parts.append([at, []])
+        parts[-1][1].append(row)
+        prior = row["n"]
+    shown = {f.head.ticket: f.head.shown / 1000 for f in capture.frames}
+    score = [sum(abs(shown.get(r["n"], 0) - r["show"]) <= 2 for r in rows) for _, rows in parts]
+    # Without any agreement, a named launch starts with its own process and an unnamed log ends with it.
+    best = score.index(max(score)) if any(score) else 0 if options is not None else len(parts) - 1
+    end = parts[best + 1][0] if best + 1 < len(parts) else None
+    return options, lines[parts[best][0]:end], parts[best][1]
 
 
 def stages(row):
@@ -438,19 +490,22 @@ def copies(frames):
             for k, v in sorted(out.items(), key=lambda x: (PACKED not in x[0][:2], -x[1][1]))]
 
 
-def hints(path, name=None):
-    """[(presents, discards, aliasing barriers)] so far, from the launch of this capture or else the last one."""
-    out, (named, lines) = [], section(path, name)
+def hints(lines, first=False):
+    """[(presents, discards, aliasing barriers)] so far. The counts start again in each process."""
+    runs = [[]]
     for line in lines:
         m = HINTS.search(line)
         if m:
             row = tuple(map(int, m.groups()))
-            if out and row[0] <= out[-1][0]:
-                if named:
-                    break  # A later launch without a capture.
-                out = []
-            out.append(row)
-    return out
+            if runs[-1] and row[0] <= runs[-1][-1][0]:
+                runs.append([])
+            runs[-1].append(row)
+    return runs[0 if first else -1]
+
+
+def causes(lines):
+    """{ticket: text} for gaps that the driver explained itself. Empty until a driver writes such lines."""
+    return {int(m[1]): (m[2] + m[3]).decode() for m in map(CAUSE.search, lines) if m}
 
 
 def hint_rate(rows, frames):
@@ -494,6 +549,44 @@ def intervals(frames):
                 observed_s=seen / 1e9, span_s=span / 1e9, coverage=seen / span if span else 0.0)
 
 
+def gaps(capture, known=None, count=20):
+    """The longest display intervals, with what the recorder saw of the late frame. A symptom, not a cause."""
+    out, prior = [], None
+    for f in capture.frames:
+        h = f.head
+        if h.flags & DROPPED:  # Never displayed. The interval across it is real.
+            prior = (h.ticket, *prior[1:]) if prior is not None and h.ticket == prior[0] + 1 else None
+            continue
+        if h.shown and prior is not None and h.ticket == prior[0] + 1 and h.shown - prior[1] > LONG_MS * 1000000:
+            out.append(dict(ticket=h.ticket, at_s=(h.request - capture.frames[0].head.request) / 1e9, clock=capture.clock(h.request),
+                            interval_ms=(h.shown - prior[1]) / 1e6, request_step_ms=(h.request - prior[2]) / 1e6, encode_ms=h.encode / 1e6,
+                            gpu_ms=h.busy / 1e6, after_gpu_ms=(h.shown - h.last) / 1e6 if h.last else None,
+                            cause=(known or {}).get(h.ticket)))
+        prior = (h.ticket, h.shown, h.request) if h.shown else None
+    out.sort(key=lambda g: -g["interval_ms"])
+    return dict(total=len(out), explained=sum(g["cause"] is not None for g in out), longest=out[:count])
+
+
+def crowding(frames):
+    """Summed GPU busy time against elapsed time, and how often a frame starts before the previous one ends.
+
+    Busy time is measured inside each frame. Frames that overlap both claim the
+    time they share, so their sum can pass the clock.
+    """
+    busy = elapsed = pairs = lapped = shared = 0
+    for a, b in zip(frames, frames[1:]):
+        a, b = a.head, b.head
+        if b.ticket != a.ticket + 1 or not a.last or not b.first or b.last <= a.last:
+            continue
+        pairs += 1
+        busy += b.busy
+        elapsed += b.last - a.last
+        lapped += b.first < a.last
+        shared += max(0, a.last - b.first)
+    return dict(pairs=pairs, busy_ms=busy / 1e6, elapsed_ms=elapsed / 1e6, ratio=busy / elapsed if elapsed else None,
+                overlapping=lapped, shared_ms=shared / 1e6)
+
+
 def delivery(frames):
     """From the end of a frame's GPU work until it is on the display, in ms.
 
@@ -520,7 +613,8 @@ def losses(capture):
                 frames_with_passes=sum(x.kept for x in f), slow=sum(bool(x.head.flags & SLOW) for x in f),
                 sampled_due=len(due), sampled_kept=sum(x.kept for x in due),
                 missed_passes=sum(x.head.missed_rows for x in f), untimed_passes=sum(x.head.untimed for x in f),
-                passes=sum(x.head.rows for x in f), missed_copies=sum(x.head.missed_copies for x in f), torn_bytes=capture.torn, **count)
+                passes=sum(x.head.rows for x in f), missed_pipelines=sum(x.head.missed_psos for x in f),
+                missed_copies=sum(x.head.missed_copies for x in f), unusable=sum(x.kept and not complete(x.head) for x in f), torn_bytes=capture.torn, **count)
 
 
 def busy_check(frames):
@@ -567,9 +661,18 @@ def divide(capture):
     return [[f for k in part for f in seconds[k]] for part in chosen]
 
 
+def complete(head):
+    """Whether every pass of the frame was recorded and timed. A full pipeline or copy list does not change that."""
+    return not head.flags & GPU_ERROR and not (head.flags & OVERFLOW and (
+        head.missed_rows or head.untimed or head.flags & NO_BUFFER))
+
+
 def sampled(capture, frames, cap):
-    """Frames taken by count alone. Frames kept for being slow would bias a mean."""
-    out = [f for f in frames if f.kept and f.head.ticket % capture.every == 0 and not f.head.flags & (OVERFLOW | GPU_ERROR)]
+    """Frames taken by count alone. Frames kept for being slow would bias a mean.
+
+    The heaviest frames fill the lists first, so leaving them out would hide growth.
+    """
+    out = [f for f in frames if f.kept and f.head.ticket % capture.every == 0 and complete(f.head)]
     return out if len(out) <= cap else [out[i * len(out) // cap] for i in range(cap)]
 
 
@@ -616,31 +719,19 @@ def self_check(capture):
     return out
 
 
-def cross_check(capture, path):
-    """Compare tickets and display times with the LABHITCH rows of the same run."""
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))  # python3 -I leaves this folder out
-    import hitches
+def cross_check(capture, rows):
+    """Compare tickets and display times with the LABHITCH rows of the same process."""
+    partial = intervals_log().PARTIAL
     mine = {f.head.ticket: f.head for f in capture.frames}
-    both = differ = only = prior = 0
-    named, lines = section(path, capture.name)
-    for line in lines:
-        m = hitches.ROW.search(line)
-        if not m:
-            continue
-        row = dict(zip(hitches.FIELDS, map(int, m.groups())))
-        if row["n"] <= prior:
-            if named:
-                break  # A later launch without a capture.
-            both = differ = only = 0  # The log keeps earlier launches.
-        prior = row["n"]
+    both = differ = only = 0
+    for row in rows:
         h = mine.get(row["n"])
         if h is None or not h.shown:
             only += 1
             continue
         both += 1
         differ += (abs(h.shown / 1000 - row["show"]) > 2 or
-                   (not row["flags"] & hitches.PARTIAL and abs(h.last / 1000 - row["end"]) > 2))
+                   (not row["flags"] & partial and abs(h.last / 1000 - row["end"]) > 2))
     return dict(matched=both, different=differ, only_in_log=only)
 
 
@@ -664,16 +755,25 @@ def legacy_text(capture, out):
                     print("LABPSO", *head, *(f"{s:08x}" for s in shaders[i]), file=out)
 
 
-def analyse(capture, quiet=None, combat=None, other=None, log=None, top=20, count=60, cap=1500):
+def overview(capture, log=None):
+    """What holds for the whole recording: its losses, its intervals and its longest gaps."""
     if not capture.frames:
         raise ValueError("The capture has no frames.")
-    later = other or capture
     result = dict(losses=losses(capture), intervals=intervals(capture.frames) if not capture.legacy else None,
                   self_check=self_check(capture), rule=dict(every=capture.every, slow_us=capture.slow_us))
+    silent, known = [], {}
     if log:
-        result["log"] = cross_check(capture, log)
-        result["options"] = section(log, capture.name)[0]
-    silent = hints(log, capture.name) if log else []
+        result["options"], lines, rows = own_lines(capture, log)
+        result.update(log=cross_check(capture, rows), ambiguous=any(AMBIGUOUS in line for line in lines))
+        silent, known = hints(lines, not rows and result["options"] is not None), causes(lines)
+    if not capture.legacy:
+        result.update(gaps=gaps(capture, known), crowding=crowding(capture.frames))
+    return result, silent
+
+
+def analyse(capture, quiet=None, combat=None, other=None, log=None, top=20, count=60, cap=1500):
+    result, silent = overview(capture, log)
+    later = other or capture
     if other or quiet or combat:
         if not other and not (quiet and combat):
             raise ValueError("Give both --quiet and --combat.")
@@ -698,7 +798,8 @@ def analyse(capture, quiet=None, combat=None, other=None, log=None, top=20, coun
                            clock=c.clock(frames[0].head.request) and [c.clock(x.head.request) for x in (frames[0], frames[-1])],
                            intervals=intervals(frames) if not c.legacy else None)
         if not c.legacy:  # older rows say nothing about these
-            named[name].update(delivery=delivery(frames), targets=targets(used), copies=copies(used), waits=sum(f.head.waits for f in frames) / len(frames),
+            named[name].update(delivery=delivery(frames), crowding=crowding(frames),
+                               short_lists=sum(bool(f.head.missed_psos) for f in used), targets=targets(used), copies=copies(used), waits=sum(f.head.waits for f in frames) / len(frames),
                                early_waits=sum(f.head.early for f in frames),
                                hints=hint_rate(silent, frames) if c is capture else None)
     growth = compare(*sides)
@@ -720,7 +821,31 @@ def ledger(rows, say):
             f"{a['passes']:.1f}>{b['passes']:.1f}, {a['draws']:.0f}>{b['draws']:.0f}, {g['name']}")
 
 
+ARITHMETIC = ("The columns divide each change by arithmetic: by how far the counts of passes, pixels and draws moved, and a remainder.\n"
+              "They show where time went, not why. Clock speed, overlap and two passes that look alike all land in the remainder.")
 CAUSES = ("more_passes_ms", "more_pixels_ms", "more_draws_ms", "cost_per_draw_ms")
+
+
+def usable(path):
+    """(captures with frames, longest first, and a reason for each file without any) of one launch."""
+    good, bad = [], []
+    for p in family(path):
+        try:
+            c = read(p)
+            good.append(c) if c.frames else bad.append((p.name, "no frames"))
+        except ValueError as e:
+            bad.append((p.name, str(e)))
+    return sorted(good, key=lambda c: -len(c.frames)), bad
+
+
+def warnings(crowd, ambiguous=False):
+    out = []
+    if ambiguous:
+        out.append("WARNING: a second window or layer presented (LABHITCH ambiguous=1). The recording stops there. Anything later is missing.")
+    if crowd and crowd["pairs"] and (crowd["overlapping"] * 100 >= crowd["pairs"] or crowd["ratio"] > 1):
+        out.append(f"WARNING: frames overlap on the GPU. {crowd['overlapping']} of {crowd['pairs']} began before the previous one ended, and "
+                   f"both claim the time they share. GPU ms a frame overstates the cost. Trust intervals and the elapsed time instead.")
+    return out
 
 
 def contrast(paths, quiet=None, combat=None, top=20, cap=1500):
@@ -730,11 +855,15 @@ def contrast(paths, quiet=None, combat=None, top=20, cap=1500):
         raise ValueError("Give --quiet and --combat one range for each recording, separated by commas.")
     out, fights = [], []
     for path, *text in zip(paths, *ranges):
-        c, log = read(path), Path(path).with_name("Game.log")
-        if c.legacy or not c.frames:
+        log, files = Path(path).with_name("Game.log"), usable(path)[0]
+        if not files or files[0].legacy:
             raise ValueError(f"{path} is not a comparable recording.")
-        options = launches(log).get(c.name)
-        item = dict(file=c.name, clock=c.clock(c.frames[0].head.request), options=options, losses=losses(c))
+        c = files[0]
+        options, ambiguous = launches(log).get(launch_name(c.name)), False
+        if options:
+            ambiguous = any(AMBIGUOUS in line for line in own_lines(c, log)[1])
+        item = dict(file=c.name, clock=c.clock(c.frames[0].head.request), options=options, losses=losses(c), ambiguous=ambiguous,
+                    also={x.name: len(x.frames) for x in files[1:]})
         for name, frames in zip(("quiet", "combat"), [pick(c, v) for v in text] if combat else divide(c)):
             used = sampled(c, frames, cap)
             if len(used) < 5:
@@ -742,7 +871,7 @@ def contrast(paths, quiet=None, combat=None, top=20, cap=1500):
             mean = lambda get: statistics.fmean(get(f.head) for f in used)
             item[name] = dict(presents=len(frames), sampled=len(used), gpu_ms=mean(lambda h: h.busy) / 1e6, draws=mean(lambda h: h.draws),
                               passes=mean(lambda h: h.renders + h.computes), encode_ms=mean(lambda h: h.encode) / 1e6,
-                              intervals=intervals(frames), delivery=delivery(frames))
+                              intervals=intervals(frames), delivery=delivery(frames), crowding=crowding(frames))
         out.append(item)
         fights.append(used)
     for item, used in zip(out[1:], fights[1:]):
@@ -763,34 +892,46 @@ def show_contrast(items, out):
         lost = loss["missing"] + loss["no_store"] + loss["overflow"] + loss["over_limit"] + loss["gpu_error"]
         say(f"{n}  {i['file']} {i['clock'] or ''}  {'only here: ' + (' '.join(sorted(own - set.intersection(*given))) or 'nothing') if own else 'OPTIONS NOT RECORDED'}"
             f"  {loss['written']} frames{f', {lost} INCOMPLETE' if lost else ''}")
+        for name, count in i["also"].items():
+            say(f"   the same launch also wrote {name} with {count} frames, from another process. Not compared")
+        for w in warnings(None, i["ambiguous"]):
+            say("   " + w)
     lines = [("GPU ms", lambda s: s["gpu_ms"], 2), ("draws", lambda s: s["draws"], 0), ("passes", lambda s: s["passes"], 0),
              ("encode ms", lambda s: s["encode_ms"], 2),
              *((f"interval {k} ms", lambda s, k=k: s["intervals"][k + "_ms"], 2) for k in ("median", "p95", "p99", "max")),
              ("gaps over 25 ms a minute", lambda s: s["intervals"]["observed_s"] and s["intervals"]["over_25_ms"] * 60 / s["intervals"]["observed_s"], 1),
              ("past 20 ms, ms a minute", lambda s: s["intervals"]["excess_over_20_ms_per_minute"], 0),
              ("intervals observed %", lambda s: 100 * s["intervals"]["coverage"], 1),
+             ("GPU busy sum / elapsed %", lambda s: s["crowding"]["ratio"] and 100 * s["crowding"]["ratio"], 1),
              ("GPU end to display p50 ms", lambda s: s["delivery"]["p50_ms"], 2)]
     for part in ("quiet", "combat"):
         say(f"\n{part.capitalize():28}" + "".join(f"{n:>10}" for n in range(1, len(items) + 1)))
         for name, get, digits in lines:
             say(f"  {name:26}" + "".join(f"{number(get(i[part]), digits):>10}" for i in items))
+        for n, i in enumerate(items, 1):
+            for w in warnings(i[part]["crowding"]):
+                say(f"  {n}  {w}")
     for n, i in enumerate(items[1:], 2):
         v = i["against_first"]
         say(f"\nFight {n} against fight 1: {v['growth_ms']:+.2f} ms a frame. From passes {v['more_passes_ms']:+.2f}, pixels {v['more_pixels_ms']:+.2f}, "
             f"draws {v['more_draws_ms']:+.2f}, cost per draw {v['cost_per_draw_ms']:+.2f}. Largest changes first.")
         ledger(v["rows"], say)
-    say("\nTwo fights are never the same. Cost per draw also moves with the GPU clock and with what was on screen.")
+    say("\n" + ARITHMETIC)
+    say("Two fights are never the same. Cost per draw also moves with the GPU clock and with what was on screen.")
 
 
-def show(r, top, out):
+def show(r, top, out, whole=True):
+    """Print a result. whole=False stops after the overview."""
     def say(*a):
         print(*a, file=out)
     loss = r["losses"]
     say(f"Presents {loss['presents']}, written {loss['written']}, missing {loss['missing']}, "
         f"with passes {loss['frames_with_passes']} (slow {loss['slow']}). Sampled {loss['sampled_kept']} of {loss['sampled_due']} due.")
     bad = {k: loss[k] for k in ("no_store", "overflow", "over_limit", "no_display_result", "unfinished", "gpu_error",
-                                "missed_passes", "missed_copies", "untimed_passes", "torn_bytes") if loss[k]}
+                                "missed_passes", "missed_pipelines", "missed_copies", "untimed_passes", "unusable", "torn_bytes") if loss[k]}
     say("Losses:", ", ".join(f"{k} {v}" for k, v in bad.items()) or "none")
+    for w in warnings(None, r.get("ambiguous")):
+        say(w)
     if "log" in r:
         say("Against the interval log: matched {matched}, different {different}, only in the log {only_in_log}".format(**r["log"]))
 
@@ -802,7 +943,24 @@ def show(r, top, out):
             say(f"{name} intervals ms: median {v['median_ms']:.2f}, p95 {v['p95_ms']:.2f}, p99 {v['p99_ms']:.2f}, max {v['max_ms']:.1f}. "
                 f"Over 25/50/100: {v['over_25_ms']}/{v['over_50_ms']}/{v['over_100_ms']} of {v['count']}. "
                 f"Past 20 ms: {v['excess_over_20_ms_per_minute']:.0f} ms a minute. Observed {v['coverage']:.1%} of {v['span_s']:.0f} s.")
+    def crowd(name, v):
+        if v and v["pairs"]:
+            say(f"{name}GPU busy time adds up to {v['busy_ms']:.0f} ms in {v['elapsed_ms']:.0f} ms, {v['ratio']:.1%}. "
+                f"{v['overlapping']} of {v['pairs']} frames began before the previous one ended.")
+            for w in warnings(v):
+                say(name + w)
     times("All", r["intervals"])
+    crowd("", r.get("crowding"))
+    late = r.get("gaps")
+    if late:
+        say(f"\n{late['total']} intervals past {LONG_MS} ms." + (
+            f" The driver named a cause for {late['explained']}." if late["explained"] else
+            " This build logs no cause, so the columns only show where the late frame spent its time." if late["total"] else ""))
+        for g in late["longest"]:
+            say(f"t{g['ticket']} {g['at_s']:7.1f} s{' ' + g['clock'] if g['clock'] else ''} interval {g['interval_ms']:7.1f} | since the last request {g['request_step_ms']:7.1f} "
+                f"encode {g['encode_ms']:6.1f} gpu {g['gpu_ms']:6.1f} after GPU {number(g['after_gpu_ms'], 1):>6} | {g['cause'] or 'cause not logged'}")
+    if not whole:
+        return
     for name in ("quiet", "combat"):
         s = r[name]
         say(f"\n{name.capitalize()}: {s['from_s']:.0f}-{s['to_s']:.0f} s{' (' + '-'.join(s['clock']) + ')' if s['clock'] else ''}, {s['presents']} presents, {s['sampled']} sampled. GPU {s['gpu_ms']:.2f} ms, "
@@ -811,6 +969,10 @@ def show(r, top, out):
         times(name.capitalize(), s["intervals"])
         if "copies" not in s:
             continue
+        crowd("  ", s["crowding"])
+        if s["short_lists"]:
+            say(f"  {s['short_lists']} sampled frames overflowed the pipeline list. Their passes and times are complete. "
+                "Shader counts are too low there, and a compute or screen pass may appear under a second name.")
         d = s["delivery"]
         if d["frames"]:
             say(f"  GPU end to display ms: p10 {d['p10_ms']:.2f}, p50 {d['p50_ms']:.2f}, p90 {d['p90_ms']:.2f}. "
@@ -830,6 +992,7 @@ def show(r, top, out):
         for name, v in r["self_check"].items():
             say(f"Recorder {name}: " + ", ".join(f"{k} {x:.3f}" if k != "frames" else f"{x} frames" for k, x in v.items()))
     say(f"\nGrowth {r['growth_ms']:+.2f} ms a frame. Mean of sampled frames. +- is one standard error.")
+    say(ARITHMETIC)
     ledger(r["growth"][:top], say)
     say("\nShaders with the largest rise in draws a frame (counts, not cost)")
     for s in r["shaders"][:top]:
@@ -866,21 +1029,36 @@ def main():
                 with open(a.json, "x") as f:
                     json.dump(r, f, indent=1)
             return
-        capture = read(a.capture[0])
-        near = a.capture[0].with_name("Game.log")
-        if not a.log and capture.name in launches(near):
-            a.log = near
         if a.text:
             with open(a.text, "x") as f:
-                legacy_text(capture, f)
+                legacy_text(read(a.capture[0]), f)
             return
-        r = analyse(capture, a.quiet, a.combat, read(a.other) if a.other else None, a.log, a.top, a.frames)
-        show(r, a.top, sys.stdout)
-        if a.json:
+        near = a.capture[0].with_name("Game.log")
+        good, bad = usable(a.capture[0])
+        several, results = len(good) + len(bad) > 1, {}
+        if several:
+            print(f"This launch wrote {len(good) + len(bad)} files, one for each process that opened the renderer. The game is normally the longest.")
+        for name, why in bad:
+            print(f"passes.py: {name}: {why}", file=sys.stderr)
+        for capture in good:
+            if several:
+                print(f"\n==== {capture.name}, {len(capture.frames)} frames")
+            log = a.log or (near if launch_name(capture.name) in launches(near) else None)
+            try:
+                r = analyse(capture, a.quiet, a.combat, read(a.other) if a.other else None, log, a.top, a.frames)
+            except ValueError as e:
+                show(overview(capture, log)[0], a.top, sys.stdout, whole=False)
+                print(f"\nQuiet and busy parts were not compared. {e}")
+                continue
+            show(r, a.top, sys.stdout)
             for g in r["growth"]:
                 del g["key"]
+            results[capture.name] = r
+        if a.json and results:
             with open(a.json, "x") as f:
-                json.dump(r, f, indent=1)
+                json.dump(dict(files=results) if several else r, f, indent=1)
+        if not results:
+            sys.exit(1)
     except (OSError, ValueError) as e:
         sys.exit(f"passes.py: {e}")
 

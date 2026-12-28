@@ -74,12 +74,13 @@ def trial(work, name, arm, frames, rounds, interval, rule, extra=()):
 def check(work, name, rounds, extra=()):
     rows, want, capture, log = trial(work, name, "passes", 240, rounds, 0, "1,20000,256,0", extra)
     loss = passes.losses(capture)
-    both = passes.cross_check(capture, log)
+    _, lines, rows58 = passes.own_lines(capture, log)
+    both = passes.cross_check(capture, rows58)
     probe.require(len(want) == 125 and loss["presents"] >= 235 and loss["frames_with_passes"] == loss["written"] and not any(
         loss[k] for k in ("missing", "counted_lost", "missed_passes", "untimed_passes", "overflow", "unfinished")), str(loss))
     probe.require(both["matched"] >= 230 and not both["different"] and not both["only_in_log"], str(both))
     # The calls that reach no Metal command are counted on the Windows side.
-    rows12 = passes.hints(log)
+    rows12 = passes.hints(lines)
     probe.require(rows12 and all(d == 2 * n and a == n for n, d, a in rows12[1:]), f"Discards and aliasing barriers {rows12}")
     heads = [f.head for f in capture.frames[1:]]
     probe.require(all(h.waits == 1 for h in heads) and all(h.early == (h.ticket % 8 == 0) for h in heads),

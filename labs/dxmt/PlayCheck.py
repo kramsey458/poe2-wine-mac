@@ -446,6 +446,18 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(path.exists())
         self.assertIsNone(seen[2])
         self.args.passes = True
+        idle, out = play.wait_idle, io.StringIO()
+
+        def wait(root, env, timeout):
+            if timeout is None:  # The patcher and the game have both closed.
+                for end in ("", ".1"):
+                    Path(str(seen[-1]) + end).write_bytes(b"x")
+            return idle(root, env, timeout)
+        with patch.object(play, "environment", environment), patch.object(play, "wait_idle", wait), \
+                patch.object(play.time, "strftime", return_value="Passes-2.bin"), contextlib.redirect_stdout(out):
+            play.launch(self.args, ACCOUNT)
+        self.assertEqual([s.rsplit("/", 1)[-1] for s in out.getvalue().splitlines() if s.startswith("Pass capture /")],
+                         ["Passes-2.bin", "Passes-2.bin.1"])
         with patch.object(play.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 30)):
             with self.assertRaisesRegex(ValueError, "4 GiB"):
                 play.launch(self.args, ACCOUNT)
@@ -453,7 +465,7 @@ class Lifecycle(unittest.TestCase):
             write(self.args.profile / "Logs/Passes-1.bin", "older capture")
             with self.assertRaisesRegex(ValueError, "Wait"):
                 play.launch(self.args, ACCOUNT)
-        self.assertEqual(self.events.count("play"), 2)
+        self.assertEqual(self.events.count("play"), 3)
 
     def test_clean_and_grid(self):
         self.assemble()

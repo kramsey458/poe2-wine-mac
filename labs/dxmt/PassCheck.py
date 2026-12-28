@@ -26,7 +26,11 @@ def row(width, height, ms, draws=1, shader=1, color=70, depth=0, load=2, blended
                 blended=blended, buffer=buffer, queue=queue, kind=kind, overlap=overlap, placed=placed)
 
 
-def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, encode=2 * MS, copies=(), waits=0, early=0):
+def matches(capture, path):
+    return passes.cross_check(capture, passes.own_lines(capture, path)[2])
+
+
+def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, encode=2 * MS, copies=(), waits=0, early=0, missed=(0, 0, 0)):
     at = first = request + MS
     body, psos = b"", b""
     for i, r in enumerate(rows):
@@ -49,7 +53,7 @@ def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, enc
     head = passes.HEAD.pack(
         passes.FRAME, size, ticket, request - MS, request, shown, first, at, at - first if busy is None else int(busy * MS), 0,
         encode, request, sum(3 * r["draws"] for r in main), lost, sum(not r["kind"] for r in rows), sum(r["kind"] == 1 for r in rows),
-        sum(r["kind"] == 2 for r in rows), sum(r["draws"] for r in rows if not r["kind"]), 0, 0, 0, 1 if n else 0, n, n, 0, 0, 0, flags,
+        sum(r["kind"] == 2 for r in rows), sum(r["draws"] for r in rows if not r["kind"]), 0, 0, 0, 1 if n else 0, n, n, *missed, flags,
         len(copies), 0, waits, early)
     return head + buffers + body + psos
 
@@ -144,6 +148,112 @@ class PassCheck(unittest.TestCase):
         self.assertTrue(any(not f["detailed"] and not f["above_reference"] for f in top))
         self.assertEqual(sorted((f["gpu_ms"] for f in top), reverse=True), [f["gpu_ms"] for f in top])
 
+    def test_a_full_pipeline_list_does_not_drop_the_heaviest_frames(self):
+        over = passes.KEPT | passes.OVERFLOW
+        def growth(flags, missed, share=1):
+            fight = [pack(41 + i, FIGHT, START + (400 + i * 10) * MS, START + (415 + i * 10) * MS,
+                          flags if i % share == 0 else passes.KEPT, missed=missed if i % share == 0 else (0, 0, 0)) for i in range(40)]
+            c = passes.read_binary(capture(series(QUIET, 40) + fight))
+            return passes.analyse(c, "t1:t41", "t41:t81")
+        for share in (1, 2):
+            r = growth(over, (0, 300, 0), share)
+            self.assertEqual((r["combat"]["sampled"], r["combat"]["short_lists"]), (40, 40 // share))
+            self.assertAlmostEqual(r["growth_ms"], 6)
+        self.assertEqual((r["losses"]["missed_pipelines"], r["losses"]["unusable"]), (6000, 0))
+        text = io.StringIO()
+        passes.show(r, 5, text)
+        self.assertIn("20 sampled frames overflowed the pipeline list", text.getvalue())
+        # A pass without a row, without a time or in an unrecorded command buffer does count against the frame.
+        for flags, missed in ((over, (1, 0, 0)), (over, (0, 300, 1)), (over | passes.NO_BUFFER, (0, 0, 0)), (passes.KEPT | passes.GPU_ERROR, (0, 0, 0))):
+            r = growth(flags, missed, 2)
+            self.assertEqual((r["combat"]["sampled"], r["losses"]["unusable"]), (20, 20))
+            with self.assertRaisesRegex(ValueError, "Fewer than five"):
+                growth(flags, missed)
+
+    def test_overlapping_frames_are_called_out(self):
+        text = lambda r: (out := io.StringIO(), passes.show(r, 5, out))[0].getvalue()
+        apart = passes.analyse(passes.read_binary(capture(series(QUIET, 80))), "t1:t41", "t41:t81")
+        self.assertEqual((apart["crowding"]["pairs"], apart["crowding"]["overlapping"]), (79, 0))
+        self.assertAlmostEqual(apart["crowding"]["ratio"], .475)
+        self.assertIn("GPU busy time adds up to 375 ms in 790 ms, 47.5%. 0 of 79 frames", text(apart))
+        self.assertNotIn("WARNING", text(apart))
+        # FIGHT takes 10.75 ms and starts every 10 ms, so each frame shares .75 ms with the next one.
+        r = passes.analyse(passes.read_binary(capture(series(QUIET, 40) + series(FIGHT, 40, 41, at=START + 400 * MS))), "t1:t41", "t41:t81")
+        c = r["combat"]["crowding"]
+        self.assertEqual((c["pairs"], c["overlapping"], r["quiet"]["crowding"]["overlapping"]), (39, 39, 0))
+        self.assertAlmostEqual(c["ratio"], 1.075)
+        self.assertAlmostEqual(c["shared_ms"], 39 * .75)
+        self.assertIn("  WARNING: frames overlap on the GPU. 39 of 39 began", text(r))
+
+    def test_longest_gaps_and_the_place_for_their_causes(self):
+        frames, at = [], 0
+        for i in range(1, 101):
+            at += {30: 400, 60: 90, 61: 40}.get(i, 10)
+            shown = 0 if i == 60 else START + (at + 15) * MS
+            frames.append(pack(i, QUIET, START + at * MS, shown, passes.KEPT | (passes.DROPPED if i == 60 else 0), encode=(300 if i == 30 else 2) * MS))
+        c = passes.read_binary(capture(frames))
+        v = passes.gaps(c)
+        self.assertEqual([(g["ticket"], g["interval_ms"], g["request_step_ms"], g["encode_ms"], g["cause"]) for g in v["longest"]],
+                         [(30, 400, 400, 300, None), (61, 130, 130, 2, None)])
+        self.assertEqual((v["total"], v["explained"], v["longest"][0]["clock"]), (2, 0, c.clock(START + 300 * MS)))
+        self.assertEqual([g["interval_ms"] for g in v["longest"]], [passes.intervals(c.frames)["max_ms"], 130])
+        self.assertEqual(len(passes.gaps(c, count=1)["longest"]), 1)
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "Game.log"
+            path.write_bytes(b"x\nLABGAP n=30 cause=pipeline-compile ms=380.5 count=12\nLABGAP n=61 cause=load\nLABGAP n=62\nLABGAP n=5 cause=other\n")
+            r = passes.analyse(c, "t1:t29", "t62:t101", log=path)
+        self.assertEqual([g["cause"] for g in r["gaps"]["longest"]], ["pipeline-compile ms=380.5 count=12", "load"])
+        text = io.StringIO()
+        passes.show(r, 5, text)
+        self.assertIn("2 intervals past 25 ms. The driver named a cause for 2.", text.getvalue())
+        self.assertRegex(text.getvalue(), r"t30 .* interval   400\.0 \| since the last request   400\.0 encode  300\.0 .*\| pipeline-compile ms=380\.5")
+        r = passes.analyse(c, "t1:t29", "t62:t101")
+        text = io.StringIO()
+        passes.show(r, 5, text)
+        self.assertIn("This build logs no cause", text.getvalue())
+        self.assertIn("cause not logged", text.getvalue())
+
+    def test_every_process_of_a_launch_is_reported(self):
+        # The patcher draws a few frames and then hands over to the game, which gets the name with .1.
+        game = series(QUIET, 40, at=START + 9000 * MS) + series(FIGHT, 80, 41, at=START + 9400 * MS)
+        rows = lambda data: b"".join(line(n=x.ticket, req=x.request // 1000, show=x.shown // 1000, end=x.last // 1000)
+                                     for x in (f.head for f in passes.read_binary(data).frames[1:]))
+        patcher, game = capture(series(QUIET, 8)), capture(game)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            first = folder / "Passes-1.bin"
+            first.write_bytes(patcher)
+            (folder / "Passes-1.bin.1").write_bytes(game)
+            (folder / "Passes-1.bin.2").write_bytes(b"")
+            (folder / "Passes-2.bin").write_bytes(game)
+            (folder / "Game.log").write_bytes(
+                b"LABRUN Passes-1.bin driver=1 X=1\n" + rows(patcher) + b"LABGAP n=5 cause=patcher\n" + rows(game) +
+                b"info:  LABHINTS presents=60 discards=60 aliases=0\nLABHITCH ambiguous=1\n\nLABRUN Passes-2.bin driver=1 X=1\n" + rows(game))
+            self.assertEqual([p.name for p in passes.family(first)], ["Passes-1.bin", "Passes-1.bin.1", "Passes-1.bin.2"])
+            self.assertEqual([p.name for p in passes.family(folder / "Passes-1.bin.1")], ["Passes-1.bin.1"])
+            run = lambda *a: subprocess.run([sys.executable, "-IB", str(HERE / "passes.py"), *map(str, a)], capture_output=True, text=True, timeout=30)
+            r = run(first, "--quiet", "t1:t41", "--combat", "t41:t200", "--json", folder / "a.json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("This launch wrote 3 files", r.stdout)
+            self.assertIn("Passes-1.bin.2: The capture is empty.", r.stderr)
+            long, short = r.stdout.split("\n==== ")[1:]  # the game first
+            self.assertTrue(long.startswith("Passes-1.bin.1, 120 frames") and short.startswith("Passes-1.bin, 8 frames"))
+            for text in ("Against the interval log: matched 119, different 0, only in the log 0", "Options: driver=1 X=1", "DiscardResource 1.00",
+                         "WARNING: a second window or layer presented (LABHITCH ambiguous=1). The recording stops there."):
+                self.assertIn(text, long)
+            self.assertIn("0 intervals past 25 ms.", short)
+            self.assertIn("Quiet and busy parts were not compared. Fewer than five", short)
+            data = json.loads((folder / "a.json").read_text())["files"]
+            self.assertEqual(list(data), ["Passes-1.bin.1"])
+            self.assertTrue(data["Passes-1.bin.1"]["ambiguous"])
+            r = run(first, folder / "Passes-2.bin", "--quiet", "t1:t41,t1:t41", "--combat", "t41:t200,t41:t200")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("the same launch also wrote Passes-1.bin with 8 frames", r.stdout)
+            self.assertIn("Fight 2 against fight 1: +0.00 ms", r.stdout)
+            self.assertEqual(r.stdout.count("(LABHITCH ambiguous=1)"), 1)
+            self.assertEqual(r.stdout.count("frames overlap on the GPU"), 2)
+            self.assertNotIn("OPTIONS NOT RECORDED", r.stdout)
+
     def test_intervals_count_only_what_was_seen(self):
         shown = [100, 110, 120, 150, 210, 320, None, 340, 0, 370, 380]  # ms. None was dropped, 0 has no result
         frames = [pack(i + 1, QUIET, START + i * 10 * MS, (s or 0) * MS,
@@ -230,11 +340,11 @@ class PassCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "Game.log"
             path.write_bytes(b"other\n" + log)
-            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=0, only_in_log=0))
+            self.assertEqual(matches(c, path), dict(matched=4, different=0, only_in_log=0))
             path.write_bytes(line(n=2, show=5, end=5) + line(n=7) + log)  # an earlier launch
-            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=0, only_in_log=0))
+            self.assertEqual(matches(c, path), dict(matched=4, different=0, only_in_log=0))
             path.write_bytes(line(n=2, show=5, end=5) + b"".join(log.splitlines(True)[1:]) + line(n=9))
-            self.assertEqual(passes.cross_check(c, path), dict(matched=4, different=1, only_in_log=1))
+            self.assertEqual(matches(c, path), dict(matched=4, different=1, only_in_log=1))
 
     def test_the_log_names_the_launch_of_a_capture(self):
         c = passes.read_binary(capture(series(QUIET, 5)))
@@ -249,13 +359,14 @@ class PassCheck(unittest.TestCase):
             self.assertEqual(passes.launches(path), {"a.bin": "driver=1 X=1", "b.bin": "driver=1 X=1 Y=2"})
             self.assertEqual(passes.launches(path.with_name("none")), {})
             c.name = "a.bin"  # The first of three launches after an older one.
-            self.assertEqual(passes.cross_check(c, path), dict(matched=5, different=0, only_in_log=0))
-            self.assertEqual((passes.hints(path, "a.bin"), passes.hints(path, "b.bin")), ([(60, 60, 0)], [(120, 60, 0)]))
+            self.assertEqual(matches(c, path), dict(matched=5, different=0, only_in_log=0))
+            self.assertEqual(passes.hints(passes.own_lines(c, path)[1]), [(60, 60, 0)])
             c.name = "b.bin"
-            self.assertEqual(passes.cross_check(c, path), dict(matched=2, different=2, only_in_log=0))
+            self.assertEqual(matches(c, path), dict(matched=2, different=2, only_in_log=0))
+            self.assertEqual(passes.hints(passes.own_lines(c, path)[1]), [(120, 60, 0)])
             c.name = "c.bin"
             with self.assertRaisesRegex(ValueError, "does not mention c.bin"):
-                passes.cross_check(c, path)
+                matches(c, path)
 
     def test_recordings_side_by_side(self):
         dear = [dict(r, ms=r["ms"] * (2 if r["shader"] == 7 else 1)) for r in FIGHT]
@@ -350,7 +461,11 @@ class PassCheck(unittest.TestCase):
             data = json.loads((folder / "a.json").read_text())
             self.assertEqual(len(data["heaviest"]), 60)
             self.assertAlmostEqual(data["growth_ms"], 6)
-            self.assertNotEqual(run("--quiet", "5:1", "--combat", "1:2").returncode, 0)
+            self.assertIn("They show where time went, not why.", r.stdout)
+            r = run("--quiet", "5:1", "--combat", "1:2")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("Invalid range 5:1", r.stdout)
+            self.assertIn("intervals past 25 ms.", run().stdout)  # too short to divide, still worth reading
             (folder / "a.bin").write_bytes(b"")
             self.assertIn("empty", run().stderr)
 

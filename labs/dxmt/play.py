@@ -445,7 +445,10 @@ def launch(args, account):
                                    stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         wait_idle(root, env, None)  # Include a patcher handoff under this prefix.
         if passes:
-            print("Pass capture", passes if passes.is_file() else "was not written. See Logs/Game.log.")
+            # The patcher and the game each write a file if both opened the renderer.
+            files = sorted(p for p in passes.parent.glob(passes.name + "*") if p.is_file())
+            for path in files or ["was not written. See Logs/Game.log."]:
+                print("Pass capture", path)
             print("Recorded with", run, flush=True)
         require(child.returncode == 0, "Client exited with an error. Inspect the private Logs/Game.log.")
 

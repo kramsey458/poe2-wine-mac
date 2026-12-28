@@ -561,6 +561,99 @@ static int offscreen(const char *mode) {
   return 0;
 }
 
+// A pass of its own for a thread that is not the renderer's.
+struct side_pass { struct target t; struct pass p; const struct wmtcmd_base *again; };
+static struct side_pass *side_pass(unsigned first) {
+  struct side_pass *s = calloc(1, sizeof(*s));
+  s->t = target(WMTPixelFormatRGBA8Unorm, 256, 256, 1);
+  obj_handle_t pso[4];
+  char name[32];
+  for (unsigned i = 0; i < 4; ++i) {
+    snprintf(name, sizeof(name), "ps_main%08x", 0xa0000000u + (first + i) % W_VARIANTS);
+    pso[i] = pipeline("vs_main", name, &s->t, 1, 0, false);
+  }
+  open_pass(&s->p, 0, &s->t, 1, NULL, true, false);
+  for (unsigned i = 0; i < 2; ++i) { use(&s->p, pso[i], true); draw(&s->p, 10, 1, false, false, false); }
+  tail = (struct wmtcmd_base **)&s->again; // two new pipelines, then an old one
+  for (unsigned i = 0; i < 3; ++i) { use(&s->p, pso[i < 2 ? i + 2 : 0], i < 2); draw(&s->p, 10, 1, false, false, false); }
+  return s;
+}
+static void side_encode(obj_handle_t cmd, const struct side_pass *s) {
+  const obj_handle_t encoder = number(_MTLCommandBuffer_renderCommandEncoder, cmd, (uint64_t)&s->p.info);
+  encode(_MTLRenderCommandEncoder_encodeCommands, encoder, s->p.head);
+  encode(_MTLRenderCommandEncoder_encodeCommands, encoder, s->again);
+  plain(_MTLCommandEncoder_endEncoding, encoder);
+}
+static void step(double *shown) {
+  dispatch_semaphore_wait(flight, DISPATCH_TIME_FOREVER);
+  Quiet *q = quiet(0);
+  frame(q, NULL);
+  drain();
+  answer(q, *shown += .010);
+}
+// A pass stays open on another thread while the renderer presents. Its frame
+// is given up after 48 more, and after 64 its slot belongs to a new frame. The
+// thread goes on with the open pass at the first point and adds one at the second.
+static void late(void) {
+  const dispatch_semaphore_t parked = dispatch_semaphore_create(0), go = dispatch_semaphore_create(0);
+  const obj_handle_t other = number(_MTLDevice_newCommandQueue, (obj_handle_t)device, 32);
+  const struct side_pass *s = side_pass(3);
+  double shown = CACurrentMediaTime() + 1;
+  begin();
+  for (unsigned i = 1; i <= 80; ++i) {
+    if (i == 2)
+      [NSThread detachNewThreadWithBlock:^{ @autoreleasepool {
+        const obj_handle_t cmd = make(_MTLCommandQueue_commandBuffer, other);
+        const obj_handle_t encoder = number(_MTLCommandBuffer_renderCommandEncoder, cmd, (uint64_t)&s->p.info);
+        encode(_MTLRenderCommandEncoder_encodeCommands, encoder, s->p.head);
+        dispatch_semaphore_signal(parked);
+        dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+        encode(_MTLRenderCommandEncoder_encodeCommands, encoder, s->again);
+        plain(_MTLCommandEncoder_endEncoding, encoder);
+        dispatch_semaphore_signal(parked);
+        dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+        side_encode(cmd, s);
+        plain(_MTLCommandBuffer_commit, cmd);
+        plain(_MTLCommandBuffer_waitUntilCompleted, cmd);
+        dispatch_semaphore_signal(parked);
+      } }];
+    if (i == 57 || i == 66) {
+      dispatch_sync(p_worker, ^{});
+      dispatch_semaphore_signal(go);
+    }
+    if (i == 2 || i == 57 || i == 66) dispatch_semaphore_wait(parked, DISPATCH_TIME_FOREVER);
+    step(&shown);
+  }
+  finish();
+}
+// Four queues on four threads next to the renderer. Each thread alternates
+// between two command buffers, so their passes interleave in one store.
+static void threads(void) {
+  __block _Atomic(bool) stop = false;
+  const dispatch_group_t group = dispatch_group_create();
+  double shown = CACurrentMediaTime() + 1;
+  begin();
+  for (unsigned k = 0; k < 4; ++k) {
+    const struct side_pass *s = side_pass(3 * k);
+    const obj_handle_t other = number(_MTLDevice_newCommandQueue, (obj_handle_t)device, 32);
+    dispatch_group_enter(group);
+    [NSThread detachNewThreadWithBlock:^{
+      while (!atomic_load(&stop)) @autoreleasepool {
+        const obj_handle_t cmd[2] = {make(_MTLCommandQueue_commandBuffer, other), make(_MTLCommandQueue_commandBuffer, other)};
+        for (unsigned i = 0; i < 4; ++i) side_encode(cmd[i & 1], s);
+        for (unsigned i = 0; i < 2; ++i) plain(_MTLCommandBuffer_commit, cmd[i]);
+        plain(_MTLCommandBuffer_waitUntilCompleted, cmd[1]);
+        usleep(500);
+      }
+      dispatch_group_leave(group);
+    }];
+  }
+  for (unsigned i = 1; i <= 60; ++i) step(&shown);
+  atomic_store(&stop, true);
+  dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+  finish();
+}
+
 struct sample { double wall, cpu, all, begin; };
 static double *displays;
 // Arms: 0 no recording, 1 frame intervals only, 2 frame intervals and passes.
@@ -664,6 +757,12 @@ int main(int argc, char **argv) {
     draw(&present, 1, 1, false, false, false);
     truth();
     if (!strcmp(argv[1], "cost")) { cost(); return 0; }
+    if (!strcmp(argv[1], "late") || !strcmp(argv[1], "threads")) {
+      (argv[1][0] == 'l' ? late : threads)();
+      for (unsigned i = 0; i < 8 && p_worker; ++i) dispatch_sync(p_worker, ^{});
+      printf("PIXELS %016llx\n", (unsigned long long)pixels());
+      return 0;
+    }
     if (strcmp(argv[1], "screen")) return offscreen(argv[1]);
     const unsigned cycles = atoi(argv[2]), length = atoi(argv[3]);
     const bool sync = atoi(argv[4]);

@@ -24,9 +24,12 @@ FIELDS = "kind width height samples colors format0 format1 depth load store draw
          "depth_writes instances render resolve placed vertices".split()
 
 
-def build(source, folder, arch):
+SANITIZERS = {"address": ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-g"], "thread": ["-fsanitize=thread", "-g"]}
+
+
+def build(source, folder, arch, sanitize=None):
     metal = source.resolve(strict=True) / "winemetal"
-    flags = ["/usr/bin/clang", "-arch", arch]
+    flags = ["/usr/bin/clang", "-arch", arch, *SANITIZERS.get(sanitize, ())]
     code, exe, stubs = folder / "check.o", folder / "check", folder / "stubs.c"
     subprocess.run([*flags, "-ObjC", "-std=gnu11", "-O2", "-UNDEBUG", "-Wall", "-Werror", "-Wno-deprecated-declarations",
                     "-Wno-unused-function", "-Wno-nullability-completeness", "-I", metal, "-I", metal / "unix",
@@ -47,6 +50,7 @@ class Run:
         self.path = folder / f"{mode}.{rule}.{hitches}.{record}.bin"
         env = {k: v for k, v in os.environ.items() if not k.startswith("DXMT_")}
         env.setdefault("MTL_DEBUG_LAYER", "0" if mode in ("screen", "cost") else "1")
+        env.update(ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="exitcode=66")  # Any report fails the case.
         if hitches:
             env["DXMT_LAB_HITCHES"] = hitches
         if record:
@@ -124,7 +128,7 @@ def functional(exe, folder):
         assert (h.waits, h.early) == (1 + (t % 8 == 4), t % 8 == 0), (t, h.waits, h.early)
     log = folder / "truth.log"
     log.write_bytes(r.err)
-    both = passes.cross_check(r.capture, log)
+    both = passes.cross_check(r.capture, passes.own_lines(r.capture, log)[2])
     assert both == dict(matched=39, different=0, only_in_log=0), both
     gaps = passes.intervals(r.frames)
     assert gaps["count"] == 39 and abs(gaps["median_ms"] - 10) < .01 and gaps["over_25_ms"] == 1 and gaps["coverage"] == 1
@@ -181,6 +185,37 @@ def functional(exe, folder):
     late = [t for t, h in r.heads.items() if h.flags & passes.UNFINISHED]
     assert late == [5] and len(r.frames) == max(r.heads) and r.pixels == plain.pixels, late
     print("PASS a command buffer that never runs is dropped, not awaited")
+
+    r = Run(exe, folder, "late")
+    late = [t for t, h in r.heads.items() if h.flags & passes.UNFINISHED]
+    assert late == [2] and sorted(r.heads) == list(range(1, 81)) and r.pixels == plain.pixels, late
+    for f in r.frames:  # Above all frame 66, which has the slot of frame 2.
+        if f.head.flags & passes.NO_STORE:  # Nothing is written while frame 2 is awaited, so storage runs out.
+            assert 2 < f.head.ticket < 52 and not f.kept
+        elif f.head.ticket != 2:
+            check_rows(r, f)
+    print("PASS a pass that outlives its frame, and then its slot, changes no other frame")
+
+    r = Run(exe, folder, "threads")
+    loss = passes.losses(r.capture)
+    assert sorted(r.heads) == list(range(1, 61)) and not loss["missed_passes"] and r.pixels == plain.pixels, loss
+    side = 0
+    for f in r.frames:
+        rows, own = f.rows(), {}
+        for p in f.psos():
+            own.setdefault(p[0], []).append(p)
+        assert len(rows) >= len(r.truth) + 1
+        for i, x in enumerate(rows):
+            entries = own.get(i, [])
+            assert len(entries) == x.pipelines and len({p[2:4] for p in entries}) == x.pipelines, (f.head.ticket, i)
+            assert sum(p[4] for p in entries) == (x.draws if x.kind != 2 else 0), (f.head.ticket, i)
+            if (x.width, x.height, x.kind) == (256, 256, 0):
+                assert (x.draws, x.switches, x.pipelines) == (5, 5, 4) and sorted(p[4] for p in entries) == [1, 1, 1, 2]
+                side += 1
+        main = [x for x in rows if x.kind != 2 and (x.width, x.height) != (256, 256)]
+        assert [(x.width, x.draws, x.pipelines) for x in main] == [(t["width"], t["draws"], t["pipelines"]) for t in r.truth]
+    assert side > 200, side
+    print(f"PASS {side} passes from four other threads keep their own draws and pipelines")
 
     r = Run(exe, folder, "halt")
     assert r.pixels == plain.pixels and max(r.heads) == 20 and b"LABHITCH ambiguous=1" in r.err
@@ -252,6 +287,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Patched renderer src directory from the source build")
     parser.add_argument("--arch", choices=("x86_64", "arm64"), default="x86_64")
+    parser.add_argument("--sanitize", choices=SANITIZERS, help="Build the checks with a sanitizer. Any report fails")
     parser.add_argument("--measure", type=int, metavar="CYCLES", help="Measure the cost instead. Opens a small window")
     parser.add_argument("--calls", action="store_true", help="Time single recorder calls instead")
     parser.add_argument("--length", type=int, default=96, help="Frames in each block")
@@ -259,7 +295,7 @@ def main():
     parser.add_argument("--keep", type=Path, help="New folder for the program and its output")
     args = parser.parse_args()
     with place(args.keep) as folder:
-        exe = build(args.source, folder, args.arch)
+        exe = build(args.source, folder, args.arch, args.sanitize)
         if args.calls:
             r = Run(exe, folder, "cost")
             print(args.arch, *(s[5:].replace(" ", " ns ", 1) for s in r.out.splitlines() if s.startswith("COST ")), sep="\n")
@@ -267,7 +303,7 @@ def main():
             print(args.arch, measure(exe, folder, args.measure, args.length, args.sync))
         else:
             functional(exe, folder)
-            print(f"PASS {args.arch}")
+            print(f"PASS {args.arch}" + (f" with the {args.sanitize} sanitizer" if args.sanitize else ""))
 
 
 if __name__ == "__main__":

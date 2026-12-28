@@ -79,7 +79,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -585,8 +587,835 @@ static struct h_stamp h_stamp_get(uintptr_t cookie, uint64_t ticket) {
+@@ -585,8 +587,840 @@ static struct h_stamp h_stamp_get(uintptr_t cookie, uint64_t ticket) {
    return (struct h_stamp){0};
  }
  // End submission stamps
@@ -101,7 +101,7 @@
 +       P_QUEUES = 8, P_TAGS = 1 << 16, P_LATE = 32, P_STUCK = 48 };
 +enum { P_RENDER, P_COMPUTE, P_BLIT };
 +enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
-+       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512 };
++       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024 };
 +enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16 };
 +enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
 +
@@ -138,8 +138,15 @@
 +_Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && sizeof(struct p_buffer) == 40 &&
 +               sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24, "Capture layout");
 +
++// The counts live here, not in the frame. A pass can stay open on another
++// thread until its frame is given up and the slot serves a new one. It keeps
++// this store then, and such a store is never handed out again.
 +struct p_store {
 +  id<MTLCounterSampleBuffer> samples;
++  _Atomic(uint32_t) row_count, pso_count, copy_count;
++  // One more than the previous entry of the same pass, or 0. A pass is encoded
++  // by one thread, so that thread alone reads and writes its entries.
++  uint16_t prior_pso[P_PSOS], prior_copy[P_COPIES];
 +  struct p_row rows[P_ROWS];
 +  struct p_pso psos[P_PSOS];
 +  struct p_copy copies[P_COPIES];
@@ -147,7 +154,6 @@
 +struct p_frame {
 +  struct p_head head;
 +  struct p_store *store;
-+  _Atomic(uint32_t) rows, psos, copies;
 +  uint32_t open, buffer_count, queue;
 +  bool closed, answered;
 +  struct p_buffer buffers[P_BUFFERS];
@@ -155,12 +161,12 @@
 +struct p_pending { uintptr_t cmd; struct p_frame *frame; uint32_t buffer, queue; };
 +struct p_live {
 +  uintptr_t cmd;
-+  struct p_frame *frame;
++  struct p_store *store;
 +  uint32_t buffer, queue;
 +  obj_handle_t encoder, pipeline;
 +  struct p_row *row;
 +  struct p_pso *pso;
-+  uint32_t first_pso, first_copy, state;
++  uint32_t last_pso, last_copy, state;
 +  bool depth;
 +};
 +// Handle to numbers. Written at creation. A reused address is overwritten.
@@ -346,9 +352,6 @@
 +  if (p_next - p_tail >= P_FRAMES) return;
 +  struct p_frame *f = &p_frames[p_next % P_FRAMES];
 +  f->head = (struct p_head){0};
-+  atomic_store_explicit(&f->rows, 0, memory_order_relaxed);
-+  atomic_store_explicit(&f->psos, 0, memory_order_relaxed);
-+  atomic_store_explicit(&f->copies, 0, memory_order_relaxed);
 +  f->open = f->buffer_count = f->queue = 0;
 +  f->closed = f->answered = false;
 +  f->store = NULL;
@@ -357,6 +360,11 @@
 +  if (phase == 1 || phase == 2) f->head.flags = P_PAUSED;
 +  else if (p_free_count) f->store = p_free[--p_free_count];
 +  else f->head.flags = P_NO_STORE;
++  if (f->store) {
++    atomic_store_explicit(&f->store->row_count, 0, memory_order_relaxed);
++    atomic_store_explicit(&f->store->pso_count, 0, memory_order_relaxed);
++    atomic_store_explicit(&f->store->copy_count, 0, memory_order_relaxed);
++  }
 +  ++p_next;
 +  p_open = f;
 +}
@@ -380,14 +388,14 @@
 +  const unsigned q = p_queue_locked(queue);
 +  if (q == p_queue_count && q < P_QUEUES) p_queues[p_queue_count++].queue = queue;
 +  if (f && (q == P_QUEUES || p_pending_count == P_PENDING || f->buffer_count == P_BUFFERS)) {
-+    f->head.flags |= P_OVERFLOW;
++    f->head.flags |= P_OVERFLOW | P_NO_BUFFER;
 +  } else if (f) {
 +    const unsigned i = f->buffer_count++;
 +    f->buffers[i] = (struct p_buffer){.begin = now, .queue = q};
 +    if (!i) f->head.begin = now;
 +    ++f->open;
 +    p_pendings[p_pending_count++] = (struct p_pending){(uintptr_t)cmd, f, i, q};
-+    p_now = (struct p_live){.cmd = (uintptr_t)cmd, .frame = f, .buffer = i, .queue = q};
++    p_now = (struct p_live){.cmd = (uintptr_t)cmd, .store = f->store, .buffer = i, .queue = q};
 +  }
 +  os_unfair_lock_unlock(&p_lock);
 +}
@@ -398,13 +406,13 @@
 +}
 +// Another command buffer may have been made on this thread in between.
 +static bool p_resume(uintptr_t cmd) {
-+  if (p_now.cmd == cmd) return p_now.frame != NULL;
++  if (p_now.cmd == cmd) return p_now.store != NULL;
 +  p_now = (struct p_live){.cmd = cmd};
 +  os_unfair_lock_lock(&p_lock);
 +  const struct p_pending *p = p_find_locked(cmd);
-+  if (p) p_now = (struct p_live){.cmd = cmd, .frame = p->frame, .buffer = p->buffer, .queue = p->queue};
++  if (p) p_now = (struct p_live){.cmd = cmd, .store = p->frame->store, .buffer = p->buffer, .queue = p->queue};
 +  os_unfair_lock_unlock(&p_lock);
-+  return p != NULL;
++  return p_now.store != NULL;
 +}
 +static void p_done(id<MTLCommandBuffer> cmd, uint64_t status, bool polled) {
 +  if (!p_on() || !p_ready || status < MTLCommandBufferStatusCompleted) return;
@@ -492,19 +500,16 @@
 +static struct p_row *p_row(id<MTLCommandBuffer> cmd, unsigned kind, unsigned *sample) {
 +  if (!p_on() || !p_ready || !p_resume((uintptr_t)cmd)) return NULL;
 +  struct p_live *t = &p_now;
-+  struct p_frame *f = t->frame;
++  struct p_store *s = t->store;
 +  t->row = NULL;
 +  t->pso = NULL;
 +  t->encoder = t->pipeline = 0;
 +  t->depth = false;
-+  t->state = 0;
-+  if (!f->store) return NULL;
-+  const uint32_t i = atomic_fetch_add_explicit(&f->rows, 1, memory_order_relaxed);
++  t->last_pso = t->last_copy = t->state = 0;
++  const uint32_t i = atomic_fetch_add_explicit(&s->row_count, 1, memory_order_relaxed);
 +  if (i >= P_ROWS) return NULL;
 +  *sample = 4 * i;
-+  t->first_pso = atomic_load_explicit(&f->psos, memory_order_relaxed);
-+  t->first_copy = atomic_load_explicit(&f->copies, memory_order_relaxed);
-+  t->row = &f->store->rows[i];
++  t->row = &s->rows[i];
 +  *t->row = (struct p_row){.kind = kind, .queue = t->queue, .buffer = t->buffer};
 +  return t->row;
 +}
@@ -546,7 +551,7 @@
 +  if (info->visibility_buffer) r->flags |= P_ROW_VISIBILITY;
 +  if (info->tile_width) r->flags |= P_ROW_SMALL_TILES;
 +  MTLRenderPassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
-+  a.sampleBuffer = p_now.frame->store->samples;
++  a.sampleBuffer = p_now.store->samples;
 +  a.startOfVertexSampleIndex = s;
 +  a.endOfVertexSampleIndex = s + 1;
 +  a.startOfFragmentSampleIndex = s + 2;
@@ -561,7 +566,7 @@
 +  MTLComputePassDescriptor *d = [[MTLComputePassDescriptor alloc] init];
 +  d.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
 +  MTLComputePassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
-+  a.sampleBuffer = p_now.frame->store->samples;
++  a.sampleBuffer = p_now.store->samples;
 +  a.startOfEncoderSampleIndex = s + 2;
 +  a.endOfEncoderSampleIndex = s + 3;
 +  id<MTLComputeCommandEncoder> encoder = [cmd computeCommandEncoderWithDescriptor:d];
@@ -573,7 +578,7 @@
 +  if (!p_row(cmd, P_BLIT, &s)) return nil;
 +  MTLBlitPassDescriptor *d = [[MTLBlitPassDescriptor alloc] init];
 +  MTLBlitPassSampleBufferAttachmentDescriptor *a = d.sampleBufferAttachments[0];
-+  a.sampleBuffer = p_now.frame->store->samples;
++  a.sampleBuffer = p_now.store->samples;
 +  a.startOfEncoderSampleIndex = s + 2;
 +  a.endOfEncoderSampleIndex = s + 3;
 +  id<MTLBlitCommandEncoder> encoder = [cmd blitCommandEncoderWithDescriptor:d];
@@ -592,20 +597,19 @@
 +  const struct p_tag *tag = p_get(handle);
 +  const uint32_t shader = tag ? (uint32_t)tag->a : 0, pipeline = tag ? (uint32_t)tag->b : 0;
 +  t->state = tag ? (uint32_t)(tag->a >> 32) : 0;
-+  struct p_frame *f = t->frame;
-+  const uint16_t row = t->row - f->store->rows;
-+  uint32_t n = atomic_load_explicit(&f->psos, memory_order_relaxed);
-+  if (n > P_PSOS) n = P_PSOS;
-+  while (n-- > t->first_pso) {
-+    struct p_pso *p = &f->store->psos[n];
-+    if (p->row == row && p->pipeline == pipeline && p->shader == shader) { t->pso = p; return; }
++  struct p_store *s = t->store;
++  for (uint32_t n = t->last_pso; n; n = s->prior_pso[n - 1]) {
++    struct p_pso *p = &s->psos[n - 1];
++    if (p->pipeline == pipeline && p->shader == shader) { t->pso = p; return; }
 +  }
 +  ++t->row->pipelines;
 +  t->row->shaders += (uint32_t)p_mix(shader + 1ull);
-+  const uint32_t i = atomic_fetch_add_explicit(&f->psos, 1, memory_order_relaxed);
++  const uint32_t i = atomic_fetch_add_explicit(&s->pso_count, 1, memory_order_relaxed);
 +  if (i >= P_PSOS) return;
-+  t->pso = &f->store->psos[i];
-+  *t->pso = (struct p_pso){.row = row, .state = t->state, .shader = shader, .pipeline = pipeline};
++  s->prior_pso[i] = t->last_pso;
++  t->last_pso = i + 1;
++  t->pso = &s->psos[i];
++  *t->pso = (struct p_pso){.row = t->row - s->rows, .state = t->state, .shader = shader, .pipeline = pipeline};
 +}
 +static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsigned indirect) {
 +  struct p_row *r = t->row;
@@ -699,24 +703,25 @@
 +    if (width < side[i].width >> level || height < side[i].height >> level) c.flags &= ~P_COPY_WHOLE;
 +    if (p_placed(side[i])) c.flags |= P_COPY_SOURCE_PLACED << i;
 +  }
-+  struct p_frame *f = t->frame;
-+  c.row = t->row - f->store->rows;
++  struct p_store *s = t->store;
++  c.row = t->row - s->rows;
 +  c.width = width;
 +  c.height = height;
 +  c.source = side[0] ? side[0].pixelFormat : 0;
 +  c.target = side[1] ? side[1].pixelFormat : 0;
 +  c.pixels = width * height * depth;
-+  uint32_t n = atomic_load_explicit(&f->copies, memory_order_relaxed);
-+  if (n > P_COPIES) n = P_COPIES;
-+  while (n-- > t->first_copy) {
-+    struct p_copy *p = &f->store->copies[n];
++  for (uint32_t n = t->last_copy; n; n = s->prior_copy[n - 1]) {
++    struct p_copy *p = &s->copies[n - 1];
 +    if (memcmp(p, &c, offsetof(struct p_copy, count))) continue;
 +    ++p->count;
 +    p->pixels += c.pixels;
 +    return;
 +  }
-+  const uint32_t i = atomic_fetch_add_explicit(&f->copies, 1, memory_order_relaxed);
-+  if (i < P_COPIES) f->store->copies[i] = c;
++  const uint32_t i = atomic_fetch_add_explicit(&s->copy_count, 1, memory_order_relaxed);
++  if (i >= P_COPIES) return;
++  s->prior_copy[i] = t->last_copy;
++  t->last_copy = i + 1;
++  s->copies[i] = c;
 +}
 +static void p_walk_blit(obj_handle_t encoder, const struct wmtcmd_base *next) {
 +  struct p_live *t = &p_now;
@@ -810,8 +815,8 @@
 +    if (own && (!h->first || b->start < h->first)) h->first = b->start;
 +    wmt_add_time(own ? main_ : rest, own ? &mains : &rests, P_BUFFERS, b->start, b->end, own ? &h->busy : &h->others);
 +  }
-+  const uint32_t made = atomic_load_explicit(&f->rows, memory_order_acquire), psos = atomic_load(&f->psos),
-+                 copies = atomic_load(&f->copies);
++  const uint32_t made = s ? atomic_load_explicit(&s->row_count, memory_order_acquire) : 0,
++                 psos = s ? atomic_load(&s->pso_count) : 0, copies = s ? atomic_load(&s->copy_count) : 0;
 +  const uint32_t rows = made < P_ROWS ? made : P_ROWS;
 +  h->missed_rows = made - rows;
 +  h->missed_psos = psos > P_PSOS ? psos - P_PSOS : 0;
@@ -915,7 +920,7 @@
    if (!h_stamp_active() || !objc_getAssociatedObject(cmd.commandQueue, &h_queue_key)) {
      [cmd commit];
      return;
-@@ -620,9 +1449,14 @@ static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
+@@ -620,9 +1454,14 @@ static void h_submit(id<MTLCommandBuffer> cmd, id<MTLDrawable> drawable) {
    }
    os_unfair_lock_unlock(&h_lock);
    if (warn) fprintf(stderr,"\nLABHITCH ambiguous=1\n");
@@ -931,7 +936,7 @@
  }
  static void h_status(id<MTLCommandBuffer> cmd, uint64_t status) {
    if (status < MTLCommandBufferStatusCompleted || !h_on() ||
-@@ -639,6 +1473,7 @@ _MTLCommandBuffer_status(void *obj) {
+@@ -639,6 +1478,7 @@ _MTLCommandBuffer_status(void *obj) {
    struct unixcall_generic_obj_uint64_ret *params = obj;
    params->ret = [(id<MTLCommandBuffer>)params->handle status];
    h_status((id<MTLCommandBuffer>)params->handle, params->ret);
@@ -939,7 +944,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -646,6 +1481,7 @@ static NTSTATUS
+@@ -646,6 +1486,7 @@ static NTSTATUS
  _MTLDevice_newSharedEvent(void *obj) {
    struct unixcall_generic_obj_obj_ret *params = obj;
    params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newSharedEvent];
@@ -947,7 +952,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -660,6 +1496,7 @@ static NTSTATUS
+@@ -660,6 +1501,7 @@ static NTSTATUS
  _MTLCommandBuffer_encodeSignalEvent(void *obj) {
    struct unixcall_generic_obj_obj_uint64_noret *params = obj;
    [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
@@ -955,7 +960,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -753,6 +1590,7 @@ _MTLDevice_newDepthStencilState(void *obj) {
+@@ -753,6 +1595,7 @@ _MTLDevice_newDepthStencilState(void *obj) {
    }
  
    params->ret = (obj_handle_t)[device newDepthStencilStateWithDescriptor:desc];
@@ -963,7 +968,7 @@
    [desc release];
    return STATUS_SUCCESS;
  }
-@@ -864,6 +1702,7 @@ _MTLDevice_newLibrary(void *obj) {
+@@ -864,6 +1707,7 @@ _MTLDevice_newLibrary(void *obj) {
    id<MTLDevice> device = (id<MTLDevice>)params->device;
    NSError *err = NULL;
    params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
@@ -971,7 +976,7 @@
    params->ret_error = (obj_handle_t)[err retain];
    return STATUS_SUCCESS;
  }
-@@ -875,6 +1714,7 @@ _MTLLibrary_newFunction(void *obj) {
+@@ -875,6 +1719,7 @@ _MTLLibrary_newFunction(void *obj) {
    id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
    NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
    params->ret = (obj_handle_t)[library newFunctionWithName:name];
@@ -979,7 +984,7 @@
    [name release];
    return STATUS_SUCCESS;
  }
-@@ -915,6 +1755,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
+@@ -915,6 +1760,7 @@ _MTLDevice_newComputePipelineState(void *obj) {
        info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
    params->ret_pso =
        (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
@@ -987,7 +992,7 @@
    params->ret_error = (obj_handle_t)[err retain];
    if (!err && info->binary_archive_for_serialization) {
      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-@@ -927,15 +1768,21 @@ _MTLDevice_newComputePipelineState(void *obj) {
+@@ -927,15 +1773,21 @@ _MTLDevice_newComputePipelineState(void *obj) {
  static NTSTATUS
  _MTLCommandBuffer_blitCommandEncoder(void *obj) {
    struct unixcall_generic_obj_obj_ret *params = obj;
@@ -1012,7 +1017,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -1026,7 +1873,9 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+@@ -1026,7 +1878,9 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
      descriptor.tileHeight = info->tile_height;
    }
  
@@ -1022,7 +1027,7 @@
  
    [descriptor release];
    return STATUS_SUCCESS;
-@@ -1135,6 +1984,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+@@ -1135,6 +1989,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                                options:options
                                                                                             reflection:nil
                                                                                                  error:&err];
@@ -1032,7 +1037,7 @@
    params->ret_error = (obj_handle_t)[err retain];
    if (!err && info->binary_archive_for_serialization) {
      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-@@ -1207,6 +2059,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+@@ -1207,6 +2064,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
                                                                                                    options:options
                                                                                                 reflection:nil
                                                                                                      error:&err];
@@ -1042,7 +1047,7 @@
    params->ret_error = (obj_handle_t)[err retain];
  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
    if (@available(macOS 15, *)) {
-@@ -1352,6 +2207,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+@@ -1352,6 +2212,7 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
  
      next = next->next.ptr;
    }
@@ -1050,7 +1055,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -1443,6 +2299,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
+@@ -1443,6 +2304,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
  
      next = next->next.ptr;
    }
@@ -1058,7 +1063,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -1795,6 +2652,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+@@ -1795,6 +2657,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
      }
      next = next->next.ptr;
    }
@@ -1066,7 +1071,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -3152,6 +4010,7 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
+@@ -3152,6 +4015,7 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
      [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
  
    params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
@@ -1074,7 +1079,7 @@
    params->ret_error = (obj_handle_t)[err retain];
    [name release];
    [values release];
-@@ -3227,6 +4086,7 @@ static NTSTATUS
+@@ -3227,6 +4091,7 @@ static NTSTATUS
  _MTLCommandBuffer_encodeWaitForEvent(void *obj) {
    struct unixcall_generic_obj_obj_uint64_noret *params = obj;
    [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
@@ -1082,7 +1087,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -3234,6 +4094,7 @@ static NTSTATUS
+@@ -3234,6 +4099,7 @@ static NTSTATUS
  _MTLSharedEvent_signalValue(void *obj) {
    struct unixcall_generic_obj_uint64_noret *params = obj;
    [(id<MTLSharedEvent>)params->handle setSignaledValue:params->arg];
@@ -1090,7 +1095,7 @@
    return STATUS_SUCCESS;
  }
  
-@@ -3877,6 +4738,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+@@ -3877,6 +4743,7 @@ _MTLDevice_newLibraryWithSource(void *obj) {
    MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
    options.languageVersion = MTLLanguageVersion3_1;
    params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
