@@ -1,16 +1,17 @@
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index f8bb634..8deec5b 100644
+index f8bb634..576915d 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -4901,6 +4901,38 @@ _CGColorSpace_checkColorSpaceSupported(void *obj) {
+@@ -4901,6 +4901,39 @@ _CGColorSpace_checkColorSpaceSupported(void *obj) {
    return STATUS_SUCCESS;
  }
  
 +// macOS keeps room above white, the headroom, at 1.2 while a banner or the Dock
 +// is visible, and lowers it to 1.0 afterwards. Each change takes two seconds, in
 +// which it composites a full-screen game. A layer that asks for 1.2 all the time
-+// leaves nothing to change. Its pixels stay as they are: only formats that end at
-+// white take part, and nothing may be tone mapped. The driver takes
++// leaves nothing to change. Its pixels stay as they are: only sRGB in formats that
++// end at white takes part, and nothing may be tone mapped. The strongest colors of
++// BT.2020 lie outside the panel's and could then go above white. The driver takes
 +// wantsExtendedDynamicRangeContent for HDR, and that stays off.
 +static void
 +keep_headroom(CAMetalLayer *layer, enum WMTColorSpace colorspace) {
@@ -25,13 +26,13 @@ index f8bb634..8deec5b 100644
 +  const char *state = "unavailable before macOS 26";
 +  if (@available(macOS 26, *)) {
 +    MTLPixelFormat format = layer.pixelFormat;
-+    bool steady = (colorspace == WMTColorSpaceSRGB || colorspace == WMTColorSpaceBT2020) &&
++    bool steady = colorspace == WMTColorSpaceSRGB &&
 +                  (format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatRGBA8Unorm ||
 +                   format == MTLPixelFormatBGR10A2Unorm || format == MTLPixelFormatRGB10A2Unorm);
 +    layer.toneMapMode = steady ? CAToneMapModeNever : CAToneMapModeAutomatic;
 +    layer.contentsHeadroom = steady ? 1.2 : 0;
 +    layer.preferredDynamicRange = steady ? CADynamicRangeConstrainedHigh : CADynamicRangeStandard;
-+    state = steady ? "1.2" : "left to macOS, not plain SDR";
++    state = steady ? "1.2" : "left to macOS, not plain sRGB";
 +  }
 +  static const char *said;
 +  if (said != state)
@@ -41,7 +42,7 @@ index f8bb634..8deec5b 100644
  static NTSTATUS
  _MetalLayer_setColorSpace(void *obj) {
    struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
-@@ -4916,6 +4948,7 @@ _MetalLayer_setColorSpace(void *obj) {
+@@ -4916,6 +4949,7 @@ _MetalLayer_setColorSpace(void *obj) {
    execute_on_main(^{
      layer.colorspace = ref;
      layer.wantsExtendedDynamicRangeContent = WMT_COLORSPACE_IS_HDR(colorspace);

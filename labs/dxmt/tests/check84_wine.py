@@ -23,8 +23,9 @@ import passes
 import run as probe
 from check79_wine import end
 
-REUSED = ("whole", "second", "shifted", "far", "half", "short", "most", "late", "instance", "wire", "equal", "again")
-AS_GIVEN = ("over", "one", "strip", "indirect", "turned", "fifth", "number", "buffer", "write", "round")
+REUSED = ("whole", "second", "shifted", "far", "half", "short", "most", "late", "instance", "wire", "equal", "again",
+          "eight", "ten", "odd", "thin", "last", "both")
+AS_GIVEN = ("high", "top", "five", "over", "one", "strip", "indirect", "turned", "fifth", "number", "buffer", "write", "round")
 SPOILED = ("turned", "fifth", "number", "buffer")  # Their corners do not repeat, and with the shared indices it would show.
 INDEXED = ("right", "wrong", *(c + "-again" for c in SPOILED))
 CASES = (*REUSED, *AS_GIVEN, *INDEXED)
@@ -136,6 +137,7 @@ def check(work, name):
         def expect(r, turn, reused):
             want = {c: passes.QUADS if reused else passes.NUMBERED for c in REUSED} | {c: passes.NUMBERED for c in AS_GIVEN} | {c: passes.INDEXED for c in INDEXED}
             want["indirect"] = 0  # The commands are in GPU memory.
+            want["both"] = passes.QUADS | passes.NUMBERED if reused else passes.NUMBERED  # A list between two strips.
             wrong = {c: r.named.get((turn, c)) for c in CASES if r.named.get((turn, c)) != {want[c]}}
             probe.require(not wrong, f"{r.name}, turn {turn}: {wrong}")
 
@@ -143,7 +145,7 @@ def check(work, name):
         plain = plain or off
         pixels = off.pixels
         # The program's own indices give the same picture as no indices, and a turned triangle does not.
-        probe.require(all(n > 300 for c, (_, n) in pixels.items() if c not in ("one", "short")), f"A pass is nearly empty: {pixels}")
+        probe.require(all(n > 300 for c, (_, n) in pixels.items() if c not in ("one", "short", "eight", "ten", "five")), f"A pass is nearly empty: {pixels}")
         probe.require(pixels["whole"] == pixels["right"] != pixels["wrong"] and all(pixels[c] != pixels[c + "-again"] for c in SPOILED),
                       "The fixture cannot tell a wrong order of corners.")
         expect(off, 0, False)

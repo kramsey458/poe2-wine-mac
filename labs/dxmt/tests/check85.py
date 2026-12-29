@@ -15,7 +15,7 @@ import driver85  # noqa: E402
 
 STATES = ("srgb", "pq", "back", "bt2020", "linear", "scrgb", "invalid", "ten", "half", "rgba")
 HDR = ("pq", "scrgb", "invalid")  # A color space that nobody knows changes nothing, so the last one stays.
-STEADY = ("srgb", "back", "bt2020", "ten", "rgba")
+STEADY = ("srgb", "back", "ten", "rgba")
 
 
 def run(program, value):
@@ -42,7 +42,7 @@ def errors(off, on, said):
             out.append(f"{name}: the driver's HDR flag is {on[name]['hdr']}")
     if on["pixels"] != dict(drew="1", equal="1"):
         out.append("pixels differ")
-    if said != ["LABHEADROOM 1.2", "LABHEADROOM left to macOS, not plain SDR"] * 3 + ["LABHEADROOM 1.2"]:
+    if said != ["LABHEADROOM 1.2", "LABHEADROOM left to macOS, not plain sRGB"] * 3 + ["LABHEADROOM 1.2"]:
         out.append(f"log: {said}")
     return out
 
@@ -85,7 +85,7 @@ def main():
     judgement()
     with tempfile.TemporaryDirectory(prefix="headroom-check-") as name:
         jobs = {}
-        for variant in ("driver", "mapped", "automatic", "missing", "always", "float"):  # All but the first must fail.
+        for variant in ("driver", "mapped", "automatic", "missing", "always", "wide", "float"):  # All but the first must fail.
             folder = Path(name) / variant
             folder.mkdir()
             jobs[variant] = folder / "program", subprocess.Popen(driver85.compile_line(args.source, folder, "check85.m", variant, args.arch))

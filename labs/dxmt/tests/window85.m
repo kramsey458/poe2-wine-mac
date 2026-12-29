@@ -170,7 +170,7 @@ static void play(void) {
     fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
     exit(1);
   }
-  __block _Atomic double load = 8;
+  __block _Atomic double load = 8, last = 0;
   while (!ending && count < MOST) {
     @autoreleasepool {
       id<CAMetalDrawable> d = [layer nextDrawable];
@@ -192,9 +192,12 @@ static void play(void) {
       [d addPresentedHandler:^(id<MTLDrawable> x) { f->shown = x.presentedTime; }];
       [cmd addCompletedHandler:^(id<MTLCommandBuffer> x) {
         f->end = x.GPUEndTime;
-        // About 9.5 ms a frame. Settled in the first seconds, then left alone.
+        // About 9.5 ms from the end of one frame to the end of the next. Two frames can overlap
+        // on the GPU, so the time of a single one says too much. Settled in the first seconds, then left alone.
+        double step = x.GPUEndTime - last;
+        last = x.GPUEndTime;
         if (f->begin - began < 4)
-          load = MAX(1, MIN(2000, load * (1 + .1 * (MIN(4, .0095 / MAX(1e-4, x.GPUEndTime - x.GPUStartTime)) - 1)) + .01));
+          load = MAX(1, MIN(2000, load * (1 + .1 * (MIN(4, .0095 / MAX(1e-4, step)) - 1)) + .01));
       }];
       [cmd presentDrawable:d];
       [cmd commit];

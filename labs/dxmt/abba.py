@@ -30,7 +30,8 @@ ROWS = (("gpu", "median", "GPU elapsed, median"), ("gpu", "mean", "GPU elapsed, 
 # The age of a frame counts from its first commands. The game started it a little earlier.
 PACING = (("age", "median", "First command to screen, median"), ("age", "p95", "First command to screen, p95"),
           ("start", "p95", "Uneven starts, p95"), ("shown", "p95", "Uneven pictures, p95"), *ROWS[2:])
-EVEN = (*PACING[2:4], PACING[0], *ROWS)
+# The game sends its first commands early in some frames. The step back looks like a late start, but only presents tell.
+EVEN = (("present", "p95", "Uneven presents, p95"), *PACING[2:4], PACING[0], *ROWS)
 
 
 def switched_on(present):
@@ -99,6 +100,8 @@ def find_held(frames):
     """
     marks = [(f.head.ticket - 1, any(r.flags & passes.HELD for r in f.rows())) for f in frames if f.kept and passes.complete(f.head)]
     held = [n for n, on in marks if on]
+    if len(frames) < CYCLE:
+        raise ValueError("Too few frames. A shorter range can fit a wrong count of the presents.")
     if len(held) < 40:
         raise ValueError("Too few frames with held vertices. Does the scene have the pass that starts the rule, "
                          "and was this launch recorded with --option even-starts-abba?")
@@ -127,7 +130,7 @@ def gather(frames, shift, settle=SETTLE):
         hidden = h.flags & (passes.DROPPED | passes.TESTED)
         whole = prior and not hidden and prior.ticket + 1 == h.ticket and prior.shown and h.shown > prior.shown
         if present % BLOCK >= settle:
-            b = out.setdefault(present // BLOCK, dict(gpu=[], interval=[], age=[], start=[], shown=[]))
+            b = out.setdefault(present // BLOCK, dict(gpu=[], interval=[], age=[], start=[], shown=[], present=[]))
             if h.first and h.last > h.first and not h.flags & UNKNOWN:
                 b["gpu"].append((h.last - h.first) / 1e6)
             if whole:
@@ -136,7 +139,8 @@ def gather(frames, shift, settle=SETTLE):
             if whole and steps:  # How much one step differs from the one before.
                 b["start"].append(abs(h.begin - prior.begin - steps[0]) / 1e6)
                 b["shown"].append(abs(h.shown - prior.shown - steps[1]) / 1e6)
-        steps = (h.begin - prior.begin, h.shown - prior.shown) if whole else None
+                b["present"].append(abs(h.request - prior.request - steps[2]) / 1e6)
+        steps = (h.begin - prior.begin, h.shown - prior.shown, h.request - prior.request) if whole else None
         prior = None if hidden else h
     return out
 

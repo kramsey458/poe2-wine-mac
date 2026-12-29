@@ -22,7 +22,7 @@ using Microsoft::WRL::ComPtr;
 }
 #define OK(call) do { const HRESULT status_ = (call); if (FAILED(status_)) fail(#call, status_); } while (0)
 
-enum How { Plain, Again, Indirect, Right, Wrong, Strip, Wire, Equal };
+enum How { Plain, Both, Again, Indirect, Right, Wrong, Strip, Wire, Equal };
 struct Case { const char *name, *vs; UINT vertices, instances, start, first; How how; };
 constexpr UINT Quads = 6831, Whole = Quads * 6, Most = 65532;
 static const Case cases[] = {
@@ -38,7 +38,16 @@ static const Case cases[] = {
     {"wire", "vs_trail", 6000, 1, 0, 0, Wire},
     {"equal", "vs_trail", 6000, 2, 0, 0, Equal},
     {"again", "vs_trail", 6000, 2, 0, 0, Again},
+    {"eight", "vs_trail", 8, 2, 4, 1, Plain},       // no multiple of three
+    {"ten", "vs_trail", 10, 1, 0, 0, Plain},
+    {"odd", "vs_trail", Most - 1, 1, 0, 0, Plain},
+    {"thin", "vs_trail", 6, 700, 3, 2, Plain},      // one quad, many instances
+    {"last", "vs_trail", 6000, 2, 0x7fffffffu, 0, Plain},
+    {"both", "vs_trail", 6000, 2, 0, 0, Both},      // strip, list and strip again with one pipeline
     // From here on every draw stays as the program gave it.
+    {"high", "vs_trail", 6000, 2, 0x80000000u, 0, Plain},
+    {"top", "vs_trail", 6000, 2, 0xffffffffu - 5999, 0, Plain},
+    {"five", "vs_trail", 5, 2, 0, 0, Plain},
     {"over", "vs_trail", Most + 6, 2, 0, 0, Plain},
     {"one", "vs_trail", 3, 2, 0, 0, Plain},
     {"strip", "vs_trail", 6000, 1, 0, 0, Strip},
@@ -212,6 +221,14 @@ struct App {
     case Indirect: l->ExecuteIndirect(signature.Get(), 1, args.Get(), i * sizeof(D3D12_DRAW_ARGUMENTS), nullptr, 0); break;
     case Right:
     case Wrong: l->DrawIndexedInstanced(c.vertices, c.instances, c.how == Wrong ? Whole : 0, INT(c.start), c.first); break;
+    case Both:
+      l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      l->DrawInstanced(1500, 1, 600, 3);
+      l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      l->DrawInstanced(c.vertices, c.instances, c.start, c.first);
+      l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      l->DrawInstanced(900, 1, 0, 1);
+      break;
     default: l->DrawInstanced(c.vertices, c.instances, c.start, c.first);
     }
   }
@@ -301,8 +318,8 @@ struct App {
       turn(l, image[now].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
       OK(list[0]->Close());
       OK(l->Close());
-      ID3D12CommandList *all[] = {list[0].Get(), list[1].Get(), l};
-      queue->ExecuteCommandLists(3, all);
+      ID3D12CommandList *all[] = {list[1].Get(), list[0].Get(), list[1].Get(), list[1].Get(), l};
+      queue->ExecuteCommandLists(5, all);
       OK(swap->Present(0, DXGI_PRESENT_ALLOW_TEARING));
       OK(queue->Signal(fence.Get(), ++serial));
       OK(fence->SetEventOnCompletion(serial, event));

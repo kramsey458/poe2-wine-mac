@@ -12,8 +12,9 @@
 // not write memory. Then both corners are put in place of number % 6 and
 // followed through the code. Every output, branch and address must receive the
 // same value. Only whole numbers and selections are worked out here. Arithmetic
-// on fractions has to get equal inputs, so rounding cannot tell corners apart.
-// Whatever is not understood means no. Included by dxbc_converter.cpp only.
+// on fractions has to get equal inputs, so the answer does not depend on how
+// this code rounds. Metal's compiler comes later, and nothing here can speak for
+// it. Whatever is not understood means no. Included by dxbc_converter.cpp only.
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -127,9 +128,11 @@ inline bool plain(const Instruction &i) {
     if (i.isLifetimeStartOrEnd())
       return true;
     auto *f = call->getCalledFunction();
-    // A SIMD group holds other vertices once some are shared. Texture samples
+    // A SIMD group holds other vertices once some are shared, and its functions
+    // count as free of side effects. They are known by name only, so a new kind
+    // has to be added here. A function with a body could hide one. Texture samples
     // count as such an operation too, but only for slopes in a pixel shader.
-    if (!f || f->getName().contains("simd") || f->getName().contains("quad_") ||
+    if (!f || !f->isDeclaration() || f->getName().contains("simd") || f->getName().contains("quad") || f->getName().contains("wave") ||
         (call->isConvergent() && !f->getName().startswith("air.sample_") && !f->getName().startswith("air.gather_")))
       return false;
   }
@@ -151,6 +154,7 @@ repeatsCorners(Module &m) {
   if (!f || f->isDeclaration() || !inputs)
     return false;
   Argument *number = nullptr, *base = nullptr;
+  SmallPtrSet<const Argument *, 32> named;
   for (auto &op : inputs->operands()) {
     auto *record = dyn_cast_or_null<MDNode>(op);
     if (!record || record->getNumOperands() < 2)
@@ -160,6 +164,7 @@ repeatsCorners(Module &m) {
     if (!index || index->getZExtValue() >= f->arg_size() || !kind)
       return false;
     auto *arg = f->getArg(index->getZExtValue());
+    named.insert(arg);
     const auto name = kind->getString();
     if (name == "air.vertex_id")
       number = arg;
@@ -171,6 +176,8 @@ repeatsCorners(Module &m) {
   }
   if (!number || !base || !number->getType()->isIntegerTy(32))
     return false;
+  if (!all_of(f->args(), [&](const Argument &a) { return a.use_empty() || named.count(&a); }))
+    return false; // Nobody says what it is.
   // The optimizer leaves one subtraction. Two would do no harm, but nobody has seen that.
   if (!number->hasOneUser() || !match(*number->user_begin(), m_Sub(m_Specific(number), m_Specific(base))))
     return false;
