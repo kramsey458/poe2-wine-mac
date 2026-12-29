@@ -102,6 +102,7 @@ EVEN = ("even-starts", "even-starts-abba", "even-starts-full", "even-starts-tail
 # Patch 82. Behind a colon the first three can name the pixel shaders it is for: shader-abba=narrow-outputs:0123abcd,4567cdef
 VERSIONS = tuple("shader-abba=" + name for name in ("zero-alpha", "early-discard", "narrow-outputs", "depth-first"))
 QUADS = ("quad-reuse", "quad-reuse-abba")
+COMMITS = ("commit-hold", "commit-aim")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -134,6 +135,7 @@ OPTIONS = {
     "depth-first": dict(DXMT_LAB_DEPTH_FIRST="1"),
     **{name: dict(DXMT_LAB_QUAD_REUSE=value) for name, value in zip(QUADS, ("1", "abba"))},
     "steady-headroom": dict(DXMT_LAB_STEADY_HEADROOM="1"),  # Patch 85.
+    **{name: dict(DXMT_LAB_COMMIT_WINDOW=value) for name, value in zip(COMMITS, ("hold", "aim"))},  # Patch 91.
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
@@ -145,7 +147,7 @@ OPTIONS.update({name: {k: v for part in parts for k, v in OPTIONS[part].items()}
 # All that take turns would switch in the same frames, so that a recording could not tell them apart.
 TURNS = (*(pair[1] for pair in (SPRITES, WAITS, PACED, EVEN, QUADS)), *VERSIONS)
 APART = ((VERIFY, REUSE), (RECORDS, NEAR), *((RECORDS, name) for name in FIGHTS), *itertools.product((PACKED, *FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, QUADS, *itertools.combinations(EVEN, 2), *itertools.combinations(TURNS, 2),
-         ("lead-abba", PACED[1]), ("lead-abba", EVEN[1]))  # They take the same turns of 240 frames.
+         COMMITS, ("lead-abba", PACED[1]), ("lead-abba", EVEN[1]))  # They take the same turns of 240 frames.
 
 
 def option(text):
@@ -984,6 +986,21 @@ def remarks(log, name):
         made, drawn = most(rb"pipelines=(\d+) repeat=(\d+)"), most(rb"draws=(\d+) vertices=(\d+)")
         out.append("Quads: " + ("{1} of at least {0} pipelines repeat two corners. ".format(*made) + ("At least {} draws with {} vertices took part.".format(*drawn) if drawn else
                    "No draw took part, so nothing got faster. The game may bring its own indices.") if made else "no pipeline was examined. Check that the renderer has patch 84."))
+    if b"DXMT_LAB_COMMIT_WINDOW=" in data.partition(b"\n")[0]:
+        # hold counts from the start, so its largest line is the latest. aim starts over with each block.
+        keys = ("frames", "unfit", "done", "early", "slipped", "held", "us", "longest", "over", "over500", "aimed", "missed")
+        seen = [(mode.decode(), tuple(map(int, x))) for mode, *x in re.findall(rb"^(?:info:  )?LABCOMMIT (hold|aim usual|aim bare|aim held) presents \d+ "
+                + b" ".join(k.encode() + rb" (\d+)" for k in keys) + rb"\r?$", data, re.M)]
+        for mode in ("hold", "aim usual", "aim bare", "aim held"):
+            rows = [x for name, x in seen if name == mode]
+            if rows:
+                n = dict(zip(keys, max(rows) if mode == "hold" else [*map(sum, zip(*rows))]))
+                n["longest"] = max(x[7] for x in rows)
+                out.append(f"Commit window, {mode}: held {n['held']} of {n['frames']} frames for {n['us']} us in all and {n['longest']} us at most, {n['over500']} for over 500 us and {n['over']} until the limit. "
+                           f"Nothing was left in front in {n['done']}, the frame in front was still busy in {n['early']} (almost done in {n['slipped']}) and unfit in {n['unfit']}."
+                           + (f" The test chose the moment of {n['aimed']} and missed it {n['missed']} times." if mode != "hold" else ""))
+        if not seen:
+            out.append("Commit window: the log has no line. Check that the renderer has patch 91.")
     if not told and b" DXMT_LAB_STAGE_STORE=" in data.partition(b"\n")[0]:
         out.append("Shader store: the log has no result, so assume that every shader was converted as usual.")
     return out

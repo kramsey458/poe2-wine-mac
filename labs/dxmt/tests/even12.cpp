@@ -1,6 +1,6 @@
 // DX12 passes for even starts (patch 81). All data and shaders are synthetic. check81_wine.py runs it.
 // even12.exe                offscreen: every mode on a queue of its own
-// even12.exe window FRAMES  one mode with a real Present after each frame, in a small window without input
+// even12.exe window FRAMES  one mode with a real Present after each frame, in a small, nearly black window without input
 //
 // A frame is a chain of passes. The pixels of each one read what the pass in front drew, so one image at the end
 // holds the result of all. In the middle, a pass draws nothing but depth and the next one uses that depth and
@@ -27,6 +27,11 @@ using Words = std::array<UINT, 4>;
 constexpr DXGI_FORMAT words = DXGI_FORMAT_R32G32B32A32_UINT, shown = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr UINT side = 64, frames = 3, slots = 3, pitch = side * 16, imageBytes = side * pitch;
 static UINT loops = 300, shownWidth = 128, shownHeight = 128;  // The size in the window. Only the last pass has it.
+// For patch 91: one frame ahead at most, each one begins up to so many us later, and it also signals in front of its present.
+static UINT spread = 0;
+static bool silent = false, queued = false;  // The same without that signal, or with as many frames ahead as patch 80 lets through.
+static bool copies = false;  // Each frame first submits a copy of its own. In every fifth frame, it is a long one.
+constexpr UINT64 bulkBytes = 48 << 20;
 constexpr D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET, src = D3D12_RESOURCE_STATE_COPY_SOURCE;
 constexpr D3D12_RESOURCE_STATES reads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -53,7 +58,8 @@ uint4 main(V v) : SV_Target0 { return next(v); }
 #elif defined(PS_TWO)
 void main(V v, out uint4 a : SV_Target0, out uint4 b : SV_Target1) { a = next(v); b = a + 1; }
 #elif defined(PS_SHOW)
-float4 main(V v) : SV_Target0 { return (float4)(next(v) & 255) / 255.0; }
+// Nearly black and always the same, because it is on somebody's screen. The work is as before.
+float4 main(V v) : SV_Target0 { return min(next(v).x, 1u) * 0.03; }
 #else
 V main(uint id : SV_VertexID) {
   V v;
@@ -310,6 +316,8 @@ struct Probe {
     table.ptr += UINT64(from) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     cmd->SetGraphicsRootDescriptorTable(1, table);
     cmd->DrawInstanced(3, 1, 0, 0);
+    // Patch 91 only holds frames with 256 draws or more. One corner draws nothing.
+    for (UINT n = 0; spread && n < 5; ++n) cmd->DrawInstanced(1, 1, 0, 0);
   }
   // Records and submits one frame. shows: the back buffer that gets the last image.
   void frame(const std::vector<Step> &steps, UINT f, UINT slot, int copy, ID3D12Resource *shows = nullptr) {
@@ -462,16 +470,37 @@ struct Probe {
       OK(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])));
       device->CreateRenderTargetView(back[i].Get(), nullptr, rtv(Images + i));
     }
+    ComPtr<ID3D12Resource> bulk[2];
+    for (UINT i = 0; copies && i < 2; ++i) {
+      const D3D12_HEAP_PROPERTIES memory{D3D12_HEAP_TYPE_DEFAULT, {}, {}, 1, 1};
+      const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bulkBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+      OK(device->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&bulk[i])));
+    }
     const auto steps = plan(windowed);
+    UINT64 recent[2] = {};
     for (UINT f = 0; f < count; ++f) {
       MSG m;
       while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
       const UINT slot = swap->GetCurrentBackBufferIndex();
       wait(last[slot]);
       OK(allocators[slot]->Reset());
+      if (spread) {
+        if (!queued) wait(recent[f % 2]);  // The frame in front of the latest one is done, so the GPU has just begun with that.
+        LARGE_INTEGER rate, start, now;
+        QueryPerformanceFrequency(&rate);
+        QueryPerformanceCounter(&start);
+        const LONGLONG later = LONGLONG((f * 2654435761u >> 12) % spread) * rate.QuadPart / 1000000;
+        do QueryPerformanceCounter(&now); while (now.QuadPart - start.QuadPart < later);
+      }
+      if (copies) {
+        begin(slot)->CopyBufferRegion(bulk[0].Get(), 0, bulk[1].Get(), 0, f % 5 ? 256 : bulkBytes);
+        submit();
+      }
       frame(steps, f, slot, f + 1 == count ? 0 : -1, back[slot].Get());
+      if (spread && !silent) OK(queue->Signal(fence.Get(), ++ticket));
       OK(swap->Present(0, DXGI_PRESENT_ALLOW_TEARING));
       OK(queue->Signal(fence.Get(), last[slot] = ++ticket));
+      recent[f % 2] = ticket;
     }
     finish();
     std::vector<Image> im(Images, Image(side * side));
@@ -505,13 +534,19 @@ int main(int argc, char **argv) {
   probe.setup();
   UINT wrong = 0;
   if (argc >= 3 && !std::strcmp(argv[1], "window")) {
-    if (argc == 4) loops = UINT(std::atoi(argv[3])), shownWidth = 2432, shownHeight = 1368;  // The picture and window that patch 80 accepts.
+    if (argc >= 5) spread = UINT(std::atoi(argv[4]));  // The next argument is large, silent, queued or copies.
+    silent = argc == 6 && !std::strcmp(argv[5], "silent");
+    queued = argc == 6 && !std::strcmp(argv[5], "queued");
+    copies = argc == 6 && !std::strcmp(argv[5], "copies");
+    const bool large = argc == 4 || (argc == 6 && !silent);
+    if (argc >= 4) loops = UINT(std::atoi(argv[3]));
+    if (large) shownWidth = 2432, shownHeight = 1368;  // The picture and window that patch 80 accepts.
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = proc;
     wc.lpszClassName = L"DXMTEven12";
     require(RegisterClassW(&wc) != 0, "RegisterClass");
-    const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"DXMT even", WS_POPUP, 24, 56, argc == 4 ? 416 : 128, argc == 4 ? 234 : 128,
+    const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"DXMT even", WS_POPUP, 24, 56, large ? 416 : 128, large ? 234 : 128,
                                       nullptr, nullptr, wc.hInstance, nullptr);
     require(hwnd != nullptr, "window");
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);

@@ -174,6 +174,27 @@ Usually it costs nothing, because the vertices are not that far ahead. But if th
 | `full` | The vertices of that one pass wait for all pixels instead. Simpler, but it costs more in heavy frames |
 | `tail` | Starts 50 passes before the end that the last frame suggests, whatever the passes do. This also covers fights without such a pass |
 
+## A moment to avoid
+
+*Pending review. Not in a released build.*
+
+Sometimes the GPU stands still in the middle of a frame while the driver gets more memory for geometry. The driver can also get such memory without a pause.
+
+**In recordings of the game, most of these frames had reached Metal while the GPU ran only the last small job in front of them:** the present of the frame before, or a copy of their own. Few ordinary frames do that.
+
+**What a test in the game showed:** `aim`, below, put frames into that moment on purpose. Whenever the driver had little memory for geometry, it took more at the first such frame. That frame came at another place in each block and was named beforehand. With the rule of `hold` behind the same moments, the driver never took more.
+
+**What nobody has shown yet: that pauses in play go away.** The test ran in one quiet scene, with the character standing still. Without `aim`, no such frame was recorded there. A few of the recorded pauses came with nothing in front of the frame at all, and the patch does not reach those. The moment alone is also not enough, because a Metal program that repeats it shows no pause.
+
+[Patch 91](patches/91-commit-window.patch) and its [rule](commit_window.hpp) avoid the moment. `DXMT_LAB_COMMIT_WINDOW=hold` turns it on. It is off by default.
+
+- **When it holds:** the game signals an event between its last command list and its present. If that signal has arrived but the queue still has something to do, only small jobs are left. Then the first command buffer with at least 256 draws waits until everything in front of it is done, also the frame's own copies.
+- **For how long:** at most 0.7 ms by the clock and once per frame. It only looks and never waits for the GPU or a lock. The submission lock stays taken, so other threads of the game can wait as long.
+- **When it does not:** if nothing is left in front, or if the frame in front has no such signal, had fewer than 256 draws, or took over 50 ms. The game's loading screens have fewer draws.
+- It adds no passes, pipelines or shaders and changes no commands, only the moment of a commit. The log counts the frames, the time and the limits that were reached in `LABCOMMIT` lines.
+
+`aim` is a test of the cause and of the rule, and makes frames later on purpose. Behind 1,200 presents as usual, it commits 0 to 0.25 ms behind the signal, for 200 presents without the rule of `hold` or for 1,200 with it. In each such block, the first frame right before the end comes at another place. The driver gives unused memory back after some seconds, so each block starts with little. `aim` waits for up to 15 ms and keeps a processor busy meanwhile.
+
 ## Only the numbers a pixel shader reads
 
 A vertex shader hands numbers to the pixel shader in groups of four. Metal drops a group that the pixel shader never reads. If it reads one number of the four, Metal keeps them all, and the GPU stores each of them for every vertex. Game shaders often read only one or two.
