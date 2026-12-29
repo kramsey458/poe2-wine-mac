@@ -332,12 +332,12 @@ class Setup:
 
     def settle(self, folders):
         """Wait for as long as somebody is still copying a game folder. Only names, sizes and dates are read."""
-        told = False
-        while True:
+        told, failed = False, 0
+        while failed < 10:
             try:
                 newest = max((path.lstat().st_ctime for folder in folders() for path in (folder, *folder.rglob("*"))), default=0)
-            except OSError:  # Something was renamed meanwhile.
-                newest = time.time()
+            except OSError:  # Something was renamed meanwhile. If it stays unreadable, the client check decides.
+                newest, failed = time.time(), failed + 1
             if abs(time.time() - newest) > QUIET:
                 return
             if not told:
