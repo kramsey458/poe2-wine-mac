@@ -26,6 +26,10 @@ STORES = ("off", "verify", "reuse")
 PATHS = ("DXMT_LAB_PASSES", "DXMT_LAB_STALLS", "DXMT_LAB_STAGE_STORE_PATH")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
+FIGHTS = ("on", "off")
+# What a game launch on grid 76 also sets, unless --fights off. PlayCheck compares it with the options of session.py.
+FIGHT_SETTINGS = ("NEAR_ZERO", "PACKED_COLOR", "ZERO_ALPHA", "EARLY_DISCARD", "VERTEX_WAITS", "EVEN_STARTS",
+                  "NARROW_OUTPUTS", "QUAD_REUSE", "DEPTH_FIRST", "STEADY_HEADROOM", "FRESH_PACING")
 SHA = re.compile("[a-f0-9]{64}")
 
 
@@ -210,7 +214,7 @@ def display_ok():
 
 def environment(root, account, scaled, *, game=False, timing="standard", shaders="off",
                 image_filter="original", hitches=False, textures="off", read_tickets=False, ready_batches=False,
-                passes=None, early_handoff=False, stage_store="off"):
+                passes=None, early_handoff=False, stage_store=None, fights="on"):
     require(passes is None or (game and isinstance(passes, Path) and passes.is_absolute()),
             "Pass capture requires a game launch and a local file.")
     require(isinstance(early_handoff, bool) and (game or not early_handoff), "Early handoff requires a game launch.")
@@ -221,7 +225,13 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
     require(image_filter in FILTERS and (image_filter == "original" or (game and scaled)),
             "Use grid 76 for the Stable picture filter.")
     require(textures in TEXTURES and (game or textures == "off"), "Invalid texture mode or context.")
-    require(stage_store in STORES and (game or stage_store == "off"), "Invalid stage store mode or context.")
+    require(stage_store in (None, *STORES) and (game or stage_store in (None, "off")),
+            "Invalid stage store mode or context.")
+    require(fights in FIGHTS, "Unknown choice for the fight settings.")
+    fighting = game and scaled and fights == "on"  # They rely on the other options of grid 76.
+    if stage_store is None:
+        # Nobody chose. Verify compares with fresh translations, and those must not come from the store.
+        stage_store = "reuse" if fighting and shaders != "verify" else "off"
     require(shaders in SHADERS and (game or shaders == "off"), "Unknown shader mode or invalid context.")
     require(timing in ("standard", "responsive", "smooth"), "Unknown frame timing.")
     require(timing == "standard" or (game and scaled), "Use grid 76 for optional frame timing.")
@@ -254,6 +264,9 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             env["CA_DISABLE_PRESENT_ON_FINISH"] = "1"
         if stage_store != "off":
             env.update(DXMT_LAB_STAGE_STORE=stage_store, DXMT_LAB_STAGE_STORE_PATH=str(home / "Shaders/stages"))
+            if fighting:
+                # Entries outlive a renderer build. A small limit would drop shaders that were just in use.
+                env.update(DXMT_LAB_STAGE_STORE_KEY="converter", DXMT_LAB_STAGE_STORE_MB="4096")
         if ready_batches:
             env["POE_WINE_READY_BATCHES"] = "1"
         if read_tickets:
@@ -277,6 +290,11 @@ def environment(root, account, scaled, *, game=False, timing="standard", shaders
             for option in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                            "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
                 env["DXMT_LAB_" + option] = "1"
+            if fighting:
+                for option in FIGHT_SETTINGS:
+                    # Fresh pacing would replace the timing that somebody picked.
+                    if option != "FRESH_PACING" or timing == "standard":
+                        env["DXMT_LAB_" + option] = "1"
     if scaled:
         env.update(POE_WINE_PIXEL_GRID="76/47", DXMT_LAB_EDGE="1")
     return env
@@ -420,13 +438,14 @@ def launch(args, account):
         require(path.stat().st_size <= 8, "Invalid display selection.")
         mode = path.read_text()
         require(mode in ("76/47\n", "retina\n"), "Unknown display selection.")
-        if mode == "76/47\n":
+        scaled = mode == "76/47\n"
+        if scaled:
             display_ok()
         timing = getattr(args, "timing", "standard")
         shaders = getattr(args, "shaders", "off")
         image_filter = getattr(args, "image_filter", "original")
         textures = getattr(args, "textures", "off")
-        stage_store = getattr(args, "stage_store", "off")
+        fights = getattr(args, "fights", "on")
         hitches = getattr(args, "hitches", False)
         read_tickets = getattr(args, "read_tickets", False)
         ready_batches = getattr(args, "ready_batches", False)
@@ -436,12 +455,15 @@ def launch(args, account):
                 "Completion batches require a new grid Wine build and a separate profile.")
         require(not read_tickets or data["wine"]["tree"] in receipt.TICKET_TREES,
                 "Read tickets require a new grid Wine build and a separate profile.")
-        env = environment(root, account, mode == "76/47\n", game=True, timing=timing,
+        env = environment(root, account, scaled, game=True, timing=timing,
                           shaders=shaders, image_filter=image_filter, hitches=hitches,
                           textures=textures, read_tickets=read_tickets, ready_batches=ready_batches,
-                          passes=passes, early_handoff=early_handoff, stage_store=stage_store)
+                          passes=passes, early_handoff=early_handoff, stage_store=getattr(args, "stage_store", None),
+                          fights=fights)
+        stage_store = env.get("DXMT_LAB_STAGE_STORE", "off")
         if args.action == "check":
             print(f"Verified the local lab runtime and staged client layout. Timing {timing}. "
+                  f"Fight settings {fights if scaled else 'off, they need grid 76'}. "
                   f"Shader mode {shaders}. Stage store {stage_store}. Texture mode {textures}. Picture filter {image_filter}. "
                   f"Completion batches {'on' if ready_batches else 'off'}. "
                   f"Early handoff {'on' if early_handoff else 'off'}. "
@@ -493,8 +515,10 @@ def main():
             p.add_argument("--source-sha256", required=True, help="Digest from your own trusted build")
             p.add_argument("--profile", type=Path, required=True, help="Separate private lab directory")
         if action in ("play", "check"):
-            p.add_argument("--stage-store", choices=STORES, default="off",
-                           help="Keep converted shader stages across launches")
+            p.add_argument("--fights", choices=FIGHTS, default="on",
+                           help="Settings for smoother fights on grid 76, on unless you turn them off")
+            p.add_argument("--stage-store", choices=STORES,
+                           help="Keep converted shader stages across launches. The fight settings reuse them by default")
             p.add_argument("--textures", choices=TEXTURES, default="off",
                            help="Compare or reuse repeated texture allocation metadata")
             p.add_argument("--early-handoff", action="store_true",

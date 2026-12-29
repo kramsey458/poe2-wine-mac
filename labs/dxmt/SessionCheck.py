@@ -814,7 +814,7 @@ class Record(Case):
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
-            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_MB"], "1024")
+            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_MB"], "4096")
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_KEY"], "converter")
             self.assertIn(f" DXMT_LAB_STAGE_STORE={mode} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertIn("Shader store: the log has no result, so assume that every shader was converted as usual.", out)

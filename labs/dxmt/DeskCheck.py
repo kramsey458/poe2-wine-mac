@@ -80,6 +80,51 @@ class Desk(unittest.TestCase):
         self.action("start")
         self.assertNotIn("--filter", self.run.call_args[0][0])
 
+    def test_fight_settings_are_on_until_turned_off_for_a_profile(self):
+        self.use(self.one, A)
+        path = desk.preference_file(self.folder, desk.entry(str(self.one), A), "fights")
+        self.assertEqual(desk.selected_fights(path), "on")
+        self.action("start")
+        self.assertNotIn("--fights", self.run.call_args[0][0])
+        with patch("builtins.input", side_effect=["E", "2"]):
+            desk.perform(self.folder, desk.menu())
+        self.assertEqual((self.run.call_args[0][0][3], self.run.call_args[0][0][-2:]), ("check", ["--fights", "off"]))
+        self.assertEqual(desk.selected_fights(path), "off")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.action("timing", mode="responsive")
+        for name, last in (("start", []), ("check", []), ("capture", ["--passes"])):
+            self.action(name, early_handoff=False)
+            self.assertEqual([x for x in self.run.call_args[0][0][-5:] if x != "--passes"][-4:], ["--timing", "responsive", "--fights", "off"])
+            self.assertEqual("--passes" in self.run.call_args[0][0], bool(last))
+        for folder, stamp in ((self.two, A), (self.one, B)):
+            self.use(folder, stamp)
+            self.action("start")
+            self.assertNotIn("--fights", self.run.call_args[0][0])
+        self.use(self.one, A)
+        with patch("builtins.input", side_effect=["e", ""]), self.assertRaises(SystemExit):
+            desk.menu()
+        with patch.object(desk, "call", side_effect=ValueError("bad build")), self.assertRaises(ValueError):
+            self.action("fights", mode="on")
+        self.assertEqual(desk.selected_fights(path), "off")
+        desk.save(path, "unknown")
+        self.run.reset_mock()
+        with self.assertRaisesRegex(ValueError, "Choose E"):
+            self.action("start")
+        self.run.assert_not_called()
+        with patch("builtins.input", side_effect=["E", "1"]):
+            desk.perform(self.folder, desk.menu())
+        self.action("start")
+        self.assertNotIn("--fights", self.run.call_args[0][0])
+
+    def test_fight_settings_from_the_command_line(self):
+        for mode in desk.FIGHTS:
+            with patch.object(sys, "argv", ["desk.py", "fights", mode]), patch.object(sys, "platform", "darwin"), \
+                    patch.object(desk.os, "getuid", return_value=501), \
+                    patch.object(desk.pwd, "getpwuid", return_value=Args(pw_dir=str(self.tmp))), \
+                    patch.object(desk, "perform") as perform:
+                desk.main()
+            self.assertEqual((perform.call_args[0][1].action, perform.call_args[0][1].mode), ("fights", mode))
+
     def test_capture_starts_once_and_is_not_remembered(self):
         self.use(self.one, A)
         self.action("timing", mode="responsive")

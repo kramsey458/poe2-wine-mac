@@ -15,6 +15,7 @@ REPO = HERE.parents[1]
 # Only reviewed, previously installed recipes. Never take keys from a package or CLI.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
 PREDECESSORS = (
+    "8dd40dabcc7d1b27b254b699c0d52715ddd829e00375fa6537924b7d886f0fa6",  # fight settings off by default
     "f3c7cf07c7409f82fec99a9edcb5d7f9f5113ce6386ed15b6e8758b8a0ff5862",  # heap payloads and queued completions
     "6cec3d4bee97d21d76351ad564295dfb786791dfa3aeb9c073e15d1b89273d42",  # 0.24.0
     "4c79371955bd4bdafb3089d62ee4e2b973878c1fa264cd562772cd2fc104a101",  # draw offsets

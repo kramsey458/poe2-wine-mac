@@ -60,11 +60,11 @@ class Recipe(unittest.TestCase):
         with patch.dict(os.environ, {cpu: "1", direct: "adaptive"}):
             for scaled in (True, False):
                 for game in (True, False):
-                    env = play.environment(root, "tester", scaled, game=game)
+                    env = play.environment(root, "tester", scaled, game=game, fights="off")
                     self.assertFalse({cpu, direct} & env.keys())
                     for name in ("responsive", "smooth"):
                         if scaled and game:
-                            mode = play.environment(root, "tester", scaled, game=True, timing=name)
+                            mode = play.environment(root, "tester", scaled, game=True, timing=name, fights="off")
                             self.assertEqual(mode.pop(cpu), "1")
                             if name == "smooth":
                                 self.assertEqual(mode.pop(direct), "adaptive")
@@ -171,11 +171,11 @@ class Recipe(unittest.TestCase):
         with patch.dict(os.environ, {key: "reuse"}):
             for scaled in (False, True):
                 for game in (False, True):
-                    base = play.environment(Path("trial"), "tester", scaled, game=game)
+                    base = play.environment(Path("trial"), "tester", scaled, game=game, fights="off")
                     self.assertNotIn(key, base)
                     for mode in ("reuse", "verify", "unexpected"):
                         if game and mode != "unexpected":
-                            selected = play.environment(Path("trial"), "tester", scaled, game=True, shaders=mode)
+                            selected = play.environment(Path("trial"), "tester", scaled, game=True, shaders=mode, fights="off")
                             self.assertEqual(selected.pop(key), mode)
                             self.assertEqual(base, selected)
                         else:
@@ -217,12 +217,12 @@ class Recipe(unittest.TestCase):
         names = ("DXMT_LAB_STAGE_STORE", "DXMT_LAB_STAGE_STORE_PATH", "DXMT_LAB_STAGE_STORE_MB")
         with patch.dict(os.environ, {k: "reuse" for k in names}):
             for scaled in (False, True):
-                base = play.environment(Path("trial"), "tester", scaled, game=True)
+                base = play.environment(Path("trial"), "tester", scaled, game=True, fights="off")
                 for name in names:
                     self.assertNotIn(name, base)
-                self.assertEqual(play.environment(Path("trial"), "tester", scaled, game=True, stage_store="off"), base)
+                self.assertEqual(play.environment(Path("trial"), "tester", scaled, game=True, stage_store="off", fights="off"), base)
                 for mode in ("reuse", "verify"):
-                    env = play.environment(Path("trial"), "tester", scaled, game=True, stage_store=mode)
+                    env = play.environment(Path("trial"), "tester", scaled, game=True, stage_store=mode, fights="off")
                     self.assertEqual(env.pop(names[0]), mode)
                     self.assertEqual(env.pop(names[1]), "trial/Home/Shaders/stages")
                     self.assertEqual(env, base)
@@ -231,14 +231,76 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 play.environment(Path("trial"), "tester", True, game=True, stage_store="1")
 
+    def test_without_the_fight_settings_a_launch_is_as_before(self):
+        overrides = "winemenubuilder.exe,mscoree,mshtml=d;dxgi,d3d12,winemetal=b"
+        probe = dict(USER="tester", LOGNAME="tester", LANG="en_US.UTF-8", HOME="/trial/Home", CFFIXED_USER_HOME="/trial/Home",
+                     TMPDIR="/trial/Home/Temp/", PATH="/trial/Wine/bin:" + play.probe.SYSTEM, XDG_CONFIG_HOME="/trial/Home/.config",
+                     XDG_CACHE_HOME="/trial/Home/.cache", WINEPREFIX="/trial/Prefix", WINELOADER="/trial/Wine/bin/wine",
+                     WINESERVER="/trial/Wine/bin/wineserver", WINEDEBUG="-all,err+all", WINEMSYNC="1", WINEDLLOVERRIDES=overrides,
+                     DYLD_FALLBACK_LIBRARY_PATH="/trial/Wine/lib:/usr/lib", DXMT_SHADER_CACHE_PATH="/trial/Home/Shaders",
+                     DXMT_LOG_PATH="C:/logs", DXMT_LOG_LEVEL="info", POE_WINE_WAITS="1", POE_WINE_SURFACE="1", POE_WINE_FILE_RESERVE="1")
+        grid = dict(POE_WINE_PIXEL_GRID="76/47", DXMT_LAB_EDGE="1")
+        game = dict(probe, WINEDLLOVERRIDES=overrides + ";nvapi64,nvngx,d3d11,d3d10core=d")
+        scaled = dict(game, POE_WINE_TWO="1", DXMT_LAB_DISTRIBUTE="wide", DXMT_LAB_COMPUTE="1", DXMT_LAB_TILES="1", DXMT_LAB_COLOR="1",
+                      DXMT_LAB_LEAD="1", DXMT_LAB_HEAP_LEAD="1", DXMT_LAB_TEXTURE_LEAD="1", DXMT_LAB_BUFFER_GROUPS="1",
+                      DXMT_LAB_PIXEL_LOOPS="1", DXMT_LAB_QUAD_EXIT="1", **grid)
+        make = lambda *a, **kw: list(play.environment(Path("/trial"), "tester", *a, **kw).items())
+        self.assertEqual(make(True, game=True, fights="off"), list(scaled.items()))
+        for fights in play.FIGHTS:  # A Retina launch, the probes and the preparation never get the settings.
+            self.assertEqual(make(False, game=True, fights=fights), list(game.items()))
+            self.assertEqual(make(False, fights=fights), list(probe.items()))
+            self.assertEqual(make(True, fights=fights), list(dict(probe, **grid).items()))
+        self.assertEqual(make(False, game=True), list(game.items()))
+        self.assertEqual(make(True), list(dict(probe, **grid).items()))
+        for grid in (True, False):
+            with self.assertRaises(ValueError):
+                make(grid, game=True, fights="1")
+
+    def test_the_fight_settings_are_those_of_the_test_session(self):
+        import session
+        wanted = {}
+        for name in ("fights3", "steady-headroom", "fresh-pacing", "stage-store-reuse", "stage-store-lasting"):
+            wanted.update(session.OPTIONS[name])
+        wanted["DXMT_LAB_STAGE_STORE_PATH"] = "/trial/Home/Shaders/stages"  # The folder this launcher always used.
+        make = lambda **kw: play.environment(Path("/trial"), "tester", True, game=True, **kw)
+        names = {*wanted, *(k for option in session.OPTIONS.values() for k in option)} - set(session.LAUNCHER)
+        with patch.dict(os.environ, dict.fromkeys(names, "abba")):  # Nothing is inherited.
+            before, after = make(fights="off"), make()
+        self.assertEqual({k: v for k, v in after.items() if k not in before}, wanted)
+        self.assertEqual({k: after[k] for k in before}, before)
+        # The settings rely on others that the session gets from its launcher.
+        needed = {k: v for k, v in session.LAUNCHER.items() if k.startswith("DXMT_LAB_")}
+        self.assertEqual({k: after.get(k) for k in needed}, needed)
+        self.assertEqual((after["POE_WINE_TWO"], after["POE_WINE_PIXEL_GRID"]), ("1", "76/47"))
+
+    def test_what_somebody_picked_wins_over_the_fight_settings(self):
+        make = lambda **kw: play.environment(Path("/trial"), "tester", True, game=True, **kw)
+        base, fresh = make(), "DXMT_LAB_FRESH_PACING"
+        for timing in ("responsive", "smooth"):
+            picked, plain = make(timing=timing), make(timing=timing, fights="off")
+            self.assertNotIn(fresh, picked)
+            self.assertEqual({k: v for k, v in picked.items() if k not in plain}, {k: v for k, v in base.items() if k not in make(fights="off") and k != fresh})
+            self.assertEqual({k: picked[k] for k in plain}, plain)
+        store = {k for k in base if k.startswith("DXMT_LAB_STAGE_STORE")}
+        self.assertEqual(len(store), 4)
+        self.assertEqual(make(stage_store="reuse"), base)
+        # Verify looks at the same entries that reuse would take.
+        self.assertEqual(make(stage_store="verify"), dict(base, DXMT_LAB_STAGE_STORE="verify"))
+        without = {k: v for k, v in base.items() if k not in store}
+        self.assertEqual(make(stage_store="off"), without)
+        # Fresh translations for a comparison must not come from the store.
+        self.assertEqual(make(shaders="verify"), dict(without, DXMT_LAB_STAGE_CACHE="verify"))
+        self.assertEqual(make(shaders="reuse"), dict(base, DXMT_LAB_STAGE_CACHE="reuse"))
+
     def test_the_launch_line_takes_every_feature_without_a_path(self):
         root, path = Path("/trial"), Path("/trial/Logs/Passes-1.bin")
         for passes in (None, path):
-            for store in play.STORES:
-                env = play.environment(root, "tester", True, game=True, passes=passes, stage_store=store)
+            for store, fights in itertools.product((None, *play.STORES), play.FIGHTS):
+                env = play.environment(root, "tester", True, game=True, passes=passes, stage_store=store, fights=fights)
                 line = play.options(env)
                 self.assertNotIn("/trial", line)
-                self.assertEqual("DXMT_LAB_STAGE_STORE=" in line, store != "off")
+                self.assertEqual("DXMT_LAB_STAGE_STORE=" in line, store != "off" if fights == "on" else store not in (None, "off"))
+                self.assertEqual(" DXMT_LAB_FRESH_PACING=1 " in line, fights == "on")
                 self.assertEqual("DXMT_LAB_PASSES" in env, bool(passes))
 
     def test_a_distrusted_stage_store_is_reported(self):
@@ -389,6 +451,10 @@ class Lifecycle(unittest.TestCase):
         for name in ("COMPUTE", "TILES", "COLOR", "LEAD", "HEAP_LEAD", "TEXTURE_LEAD",
                      "BUFFER_GROUPS", "PIXEL_LOOPS", "QUAD_EXIT"):
             self.assertEqual(env.get("DXMT_LAB_" + name), "1" if grid_game else None)
+        fighting = grid_game and getattr(self.args, "fights", "on") == "on"
+        for name in play.FIGHT_SETTINGS:
+            self.assertEqual(env.get("DXMT_LAB_" + name), "1" if fighting else None)
+        self.assertEqual(env.get("DXMT_LAB_STAGE_STORE"), "reuse" if fighting else None)
         self.assertNotIn("DXMT_LAB_INPUT_PACING", env)
         for key, rel in (("WINELOADER", "Wine/bin/wine"), ("WINESERVER", "Wine/bin/wineserver"),
                          ("HOME", "Home"), ("CFFIXED_USER_HOME", "Home"), ("TMPDIR", "Home/Temp"),
@@ -528,16 +594,42 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual("screenspace_effects_resolution=0" in seed, flag)
             self.assertIn("resolution_width=" + ("2432" if flag else "2560"), seed)
             self.args.action = "check"
-            play.launch(self.args, ACCOUNT)
+            for fights in ("off", "on"):
+                self.args.fights = fights
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    play.launch(self.args, ACCOUNT)
+                self.assertIn(f"Fight settings {fights}. " if flag else "Fight settings off, they need grid 76. ", out.getvalue())
+                self.assertIn(f"Stage store {'reuse' if flag and fights == 'on' else 'off'}. ", out.getvalue())
             self.assertNotIn("play", self.events)
             self.args.action = "play"
             with patch.dict(os.environ, {"CX_ACTIVE_GRAPHICS_BACKEND":"foreign",
                                         "DYLD_INSERT_LIBRARIES":"foreign"}):
                 play.launch(self.args, ACCOUNT)
-            self.assertEqual(self.events.count("display"), 3 if flag else 0)
+            self.assertEqual(self.events.count("display"), 4 if flag else 0)
             self.assertEqual([s for s in self.events if s!="display"], ["boot", "import", "play"])
             with self.assertRaises(ValueError):
                 play.prepare(self.args, ACCOUNT)
+
+    def test_a_launch_without_the_fight_settings(self):
+        self.assemble()
+        self.args.grid_76 = True
+        play.prepare(self.args, ACCOUNT)
+        self.args.action, self.args.fights = "play", "off"
+        play.launch(self.args, ACCOUNT)
+        self.assertIn("play", self.events)
+
+    def test_the_command_line_leaves_the_choice_open(self):
+        seen = []
+        base = ["play.py", "play", "--profile", "/trial", "--source-sha256", "a" * 64]
+        with patch.object(play, "bind"), patch.object(play, "wine", SimpleNamespace(check_host=lambda: None), create=True), \
+                patch.object(play, "launch", lambda args, account: seen.append((args.fights, args.stage_store))):
+            for extra in ([], ["--fights", "off"], ["--stage-store", "verify"], ["--stage-store", "off"]):
+                with patch.object(sys, "argv", base + extra):
+                    play.main()
+            with patch.object(sys, "argv", base + ["--fights", "1"]), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                play.main()
+        self.assertEqual(seen, [("on", None), ("off", None), ("on", "verify"), ("on", "off")])
 
     def test_fake_probe_or_wrong_digest(self):
         self.assemble()
