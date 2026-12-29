@@ -42,7 +42,7 @@ SKIPPED = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "P
            "DXMTInputs", "PoE2Session", "PoE2Recordings"}
 QUIET = 30  # Seconds without a change after which a game folder counts as completely copied.
 SCREEN = ("Unplug other screens, open the lid, and choose Default for the built-in screen in System Settings, Displays.")
-NEED = dict(tools=1, downloads=1, builds=12, install=6)  # GiB that a step can use, rounded up.
+NEED = dict(tools=1, downloads=1, builds=8, install=6)  # GiB that a step can use. Measured: 0.2, 0.4, 4.1 and 1.
 
 
 def fetch(files, cache):
@@ -276,7 +276,7 @@ class Setup:
         if not missing:
             return self.say("  Already there.")
         self.room("builds")
-        self.say("  This is the longest step: about 8 minutes on an M5 Pro, longer on most other Macs.\n"
+        self.say("  This is the longest step: about 10 minutes on an M5 Pro, longer on most other Macs.\n"
                  "  It happens only once. You can keep using your Mac.")
         cores, memory = os.cpu_count() or 4, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         both = len(missing) == 2 and cores >= 10 and memory >= 16 * GIB  # Otherwise one after the other.
@@ -336,6 +336,7 @@ class Setup:
         while failed < 10:
             try:
                 newest = max((path.lstat().st_ctime for folder in folders() for path in (folder, *folder.rglob("*"))), default=0)
+                failed = 0
             except OSError:  # Something was renamed meanwhile. If it stays unreadable, the client check decides.
                 newest, failed = time.time(), failed + 1
             if abs(time.time() - newest) > QUIET:
@@ -404,7 +405,7 @@ class Setup:
         self.step("Building and testing the renderer, then copying the game")
         self.room("install")
         self.closed()
-        self.say("  This takes a few minutes. A small Wine window can appear for a moment.")
+        self.say("  This took about a minute on an M5 Pro. A small Wine window can appear for a moment.")
         self.run("install", PYTHON, "-IB", self.lab / "desk.py", "bundle", "--inputs", self.inputs, "--game", game,
                  *(["--grid-76"] if grid else []), sorry="The renderer or the copy of the game could not be finished.")
 
@@ -475,7 +476,7 @@ class Setup:
             self.step("Building, testing and installing the new renderer")
             self.room("install")
             self.closed()
-            self.say("  This takes a few minutes. A small Wine window can appear for a moment.")
+            self.say("  This took about a minute on an M5 Pro. A small Wine window can appear for a moment.")
             self.run("update", PYTHON, "-IB", self.lab / "desk.py", "refresh", "--inputs", self.inputs,
                      sorry="The new renderer could not be installed.")
         except Stop as problem:
