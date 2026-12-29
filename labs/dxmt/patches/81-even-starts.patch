@@ -192,7 +192,7 @@
            if (!narrow && keep && !frozen) std::swap(fence_, buffer_fence_);
            frozen = keep;
            seeded = true;
-+          trail(encoder, drawn && !first->colorCount() ? first->depthTarget() : EvenStarts::Depth{});
++          trail(encoder, even && drawn && !first->colorCount() ? first->depthTarget() : EvenStarts::Depth{});
            encoder.updateFence(fence_, WMTRenderStageFragment);
            encoder.endEncoding();
            break;

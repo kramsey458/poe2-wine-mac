@@ -26,7 +26,7 @@ def rows(early, first, gpu, clears=2):
 
 
 def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched_on, every=7, jolt=0., seed=3, flags=lambda n: 0, base=11., wait=0.,
-              held=lambda n, on: False, late=lambda n, on: 0):
+              held=lambda n, on: False, late=lambda n, on: 0, asked=lambda n, on: 0):
     rng, body, shown = random.Random(seed), [], START
     for n in range(blocks * abba.BLOCK):
         on = rule(n + shift)
@@ -39,7 +39,7 @@ def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched
         flag = passes.HELD if held(n, on) else 0
         packed = b"".join(passes.ROW.pack(kind, 0, 0, 1, 1000, 1000, 1, 0, flag, 0, 1, 1, 70, *(0,) * 9, draws, 0, 1, 0, 0, draws, 3 * draws, 1, 1, *times)
                           for kind, draws, *times in made)
-        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS - int((0 if on else wait) * MS) + int(late(n, on) * MS), first, shown, first, first + gpu, gpu, 0,
+        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS - int((0 if on else wait) * MS) + int(late(n, on) * MS), first + int(asked(n, on) * MS), shown, first, first + gpu, gpu, 0,
                                 MS, first, 0, 0, len(made), 0, 0, 60, 0, 0, 0, 0, len(made), 0, 0, 0, 0, flags(n) | (passes.KEPT if kept else 0), 0, 0, 0, 0)
         body.append(head + packed)
     return passes.read_binary(capture(body, every)).frames
@@ -131,12 +131,19 @@ class AbbaCheck(unittest.TestCase):
             self.assertLessEqual(abs(r["shift"] - shift), 7)
             self.assertEqual((r["agree"], r["held_off"]), (1, 0))
             self.assertLess(x["Uneven starts, p95"]["high"], -1)
+            self.assertLess(abs(x["Uneven presents, p95"]["change"]), .05)  # Only the first commands were late.
             self.assertLess(abs(x["GPU elapsed, median"]["change"]), .05)
         out = io.StringIO()
         abba.show(r, out)
         self.assertIn("Held vertices: in ", out.getvalue())
+        on = abba.switched_on
+        r, x = result(recording(24, held=lambda n, _: on(n), asked=lambda n, _: 0 if on(n) or n % 5 else 2.4, **off), even=True)
+        self.assertLess(x["Uneven presents, p95"]["high"], -1)
+        self.assertLess(abs(x["Uneven starts, p95"]["change"]), .05)
         with self.assertRaisesRegex(ValueError, "Too few frames with held vertices"):
             abba.compare(recording(14, **off), even=True)
+        with self.assertRaisesRegex(ValueError, "Too few frames. A shorter range"):
+            abba.compare(recording(24, held=lambda n, _: abba.switched_on(n), **off)[:900], even=True)
         with self.assertRaisesRegex(ValueError, "do not follow the switch"):
             abba.compare(recording(14, held=lambda n, _: n // 100 % 2 == 0, **off), even=True)
 

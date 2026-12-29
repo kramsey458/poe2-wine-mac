@@ -8,7 +8,8 @@ VARIANTS = {  # Other ways to ask, for comparison. The driver does not have them
     "automatic": (("steady ? CAToneMapModeNever : CAToneMapModeAutomatic", "CAToneMapModeAutomatic"),),
     "high": (("CADynamicRangeConstrainedHigh", "CADynamicRangeHigh"),),
     "missing": (("    keep_headroom(layer, colorspace);\n", ""),),
-    "always": (("(colorspace == WMTColorSpaceSRGB || colorspace == WMTColorSpaceBT2020) &&", "colorspace != 99 &&"),),
+    "always": (("steady = colorspace == WMTColorSpaceSRGB &&", "steady = colorspace != 99 &&"),),
+    "wide": (("steady = colorspace == WMTColorSpaceSRGB &&", "steady = (colorspace == WMTColorSpaceSRGB || colorspace == WMTColorSpaceBT2020) &&"),),
     "float": (("format == MTLPixelFormatRGB10A2Unorm)", "format == MTLPixelFormatRGB10A2Unorm || format == MTLPixelFormatRGBA16Float)"),),
 }
 
@@ -25,9 +26,16 @@ def functions(source, variant="driver"):
            + cut("// macOS keeps room above white", "static NTSTATUS\n_WMTGetPrimaryDisplayId")
            + cut("static NTSTATUS\n_MetalLayer_getEDRValue", "static NTSTATUS\n_MTLLibrary"))
     # Whatever the driver learns about HDR from a layer must come from the flag that the option leaves off.
-    reads = text.count("screen.maximumExtendedDynamicRangeColorComponentValue")
-    if reads != 2 or text.count("layer.wantsExtendedDynamicRangeContent ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0") != reads:
-        raise ValueError("The driver reads the headroom of a layer in another way than this test knows.")
+    # The description of a display also holds the headroom, but nobody may use it: outside of the header and this file,
+    # only the presenter reads the field, and it takes it from the layer.
+    name, field = "maximumExtendedDynamicRangeColorComponentValue", "maximum_edr_color_component_value"
+    files = {str(p.relative_to(source)): p.read_text(errors="replace") for p in Path(source).rglob("*") if p.suffix in (".c", ".cpp", ".h", ".hpp", ".m", ".mm")}
+    presenter = files["dxmt/dxmt_presenter.cpp"]
+    if (sum(s.count(name) for s in files.values()) != 3 or text.count(f"layer.wantsExtendedDynamicRangeContent ? screen.{name} : 1.0") != 2
+            or cut("_WMTGetDisplayDescription(", "static NTSTATUS").count(f"desc_out->{field} = [screen {name}]") != 1
+            or {n for n, s in files.items() if field in s} != {"winemetal/winemetal.h", "winemetal/unix/winemetal_unix.c", "dxmt/dxmt_presenter.cpp"}
+            or presenter.count(field) != presenter.count(f"display_edr_value_.{field}")):
+        raise ValueError("The driver reads the headroom in another way than this test knows.")
     for old, new in VARIANTS[variant]:
         if out.count(old) != 1:
             raise ValueError(f"Variant {variant} does not fit")

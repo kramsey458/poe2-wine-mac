@@ -59,12 +59,13 @@ def ramps(first, last):
 
 
 def path(r, windows):
-    """(median wait after the GPU, share over 6 ms, steps over 20 ms, pictures) inside the windows."""
+    """(median wait after the GPU, share over 6 ms, steps over 20 ms, pictures, pictures a second) inside the windows."""
     shown = sorted(r["F"], key=lambda f: f[2])
     inside = [i for i, f in enumerate(shown) if any(a <= f[2] < b for a, b in windows)]
     wait = [1000 * (shown[i][2] - shown[i][1]) for i in inside]
     steps = [1000 * (shown[i][2] - shown[i - 1][2]) for i in inside if i]
-    return dict(wait=statistics.median(wait), late=sum(w > LATE_MS for w in wait) / len(wait), long=sum(s > 20 for s in steps), pictures=len(wait)) if wait else None
+    return dict(wait=statistics.median(wait), late=sum(w > LATE_MS for w in wait) / len(wait), long=sum(s > 20 for s in steps), pictures=len(wait),
+                rate=round(len(wait) / sum(b - a for a, b in windows), 1)) if wait else None
 
 
 def power(r, a, b):
@@ -75,8 +76,8 @@ def power(r, a, b):
 def judge(r, found):
     """Everything one run says."""
     end = r["E"]["END"][0] - r["E"]["FULL"][0]
-    # The Dock can leave a second before the window says that it fills the screen.
-    moving = [(t, t + RAMP + .2) for t in found] or [(t - 1.2, t + RAMP + .2) for t in CHANGES]
+    # The same seconds with and without the option. The Dock can leave a second before the window says that it fills the screen.
+    moving = [(t - 1.2, t + RAMP + .2) for t in CHANGES]
     quiet = [(5, CHANGES[0] - 1.5), (CHANGES[0] + 2.5, IN), (IN + 2.5, CHANGES[2] - 1.5), (CHANGES[2] + 2.5, end)]
     return dict(ramps=[round(t, 2) for t in found], changing=path(r, moving), quiet=path(r, quiet),
                 headroom=[round(f(h[1] for h in r["H"] if h[0] > 3), 3) for f in (min, max)],
