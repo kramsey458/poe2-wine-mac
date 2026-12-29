@@ -36,6 +36,14 @@ OLD = dict(format="local-dxmt-2", dxmt="f9bff574266e135291e00099de2268738b1f72ce
 NEW = dict(OLD, inputs=u.sha(b"reviewed future recipe"))
 
 
+class Listed(unittest.TestCase):
+    def test_this_version_is_listed_for_the_next_one(self):
+        # A fresh interpreter, because this file replaces parts of the recipe.
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import desk; print(desk.key())"
+        key = subprocess.run([sys.executable, "-IB", "-c", code, str(HERE)], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        self.assertEqual(c.PREDECESSORS[0], key, f'Add as the first line of PREDECESSORS in controller.py: "{key}",')
+
+
 class Refresh(unittest.TestCase):
     def setUp(self):
         ctx = contextlib.ExitStack()
@@ -209,6 +217,9 @@ class Refresh(unittest.TestCase):
 
     def test_refresh_before_pass_capture_then_restore(self):
         self.refresh_previous("917029294b4dc51dfce3595f0818bafa45e75e7c942c747da258b84a8d3b386f")
+
+    def test_refresh_after_fight_settings_then_restore(self):
+        self.refresh_previous("e77a5671b59255e4c4dda395455b31d24fff5e6b0c94cdb8ea935390e9dad455")
 
     def test_refresh_before_fight_settings_then_restore(self):
         self.refresh_previous("9e521ba645577a82272e3001c385bdef12fb3031a374bd9515cf296bd4b8fd47")
