@@ -53,6 +53,23 @@ Each lookup reads and checks one file on the thread that asked for the pipeline.
 
 A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. If verification ever finds a wrong entry, it removes the entry and leaves a marker that keeps the store off for that bridge build until you delete the folder. The folder is limited to 512 MiB and drops the least recently used entries first.
 
+### Entries that outlive a renderer build
+
+That identifier covers the whole bridge, so any change of the renderer empties the store, even one that never touches the converter. [Patch 90](patches/90-lasting-store.patch) adds a second kind of key. Set `DXMT_LAB_STAGE_STORE_KEY=converter` beside the store. It is off by default.
+
+The build names the converter by its own code. After the converter was compiled and before the bridge is, [a small step](converter_id.py) hashes every object in the two converter libraries, every object in the LLVM libraries of the link, the store header, the two headers of the converter's interface and the bridge functions between a request and the converter. No list of files and no number has to be kept up to date. Another source, header, patch, compiler flag, compiler, LLVM or architecture that changes the code changes the name. A comment does not.
+
+| What else can reach the output | Where it is covered |
+| --- | --- |
+| Shader bytes, stage, entry name and every compile argument, with the shader options and the Metal version | In each key, as before. An unknown argument is never stored |
+| Environment variables that the converter or LLVM can read | The build finds their names in the objects. Names and values are in the key |
+| Rounding, small numbers taken as zero, and x87 precision of the calling thread | In each key |
+| macOS with its C++ library and Rosetta, and the Mac model | In every key, as before |
+
+The step runs on every build, so a library that was exchanged without a newer date is noticed too. When the bridge is finished, `build.py` computes the name again from the files that the link used and refuses a bridge that carries another one. If the name cannot be made, for example with a shared LLVM, the build warns and goes on. That bridge does not know the setting and keeps the key of the whole build.
+
+Entries of the two kinds can share a folder. Their keys start with different text, so neither can answer for the other. A wrong entry found under either kind also shuts the lasting one, for every build with that converter, until you delete the folder.
+
 The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Metal functions for vertex and pixel stages within one run. Both can be on.
 
 ## Finding what slows a fight down
@@ -474,7 +491,7 @@ Start at the repository root on macOS 26 or later with Rosetta, Xcode command li
 
 1. Build Wine with `python3 -I engine/build.py wine-build` or reuse a verified build with its matching `target` directory. The lab needs the Wine build tools as well as the engine.
 2. Obtain [llvm-project-15.0.7.src.tar.xz](https://github.com/llvm/llvm-project/releases/tag/llvmorg-15.0.7) and optionally [dxc_2026_11_26.zip](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Keep the original archives. The tools verify the expected SHA-256 digests.
-3. Run the following commands. The 34 LLVM libraries target x86_64 to match the Wine process. LLVM-MinGW from the Wine build compiles the Windows DLLs.
+3. Run the following commands. The 34 LLVM libraries target x86_64 to match the Wine process. LLVM-MinGW from the Wine build compiles the Windows DLLs. `llvm.py` leaves out LLVM's internal assertions, see [below](#convert-shaders-without-llvms-assertions).
 
 ```sh
 git clone --no-checkout https://github.com/3Shain/dxmt.git dxmt-upstream
@@ -488,6 +505,18 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 ```
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
+
+## Convert shaders without LLVM's assertions
+
+The converter runs on the game's loading threads whenever the stage store has no answer. Until now `llvm.py` built LLVM with its internal assertions, and every conversion paid for them. It now builds without them.
+
+* On 22 fixture shaders with two sets of options each, under Rosetta on one thread, a conversion takes 4.4 instead of 5.4 ms of CPU time, 18 % less in each of three rounds of ABBA. This is a fixture result. It says nothing about frame rate.
+* The output stayed the same byte for byte: 240 DXIL fixture shaders (vertex, pixel and compute) with the option sets of a launch, and 59 shaders in the older DXBC form. All are synthetic or from Wine's tests.
+* One LLVM pass names some values differently without assertions, and names are part of the bitcode. `llvm.py` keeps the names of a build with them. No fixture shader reaches this case. A small function that reads single parts of a variable does, and it needs the change.
+* The converter itself was always compiled without its own assertions. It still checks each module twice with LLVM's verifier and refuses one that fails.
+* Do not mix prefixes. The headers of one build and the libraries of the other do not link.
+
+A new LLVM gives the converter a new identity, so the stage store starts empty once. A prefix built earlier, with assertions, still works and gives the same output, only slower. Keep one for tests: its checks catch wrong LLVM calls in a changed converter pass that the verifier may miss.
 
 ## Test the shader translator directly on Apple silicon
 

@@ -12,6 +12,7 @@
 // DXMT_LAB_STAGE_STORE=verify  always convert, then compare with the stored bytes
 // DXMT_LAB_STAGE_STORE_PATH    absolute folder, default "stages" next to Apple's cache
 // DXMT_LAB_STAGE_STORE_MB      size bound, 16 to 4096, default 512
+// DXMT_LAB_STAGE_STORE_KEY=converter  keep the entries when only the rest of the renderer changed (patch 90)
 //
 // Every failure means an ordinary conversion. An entry is one immutable file,
 // renamed into place when complete. Its name is the key and its contents carry
@@ -19,7 +20,8 @@
 //
 // If a stored conversion ever disagrees with a fresh one, the key is incomplete.
 // That entry is removed and a marker keeps this build away from the folder, in
-// every process and later launch, until the folder is deleted.
+// every process and later launch, until the folder is deleted. With the key of
+// patch 90 it keeps away every build that has the same converter.
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
@@ -39,6 +41,18 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+// Without the header there is no name for the converter, and the key of patch 90
+// does not exist. The renderer then does not even know its setting.
+#if __has_include("converter_id.h")
+#include "converter_id.h"
+#endif
+#ifdef DXMT_CONVERTER_ID
+_Static_assert(sizeof(DXMT_CONVERTER_ID) == 65, "a SHA-256 in hexadecimal");
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+#endif
 
 enum { SS_OFF, SS_VERIFY, SS_REUSE };
 enum { SS_REFLECTION = 1, SS_STAGE, SS_GEOMETRY_VERTEX, SS_GEOMETRY };
@@ -69,8 +83,10 @@ struct ss_file { struct ss_head head; unsigned char data[]; };
 
 static struct {
   int mode, dir;
+  bool lasting; // patch 90, the key names the converter and not the whole build
   struct ss_digest base; // converter build, OS build, hardware model and layout
   char marker[9 + 2 * 16 + 1]; // names the converter build alone
+  char lasting_marker[9 + 2 * 16 + 1]; // names the converter of patch 90, if it has a name
   uint64_t limit;
   dispatch_queue_t writer;
   // Writer queue only.
@@ -114,6 +130,13 @@ static void ss_name(char out[SS_HEX + 1], const struct ss_digest *key) {
 
 // Anything but a clear "no such file" counts as distrust.
 static bool ss_distrusted(void) { return !faccessat(ss.dir, ss.marker, F_OK, AT_SYMLINK_NOFOLLOW) || errno != ENOENT; }
+static bool ss_mark(const char *marker) {
+  int fd = openat(ss.dir, marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  const bool marked = fd >= 0 || errno == EEXIST;
+  if (fd >= 0)
+    close(fd);
+  return marked;
+}
 static void ss_tell_distrusted(void) {
   char folder[PATH_MAX];
   if (fcntl(ss.dir, F_GETPATH, folder))
@@ -135,10 +158,10 @@ static void ss_mismatch(const char *what, const struct ss_digest *key) {
   char name[SS_HEX + 1];
   ss_name(name, key);
   const bool removed = !unlinkat(ss.dir, name, 0) || errno == ENOENT;
-  int fd = openat(ss.dir, ss.marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  const bool marked = fd >= 0 || errno == EEXIST;
-  if (fd >= 0)
-    close(fd);
+  const bool marked = ss_mark(ss.marker);
+  // What fails under the key of one build cannot hold under the wider one.
+  if (!ss.lasting && *ss.lasting_marker)
+    ss_mark(ss.lasting_marker);
   if (!atomic_fetch_add(&ss_mismatches, 1)) {
     fprintf(stderr, "\nLABSTORE mismatch in %s, store disabled %s. The entry %s\n", what,
             marked ? "for this build" : "for this session only, because the marker could not be written",
@@ -226,6 +249,52 @@ static void ss_trim(void *unused) {
   ss.used = total;
 }
 
+#ifdef DXMT_CONVERTER_ID
+// The converter is named by the code that was linked in, see converter_id.py.
+// Whatever else can reach its output is added here or in ss_begin. The first
+// line differs from the one below, so no entry can answer for both keys.
+static void ss_lasting(CC_SHA256_CTX *h) {
+  static const char format[] = "DXMT converted stage, format 1, by converter", words[] = DXMT_CONVERTER_WORDS;
+  ss_put(h, format, sizeof(format));
+  ss_put(h, DXMT_CONVERTER_ID, 64);
+  for (const char *w = words; *w; w += strlen(w) + 1) {
+    const char *value = getenv(w);
+    ss_blob(h, w, strlen(w)); // the rule that finds them can change without the converter
+    ss_u32(h, value != NULL);
+    ss_blob(h, value ? value : "", value ? strlen(value) : 0);
+  }
+}
+static bool ss_lasts(void) {
+  const char *key = getenv("DXMT_LAB_STAGE_STORE_KEY");
+  return key && !strcmp(key, "converter");
+}
+// Folding a constant can use the processor's own arithmetic, in the mode of the
+// calling thread. A paired conversion runs its worker in the same mode.
+static void ss_arithmetic(CC_SHA256_CTX *h) {
+#if defined(__x86_64__)
+  uint16_t x87;
+  __asm__ volatile("fnstcw %0" : "=m"(x87));
+  ss_u32(h, _mm_getcsr() & 0xe040); // rounding, and small numbers taken as zero
+  ss_u32(h, x87 & 0x0f00);          // rounding and precision
+#else
+  ss_blob(h, &(uint64_t){__builtin_arm_rsr64("fpcr")}, sizeof(uint64_t));
+#endif
+}
+#else
+static void ss_lasting(CC_SHA256_CTX *h) {}
+static bool ss_lasts(void) { return false; }
+static void ss_arithmetic(CC_SHA256_CTX *h) {}
+#endif
+
+// The start of every key.
+static void ss_begin(CC_SHA256_CTX *h, uint32_t kind) {
+  CC_SHA256_Init(h);
+  ss_put(h, &ss.base, sizeof(ss.base));
+  ss_u32(h, kind);
+  if (ss.lasting)
+    ss_arithmetic(h);
+}
+
 static bool ss_identity(struct ss_digest *out) {
   // The linker derives this UUID from the contents of the whole bridge, which
   // includes the converter and its LLVM. Any rebuild that differs gets new keys.
@@ -247,16 +316,24 @@ static bool ss_identity(struct ss_digest *out) {
   CC_SHA256_CTX h;
   CC_SHA256_Init(&h);
   static const char format[] = "DXMT converted stage, format 1";
-  ss_put(&h, format, sizeof(format));
-  ss_put(&h, uuid, 16);
+#ifdef DXMT_CONVERTER_ID
+  snprintf(ss.lasting_marker, sizeof(ss.lasting_marker), "distrust-%.32s", DXMT_CONVERTER_ID);
+#endif
+  if ((ss.lasting = ss_lasts())) {
+    ss_lasting(&h);
+    strcpy(ss.marker, ss.lasting_marker);
+  } else {
+    ss_put(&h, format, sizeof(format));
+    ss_put(&h, uuid, 16);
+    strcpy(ss.marker, "distrust-");
+    for (unsigned i = 0; i < 16; ++i)
+      snprintf(ss.marker + 9 + 2 * i, 3, "%02x", uuid[i]);
+  }
   ss_blob(&h, os, strlen(os));
   ss_blob(&h, model, strlen(model));
   ss_u32(&h, AIRCONV_VERSION);
   ss_u32(&h, sizeof(struct MTL_SHADER_REFLECTION));
   CC_SHA256_Final(out->b, &h);
-  strcpy(ss.marker, "distrust-");
-  for (unsigned i = 0; i < 16; ++i)
-    snprintf(ss.marker + 9 + 2 * i, 3, "%02x", uuid[i]);
   return true;
 }
 
@@ -300,6 +377,8 @@ static void ss_open(void) {
   ss.limit = (uint64_t)(mb < 16 ? 16 : mb > 4096 ? 4096 : mb) << 20;
   ss.writer = dispatch_queue_create("dxmt.stage-store", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
   ss.mode = wanted;
+  if (ss.lasting)
+    fprintf(stderr, "\nLABSTORE entries last as long as converter %.12s\n", ss.marker + 9);
   dispatch_async_f(ss.writer, NULL, ss_trim);
 }
 static int ss_mode(void) {
@@ -443,9 +522,7 @@ static int ss_initialize(struct sm50_initialize_params *p) {
 
   struct ss_digest key;
   CC_SHA256_CTX h;
-  CC_SHA256_Init(&h);
-  ss_put(&h, &ss.base, sizeof(ss.base));
-  ss_u32(&h, SS_REFLECTION);
+  ss_begin(&h, SS_REFLECTION);
   ss_put(&h, &s->digest, sizeof(s->digest));
   CC_SHA256_Final(key.b, &h);
   struct ss_file *f = ss_load(&key, SS_REFLECTION);
@@ -592,9 +669,7 @@ static bool ss_find(struct ss_ticket *t, uint32_t kind, sm50_shader_t a, sm50_sh
   if (!mode || !first || (b && !second) || !name || !code)
     return false;
   CC_SHA256_CTX h;
-  CC_SHA256_Init(&h);
-  ss_put(&h, &ss.base, sizeof(ss.base));
-  ss_u32(&h, kind);
+  ss_begin(&h, kind);
   ss_put(&h, &first->digest, sizeof(first->digest));
   if (second)
     ss_put(&h, &second->digest, sizeof(second->digest));

@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -106,6 +107,7 @@ static void describe(struct text *t, const char *kind, const struct mock_shader 
     default: break;
     }
   }
+  say(t, " round %d", fegetround()); // of the thread that converts
   if (getenv("MOCK_SALT")) say(t, " salt %s", getenv("MOCK_SALT"));
   if (getenv("MOCK_BIG")) for (int i = 0; i < 1 << 15; ++i) say(t, "................................");
 }
@@ -317,7 +319,7 @@ static void check(struct chain *c, struct chain *fresh, sm50_bitcode_t code) {
   thunk_SM50GetCompiledBitcode(&p);
   SM50GetCompiledBitcode(want, &exact);
   if (got.Size != exact.Size || memcmp(got.Data, exact.Data, exact.Size)) {
-    fprintf(stderr, "wanted %.300s\nreceived %.300s\n", (char *)exact.Data, (char *)got.Data);
+    fprintf(stderr, "wanted %.*s\nreceived %.*s\n", (int)MIN(exact.Size, 300), (char *)exact.Data, (int)MIN(got.Size, 300), (char *)got.Data);
     need(false, "wrong code");
   }
   if (c->use[READS])
@@ -398,6 +400,7 @@ struct job { struct run r; unsigned seed; int first, count; };
 static void *work(void *p) {
   struct job *j = p;
   asking = true;
+  if (getenv("MOCK_ROUND")) fesetround(FE_UPWARD);
   int order[VARIANTS];
   for (int i = 0; i < VARIANTS; ++i) order[i] = i;
   for (int i = VARIANTS; i > 1; --i) {

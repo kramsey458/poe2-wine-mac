@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 
 
@@ -64,6 +65,7 @@ SOURCE_PATCHES = (
     "82-shader-abba",
     "83-depth-count",
     "85-steady-headroom",
+    "90-lasting-store",
 )
 
 
@@ -157,10 +159,10 @@ def apply_series(source, *, from_source):
     for name in WINDOWS_PATCHES + (SOURCE_PATCHES if from_source else ()):
         apply_patch(source, PATCH_DIR / (name + ".patch"))
     if from_source:
-        # Only these local headers are new. Keep the patch parser restricted
+        # Only these local headers and one build step are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
         for name, folder in (("present_lead.hpp", "src/d3d12"), ("shader_cache.hpp", "src/d3d12"),
-                             ("stage_store.h", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms"),
+                             ("stage_store.h", "src/winemetal/unix"), ("converter_id.py", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms"),
                              ("depth_first.hpp", "src/airconv/transforms"),
                              ("count_pixels.hpp", "src/airconv/transforms"),
                              ("quad_corners.hpp", "src/airconv/transforms")):
@@ -223,6 +225,8 @@ def build(out, wine, jobs, llvm, companion=False):
         print(obj / target)
     if llvm:
         regular(obj / bridge)
+        # An old name on a new converter would hand out shaders of the old one.
+        subprocess.run([sys.executable, "-IB", source / "src/winemetal/unix/converter_id.py", "--check", obj], check=True)
         so = out / "winemetal.so"
         shutil.copy2(obj / bridge, so)
         subprocess.run(["/usr/bin/codesign", "-s", "-", "--timestamp=none", so], check=True)

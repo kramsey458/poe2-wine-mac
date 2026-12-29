@@ -90,7 +90,7 @@ OVERLAY = "overlay"
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
 # The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73. The zero alpha needs patch 75, the narrow outputs patch 79, the depth first patch 78, the quads patch 84. The depth count needs patches 68 and 83.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
-VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
+VERIFY, REUSE, LASTING = "stage-store-verify", "stage-store-reuse", "stage-store-lasting"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
 PACKED = "packed-color"
 SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
@@ -105,6 +105,7 @@ OPTIONS = {
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
     # Each build and each choice of shader options keeps its own set. The driver's own limit of 512 MB would drop those of older builds too early.
     **{name: dict(DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH="{home}/Stages", DXMT_LAB_STAGE_STORE_MB="1024") for name, mode in ((VERIFY, "verify"), (REUSE, "reuse"))},
+    LASTING: dict(DXMT_LAB_STAGE_STORE_KEY="converter"),  # Patch 90, beside one of the two above.
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
     "pauses": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin", DXMT_LAB_PAUSES="1"),
     RECORDS: dict(DXMT_LAB_RECORDS="1"),
@@ -824,6 +825,7 @@ def record(p, name, chosen, dry):
     require(len(set(chosen)) == len(chosen), "Give each option once.")
     for pair in APART:
         require(not set(pair) <= {x.partition(":")[0] for x in chosen}, "Choose {} or {}, not both.".format(*pair))
+    require(LASTING not in chosen or {VERIFY, REUSE} & set(chosen), f"{LASTING} needs {VERIFY} or {REUSE} beside it.")
     mark = ready(p)
     folder(p.source)
     plain(p.lock)
@@ -980,7 +982,7 @@ def distrust(p):
     """A warning if a check ever found a wrong shader in the copy's store, otherwise nothing."""
     store = p.root / "Home/Stages"
     found = [x for x in sorted(os.listdir(store)) if x.startswith("distrust-")] if os.path.lexists(store) and folder(store) else []
-    return (f"WARNING: a check found a wrong shader in the store ({', '.join(found)}). The renderer build it names converts "
+    return (f"WARNING: a check found a wrong shader in the store ({', '.join(found)}). The renderer build or converter it names converts "
             f"every shader as usual, with {VERIFY} and with {REUSE}. Keep the store and find the cause first.") if found else ""
 
 

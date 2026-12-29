@@ -30,6 +30,10 @@ LLVM_ENABLE_LIBEDIT LLVM_ENABLE_LIBXML2 LLVM_ENABLE_TERMINFO LLVM_ENABLE_FFI
 LLVM_ENABLE_LIBPFM LLVM_ENABLE_Z3_SOLVER LLVM_ENABLE_RTTI LLVM_ENABLE_EH
 LLVM_BUILD_LLVM_DYLIB BUILD_SHARED_LIBS LLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO
 """.split()
+# LLVM names some values differently in a build without assertions. Names are part of the
+# bitcode, so keep the ones of a build with them. The code is the same either way.
+NAMES = ("llvm/lib/Transforms/Scalar/SROA.cpp", "#ifndef NDEBUG\n    StringRef OldName", "#if 1\n    StringRef OldName",
+         "#ifndef NDEBUG\n                          Twine(OldName)", "#if 1\n                          Twine(OldName)")
 PROBE = """\
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
@@ -61,12 +65,23 @@ def tool(name):
     return Path(path).absolute()
 
 
+def keep_names(src):
+    path, *changes = NAMES
+    text = (src / path).read_text(encoding="utf-8")
+    for old, new in zip(changes[::2], changes[1::2]):
+        require(text.count(old) == 1, f"Unexpected source of {path}")
+        text = text.replace(old, new)
+    (src / path).write_text(text, encoding="utf-8")
+
+
 def verify(out, env, target):
     prefix, checks = out / "prefix", out / "checks"
     checks.mkdir()
     config = prefix / "include/llvm/Config/llvm-config.h"
     require('#define LLVM_VERSION_STRING "15.0.7"' in config.read_text().splitlines(),
             "Expected LLVM 15.0.7")
+    checked = (config.parent / "abi-breaking.h").read_text().splitlines()
+    require("#define LLVM_ENABLE_ABI_BREAKING_CHECKS 0" in checked, "Expected LLVM without assertions")
 
     def check_arch(path):
         arch = subprocess.check_output(["/usr/bin/lipo", "-archs", path], env=env, text=True)
@@ -126,6 +141,7 @@ def main():
             ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, env=env).strip()
         subprocess.run(["/usr/bin/tar", "-xf", "-", "-C", src, "--strip-components=1",
                         f"{SOURCE}/llvm", f"{SOURCE}/cmake"], stdin=snapshot, check=True, env=env)
+    keep_names(src)
 
     subprocess.run([cmake, "-G", "Ninja", "-S", src / "llvm", "-B", obj,
                     f"-DCMAKE_MAKE_PROGRAM={ninja}", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
@@ -133,7 +149,7 @@ def main():
                     "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DCMAKE_CXX_COMPILER=/usr/bin/clang++",
                     f"-DCMAKE_OSX_ARCHITECTURES={args.arch}", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={TARGET}",
                     f"-DCMAKE_OSX_SYSROOT={env['SDKROOT']}", f"-DLLVM_HOST_TRIPLE={args.arch}-apple-darwin",
-                    "-DLLVM_ENABLE_ASSERTIONS=ON", "-DLLVM_TARGETS_TO_BUILD=", "-DLLVM_ENABLE_ZLIB=ON",
+                    "-DLLVM_ENABLE_ASSERTIONS=OFF", "-DLLVM_TARGETS_TO_BUILD=", "-DLLVM_ENABLE_ZLIB=ON",
                     "-DBUG_REPORT_URL=https://github.com/3Shain/dxmt", "-DPACKAGE_VENDOR=DXMT",
                     *(f"-D{key}=OFF" for key in DISABLED)], check=True, cwd=out, env=env)
     subprocess.run([ninja, "-C", obj, "-j", str(args.jobs), "install-llvm-headers",

@@ -67,6 +67,7 @@ class Iteration(unittest.TestCase):
         put(script.parent / "present_lead.hpp")
         put(script.parent / "shader_cache.hpp")
         put(script.parent / "stage_store.h")
+        put(script.parent / "converter_id.py")
         put(script.parent / "narrow_varyings.hpp")
         put(script.parent / "depth_first.hpp")
         put(script.parent / "count_pixels.hpp")

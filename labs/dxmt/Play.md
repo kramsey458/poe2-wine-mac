@@ -83,7 +83,7 @@ Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translat
 | `checked`, `mismatches` | Stored stages that matched a fresh conversion, and those that did not |
 | `bad` | Damaged entries that were removed and converted again |
 
-Outside this launcher, set `DXMT_LAB_STAGE_STORE` to `verify` or `reuse` on the DX12 process. `DXMT_LAB_STAGE_STORE_PATH` selects an absolute folder that only your account can write to. `DXMT_LAB_STAGE_STORE_MB` sets the size limit from 16 to 4096.
+Outside this launcher, set `DXMT_LAB_STAGE_STORE` to `verify` or `reuse` on the DX12 process. `DXMT_LAB_STAGE_STORE_PATH` selects an absolute folder that only your account can write to. `DXMT_LAB_STAGE_STORE_MB` sets the size limit from 16 to 4096. With patch 90, `DXMT_LAB_STAGE_STORE_KEY=converter` [keeps the entries across renderer builds](README.md#entries-that-outlive-a-renderer-build) with the same shader converter.
 
 ## Optional file read experiment
 

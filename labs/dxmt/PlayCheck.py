@@ -285,7 +285,7 @@ class Recipe(unittest.TestCase):
                          "39-sampler-detail.patch", "40-shader-cache.patch", "shader_cache.hpp",
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
                           "52-heap-payloads.patch", "53-record-reads.patch", "56-packed-color.patch", "57-near-zero-reads.patch",
-                          "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
+                          "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h", "90-lasting-store.patch", "converter_id.py",
                           "61-stall-causes.patch", "65-pause-owner.patch", "77-early-discard.patch",
 
                           "79-narrow-outputs.patch", "narrow_varyings.hpp", "84-quad-reuse.patch", "quad_corners.hpp",

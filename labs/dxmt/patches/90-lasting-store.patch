@@ -1,0 +1,26 @@
+diff --git a/src/winemetal/unix/meson.build b/src/winemetal/unix/meson.build
+index 3f20c2b..e98239f 100644
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -24,7 +24,20 @@ winemetal_unix_ld_args = [
+ ]
+ winemetal_unix_link_depends = []
+ 
+-shared_library('winemetal', winemetal_unix_src,
++# Patch 90. The name of the converter that is linked in, for stage_store.h.
++# Asked on every build, because a library can change without a newer date.
++converter_id = custom_target('converter_id',
++  output              : 'converter_id.h',
++  command             : [
++    import('python').find_installation(), '-I', files('converter_id.py'),
++    '--bridge', meson.current_source_dir(), '--output', '@OUTPUT@',
++    '--converter', airconv_lib_darwin, dxbc_parser_native_lib,
++    '--link', llvm_ld_flags_darwin, llvm_deps
++  ],
++  build_always_stale  : true,
++)
++
++shared_library('winemetal', [ winemetal_unix_src, converter_id ],
+   name_prefix         : '',
+   dependencies        : [ airconv_dep_darwin ],
+   include_directories : dxmt_include_path,

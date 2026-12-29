@@ -756,6 +756,7 @@ class Record(Case):
         self.assertEqual(self.env["CA_DISABLE_PRESENT_ON_FINISH"], "1")
         self.assertIn("CA_DISABLE_PRESENT_ON_FINISH=1", (self.p.logs / "Game.log").read_text())
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-verify")
+        self.refused("does not know DXMT_LAB_STAGE_STORE.", "record", "idle", "--option", "stage-store-lasting", "--option", "stage-store-verify")
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
                               *((name, setting) for name, setting, value in self.PLAIN), *((name, "EFFECT_TILES") for name in session.SPRITES),
@@ -772,6 +773,7 @@ class Record(Case):
         both = [x for n in sorted(session.OPTIONS) for x in ("--option", n)]
         before = snapshot(self.top)
         self.refused("stage-store-verify or stage-store-reuse, not both", "record", "idle", *both)
+        self.refused("stage-store-lasting needs stage-store-verify or stage-store-reuse beside it", "record", "idle", "--option", "stage-store-lasting")
         self.assertEqual(snapshot(self.top), before)
         self.refused("record-reads or near-zero-reads, not both", "record", "idle", "--option", "near-zero-reads", "--option", "record-reads")
         for a, b in (("effect-tiles", "effect-tiles-abba"), ("effect-tiles", "effect-tiles-dry"), ("effect-tiles-abba", "effect-tiles-dry")):
@@ -809,6 +811,7 @@ class Record(Case):
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_MB"], "1024")
+            self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_KEY"], "converter")
             self.assertIn(f" DXMT_LAB_STAGE_STORE={mode} ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertIn("Shader store: the log has no result, so assume that every shader was converted as usual.", out)
         run = Path(self.env["DXMT_LAB_PASSES"]).name[7:]
@@ -816,7 +819,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        settings = {"STAGE_STORE", "GROUP_LOG", "RECORDS", "NEAR_ZERO", "PACKED_COLOR", "EFFECT_TILES", "TILE_LAYOUTS", "SHADER_ABBA", "SHADER_ABBA_ONLY"}
+        settings = {"STAGE_STORE", "STAGE_STORE_KEY", "GROUP_LOG", "RECORDS", "NEAR_ZERO", "PACKED_COLOR", "EFFECT_TILES", "TILE_LAYOUTS", "SHADER_ABBA", "SHADER_ABBA_ONLY"}
         settings.update(setting for name, setting, value in self.PLAIN)
         settings.update(setting for setting, *names in self.TURNS)
         self.assertFalse({"DXMT_LAB_" + x for x in settings} & set(self.env))
