@@ -94,6 +94,20 @@ Shared vs_shared(uint v : SV_VertexID, uint i : SV_InstanceID) {
   return r;
 }
 float4 ps_shared(Shared v) : SV_Target { return float4(v.a.x - v.a.y * 2, v.b.z + v.b.w * 3, v.a.x * v.b.w, 1); }
+// The same where it is harder to keep the others: one is never written, two are equal, or the selection begins with one never written.
+struct Odd { float4 p : SV_Position; float4 a : A; float4 b : B; float4 c : C; };
+Odd vs_odd(uint v : SV_VertexID, uint i : SV_InstanceID) {
+  Odd r; uint n = i * 59 + v * 23;
+  float4 k = four(n), t = four(n + 4) + four(n + 8) * k.wzyx;
+  r.p = place(v, i);
+  r.a.xyz = float3(k.x + t.x, t.x * 1.7, t.x * 0.9);
+  r.b = float4(k.y + t.y, t.y * 1.7, t.y * 1.7, k.y);
+  r.c.yzw = float3(k.z + t.z, t.z * 1.7, t.z * 0.9);
+  return r;
+}
+float4 ps_unwritten(Odd v) : SV_Target { return float4(v.a.x * 2, 3 - v.a.x, 0, 1); }
+float4 ps_equal(Odd v) : SV_Target { return float4(v.b.x * 2, 3 - v.b.x, 0, 1); }
+float4 ps_first(Odd v) : SV_Target { return float4(v.c.y * 2, 3 - v.c.y, v.c.x == 1234.5 ? 1 : 0, 1); }
 [maxvertexcount(3)] void gs(triangle Wide v[3], inout TriangleStream<Wide> o) {
   for (uint k = 0; k < 3; ++k) { Wide r = v[k]; r.t[4].x += shift; o.Append(r); }
 }
@@ -119,6 +133,9 @@ static const Case cases[] = {
     {"many", "vs_many", "ps_many", 1, Clean, nullptr},
     {"many-few", "vs_many", "ps_many_few", 1, Equal, nullptr},
     {"shared", "vs_shared", "ps_shared", 1, Clean, nullptr},
+    {"unwritten", "vs_odd", "ps_unwritten", 1, Clean, nullptr},
+    {"equal-numbers", "vs_odd", "ps_equal", 1, Clean, nullptr},
+    {"unwritten-first", "vs_odd", "ps_first", 1, Clean, nullptr},
     {"geometry", "vs_wide", "ps_few", 1, Clean, "gs"},
 };
 constexpr UINT Width = 640, Height = 360, Copies = 60;

@@ -81,7 +81,9 @@ A vertex shader hands numbers to the pixel shader in groups of four. Metal drops
 
 In [the fixture](RUN.md#outputs-in-selections), every pixel stays the same. The gain depends on how many numbers a shader leaves unread. The effect in a real fight has not been measured.
 
-Shaders allow fast math, and Metal may round a vertex output differently once its neighbors are gone. So the vertex shader keeps every unread number in use, through a condition that never comes true. Metal still computes such a number, but it no longer hands it over. **This is tested, not guaranteed.** Compare the vertex shaders of a game bit by bit before you rely on the option. A number that the vertex shader never writes is undefined in both forms, so it can differ.
+Shaders allow fast math, and Metal may round a vertex output differently once its neighbors are gone. So the vertex shader keeps every unread number in use, through a condition that never comes true. Metal still computes such a number, but it no longer hands it over. **This is tested, not guaranteed.** Compare the vertex shaders of a game bit by bit before you rely on the option.
+
+**One case can change a pixel.** A pixel shader can read a number that its vertex shader never writes. D3D12 leaves that number undefined, with or without the option, and the two forms can give different values for it. Other numbers of the same group stay the same.
 
 ## Compressed HDR targets
 

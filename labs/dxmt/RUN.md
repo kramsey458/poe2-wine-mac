@@ -497,7 +497,7 @@ python3 -IB labs/dxmt/tests/check79_wine.py setup /path/to/new-folder --engine /
 python3 -IB labs/dxmt/tests/check79_wine.py check /path/to/new-folder --name first
 ```
 
-`check` draws triangles of every size, some of them behind the eye, into a 32-bit float target. The pixel shaders read all or a few of the numbers, by index, with slopes, and with every kind of interpolation: perspective, linear, flat, centroid, per sample and at a chosen place. They also read whole numbers and 16-bit ones. In one case Metal would round differently if the unread numbers were simply dropped. One case draws depth alone first and then only the pixels with exactly that depth. Each case runs from DXBC and from DXIL. Every bit must stay the same with the option off, on, from the shader store and off again. The stored shaders must show which pipelines used it.
+`check` draws triangles of every size, some of them behind the eye, into a 32-bit float target. The pixel shaders read all or a few of the numbers, by index, with slopes, and with every kind of interpolation: perspective, linear, flat, centroid, per sample and at a chosen place. They also read whole numbers and 16-bit ones. In four cases Metal would round differently if the unread numbers were simply dropped. In three of them they are harder to keep in use: one was never written, two are equal, or the selection begins with a number that was never written. One case draws depth alone first and then only the pixels with exactly that depth. Each case runs from DXBC and from DXIL. Every bit must stay the same with the option off, on, from the shader store and off again. The stored shaders must show which pipelines used it.
 
 ## Freeze causes
 

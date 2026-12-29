@@ -10,7 +10,9 @@
 // A pixel shader keeps the number and order of its inputs and as many steps to
 // each number, so that its arithmetic is compiled as before. In the vertex
 // shader Metal may round an output differently once its neighbors are gone. So a
-// selection still depends on them, through a condition that never comes true.
+// selection still depends on each of them, through a condition that never comes
+// true. Without a vertex number there is no such condition, and the stage stays
+// as it is. Metal then refuses its pipelines, and they are made as usual.
 // Included by dxbc_converter.cpp only.
 
 #include "llvm/ADT/STLExtras.h"
@@ -128,6 +130,37 @@ struct Stage {
   }
 };
 
+// The value of one number of a vector, if the steps that build the vector show it.
+Value *
+numberOf(Value *vector, unsigned lane) {
+  for (unsigned step = 0; step < 32; ++step) {
+    if (auto *known = dyn_cast<Constant>(vector))
+      return known->getAggregateElement(lane);
+    if (auto *insert = dyn_cast<InsertElementInst>(vector)) {
+      auto *at = dyn_cast<ConstantInt>(insert->getOperand(2));
+      if (!at)
+        return nullptr;
+      if (at->getZExtValue() == lane)
+        return insert->getOperand(1);
+      vector = insert->getOperand(0);
+    } else if (auto *shuffle = dyn_cast<ShuffleVectorInst>(vector)) {
+      const int from = shuffle->getMaskValue(lane), size = cast<FixedVectorType>(shuffle->getOperand(0)->getType())->getNumElements();
+      if (from < 0)
+        return UndefValue::get(shuffle->getType()->getElementType());
+      vector = shuffle->getOperand(from >= size);
+      lane = from % size;
+    } else if (auto *same = dyn_cast<BitCastInst>(vector)) {
+      auto *now = dyn_cast<FixedVectorType>(same->getDestTy()), *before = dyn_cast<FixedVectorType>(same->getSrcTy());
+      if (!now || !before || now->getNumElements() != before->getNumElements())
+        return nullptr;
+      vector = same->getOperand(0);
+    } else {
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
 bool
 offerSelections(Module &m) {
   Stage stage(m, "air.vertex");
@@ -139,21 +172,26 @@ offerSelections(Module &m) {
     return false;
 
   // The usual outputs stay where they are, the selections follow.
-  struct Item { unsigned field, mask; };
-  SmallVector<Item, 256> items;
+  SmallVector<unsigned, 32> split;
   SmallVector<Type *, 256> types(type->element_begin(), type->element_end());
   SmallVector<Metadata *, 256> records(stage.outputs->op_begin(), stage.outputs->op_end());
   for (unsigned i = 0; i < type->getNumElements(); ++i) {
     auto *record = dyn_cast<MDNode>(stage.outputs->getOperand(i));
     if (!isWhole(record, "air.vertex_output", type->getElementType(i)))
       continue;
+    split.push_back(i);
     for (unsigned mask = 1; mask < kWhole; ++mask) {
-      items.push_back({i, mask});
       types.push_back(narrowType(type->getElementType(i), mask));
       records.push_back(narrowRecord(record, mask));
     }
   }
-  if (items.empty())
+  int vertex = -1;
+  for (auto &item : stage.inputs->operands()) {
+    auto *record = dyn_cast<MDNode>(item);
+    if (record && record->getNumOperands() > 1 && text(record->getOperand(1)) == "air.vertex_id")
+      vertex = mdconst::extract<ConstantInt>(record->getOperand(0))->getZExtValue();
+  }
+  if (split.empty() || vertex < 0)
     return false;
 
   auto *result = StructType::get(c, types, type->isPacked());
@@ -162,12 +200,6 @@ offerSelections(Module &m) {
   for (unsigned i = 0; i < old->arg_size(); ++i) {
     made->getArg(i)->takeName(old->getArg(i));
     old->getArg(i)->replaceAllUsesWith(made->getArg(i));
-  }
-  Argument *vertex = nullptr;
-  for (auto &item : stage.inputs->operands()) {
-    auto *record = dyn_cast<MDNode>(item);
-    if (record && record->getNumOperands() > 1 && text(record->getOperand(1)) == "air.vertex_id")
-      vertex = made->getArg(mdconst::extract<ConstantInt>(record->getOperand(0))->getZExtValue());
   }
   SmallVector<ReturnInst *, 2> returns;
   for (auto &block : *made)
@@ -183,27 +215,40 @@ offerSelections(Module &m) {
       fields.push_back(field ? field : b.CreateExtractValue(whole, {i}));
       value = b.CreateInsertValue(value, fields.back(), {i});
     }
-    // All bits set for a vertex number that no draw reaches. Metal cannot know that.
-    auto *never = vertex ? b.CreateSExt(b.CreateICmpEQ(vertex, b.getInt32(0x80000000u)), b.getInt32Ty()) : nullptr;
-    for (unsigned i = 0; i < items.size(); ++i) {
-      SmallVector<int, 4> lanes;
-      for (int lane = 0; lane < 4; ++lane)
-        if (items[i].mask >> lane & 1)
-          lanes.push_back(lane);
-      auto *field = fields[items[i].field];
-      if (never) {
-        Value *rest = nullptr;
-        for (int lane = 0; lane < 4; ++lane)
-          if (!(items[i].mask >> lane & 1)) {
-            auto *bits = b.CreateBitCast(b.CreateExtractElement(field, b.getInt32(lane)), b.getInt32Ty());
-            rest = rest ? b.CreateXor(rest, bits) : bits;
-          }
-        auto *first = b.CreateExtractElement(field, b.getInt32(lanes[0]));
-        auto *kept = b.CreateXor(b.CreateBitCast(first, b.getInt32Ty()), b.CreateAnd(rest, never));
-        field = b.CreateInsertElement(field, b.CreateBitCast(kept, first->getType()), b.getInt32(lanes[0]));
+    // True for a vertex number that no draw reaches. Metal cannot know that.
+    auto *never = b.CreateICmpEQ(made->getArg(vertex), b.getInt32(0x80000000u));
+    unsigned at = type->getNumElements();
+    for (unsigned i : split) {
+      Value *bits[4], *held[4];
+      unsigned rank[4];
+      for (unsigned lane = 0; lane < 4; ++lane) {
+        auto *known = numberOf(fields[i], lane);
+        bits[lane] = b.CreateBitCast(b.CreateExtractElement(fields[i], b.getInt32(lane)), b.getInt32Ty());
+        // A constant or a number that was never written needs no use. The latter would also take the others along.
+        rank[lane] = known && isa<UndefValue>(known) ? 0 : known && isa<Constant>(known) ? 1 : 2;
+        held[lane] = rank[lane] == 2 ? b.CreateSelect(never, bits[lane], b.getInt32(0)) : nullptr;
       }
-      auto *part = lanes.size() == 1 ? b.CreateExtractElement(field, b.getInt32(lanes[0])) : b.CreateShuffleVector(field, lanes);
-      value = b.CreateInsertValue(value, part, {type->getNumElements() + i});
+      for (unsigned mask = 1; mask < kWhole; ++mask) {
+        SmallVector<int, 4> lanes;
+        Value *rest = nullptr;
+        int tied = -1;
+        for (int lane = 0; lane < 4; ++lane) {
+          if (mask >> lane & 1) {
+            lanes.push_back(lane);
+            if (tied < 0 || rank[lane] > rank[tied])
+              tied = lane;
+          } else if (held[lane]) {
+            rest = rest ? b.CreateOr(rest, held[lane]) : held[lane]; // Two equal numbers would cancel each other in an exclusive or.
+          }
+        }
+        auto *field = fields[i];
+        if (rest) {
+          auto *kept = b.CreateXor(rank[tied] ? bits[tied] : b.getInt32(0), rest);
+          field = b.CreateInsertElement(field, b.CreateBitCast(kept, cast<VectorType>(field->getType())->getElementType()), b.getInt32(tied));
+        }
+        auto *part = lanes.size() == 1 ? b.CreateExtractElement(field, b.getInt32(lanes[0])) : b.CreateShuffleVector(field, lanes);
+        value = b.CreateInsertValue(value, part, {at++});
+      }
     }
     b.CreateRet(value);
     ret->eraseFromParent();
