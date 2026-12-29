@@ -422,6 +422,24 @@ server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
 
+### Clears that nothing draws into
+
+```sh
+python3 -IB labs/dxmt/tests/check92_wine.py check lab-even
+python3 -IB labs/dxmt/tests/check92_wine.py window lab-even
+```
+
+These test [patch 92](README.md#clears-that-nothing-draws-into) in the folder that `check81_wine.py setup` made, with a build that has the patch. The frames are those of patch 81, and seven modes clear another target in the middle without drawing into it. A later pass reads its color. `check` runs offscreen with every value of the option. It compares all pixels with a CPU reference and requires the exact number of clears that got the triangle and of passes that even starts held behind them. Targets on a heap, with unordered access or with several samples and clears in a color with a -0 or a negative NaN must stay as they are, and so must every clear without even starts or without compressed targets. Two runs repeat this with Metal's own validation, which ends the program at the first call that breaks a rule. `window` presents each frame in a window that is never shown. Its recording must show that the clear waits for all earlier pixels in every frame without the triangle and in none with it, and that the turns of `abba` follow the order that `shader_abba.py` expects. A last run adds many light vertices behind the clear. With the triangle, its frames must be shorter by at least half the time of those vertices.
+
+`tests/lone-clear.m` shows the stop and what ends it, without DXMT, Wine or a window:
+
+```sh
+clang -O2 -fobjc-arc -framework Metal -framework Foundation labs/dxmt/tests/lone-clear.m -o lone-clear
+./lone-clear
+```
+
+It clears a target between two passes with many vertices. The kinds of clear take turns from frame to frame. For each one, it prints how long before or after the end of all earlier pixels the clear and the next heavy pass start their vertices, and the GPU time. All images must be the same byte for byte.
+
 ### Commits near the end of a frame
 
 ```sh

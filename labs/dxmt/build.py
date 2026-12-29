@@ -67,6 +67,7 @@ SOURCE_PATCHES = (
     "85-steady-headroom",
     "90-lasting-store",
     "91-commit-window",
+    "92-drawn-clears",
 )
 
 

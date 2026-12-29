@@ -290,7 +290,7 @@ class Recipe(unittest.TestCase):
 
                           "79-narrow-outputs.patch", "narrow_varyings.hpp", "84-quad-reuse.patch", "quad_corners.hpp",
                           "78-depth-first.patch", "depth_first.hpp", "82-shader-abba.patch",
-                          "83-depth-count.patch", "count_pixels.hpp", "91-commit-window.patch", "commit_window.hpp"} <= names)
+                          "83-depth-count.patch", "count_pixels.hpp", "91-commit-window.patch", "commit_window.hpp", "92-drawn-clears.patch"} <= names)
 
 
 class Lifecycle(unittest.TestCase):
