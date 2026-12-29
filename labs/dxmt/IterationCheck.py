@@ -72,6 +72,7 @@ class Iteration(unittest.TestCase):
         put(script.parent / "depth_first.hpp")
         put(script.parent / "count_pixels.hpp")
         put(script.parent / "quad_corners.hpp")
+        put(script.parent / "commit_window.hpp")
         self.applied = 0
         driver.copy_pinned = self.copy_pinned
         driver.apply_series = self.apply_series

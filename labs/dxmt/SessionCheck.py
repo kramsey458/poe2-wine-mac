@@ -741,6 +741,7 @@ class Record(Case):
         ("narrow-outputs", "NARROW_OUTPUTS", "1"),
         ("depth-first", "DEPTH_FIRST", "1"),
         ("steady-headroom", "STEADY_HEADROOM", "1"),
+        ("commit-hold", "COMMIT_WINDOW", "hold"),
     )
     # What the sets for heavy fights turn on.
     FIGHTS = {"fights2": ("NEAR_ZERO", "PACKED_COLOR", "ZERO_ALPHA", "EARLY_DISCARD", "VERTEX_WAITS"),
@@ -764,7 +765,7 @@ class Record(Case):
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
                               *((name, setting) for name, setting, value in self.PLAIN), *((name, "EFFECT_TILES") for name in session.SPRITES),
-                              *((name, setting) for setting, *names in self.TURNS for name in names), *((name, "SHADER_ABBA") for name in session.VERSIONS[:3]), (session.VERSIONS[3], "DEPTH_FIRST")):
+                              *((name, setting) for setting, *names in self.TURNS for name in names), *((name, "SHADER_ABBA") for name in session.VERSIONS[:3]), (session.VERSIONS[3], "DEPTH_FIRST"), ("commit-aim", "COMMIT_WINDOW")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -789,6 +790,9 @@ class Record(Case):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
         for a, b in itertools.combinations(session.EVEN, 2):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
+        self.refused("commit-hold or commit-aim, not both", "record", "idle", "--option", "commit-aim", "--option", "commit-hold")
+        self.run_tool("record", "none", "--option", "commit-aim")
+        self.assertEqual(self.env["DXMT_LAB_COMMIT_WINDOW"], "aim")
         for name, value in zip(session.EVEN[2:], ("full", "tail")):
             self.run_tool("record", "none", "--option", name)
             self.assertEqual(self.env["DXMT_LAB_EVEN_STARTS"], value)
@@ -801,7 +805,7 @@ class Record(Case):
             left_out = {"stage-store-" + other, reads, *session.SPRITES, *session.VERSIONS} - {tiles, taking}
             left_out.update(pair[setting != taking] for setting, *pair in self.TURNS)
             left_out.update([*self.FIGHTS, "packed-color"] if tiles else [])
-            left_out.update(["even-starts-full", "even-starts-tail"])  # Other values of the same setting.
+            left_out.update(["even-starts-full", "even-starts-tail", "commit-aim"])  # Other values of the same setting.
             left_out.update(["lead-abba"] if taking in ("FRESH_PACING", "EVEN_STARTS") else [])
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "EFFECT_TILES", "TILE_LAYOUTS")],
@@ -1145,6 +1149,29 @@ class Record(Case):
         self.assertEqual(said("Passes-f-1.bin"), ["Depth first: at least 5 pipelines, 1 of them refused by Metal and made as usual. At least 64 passes, 60 of them read the depth buffer."])
         self.assertEqual(said("Passes-f-2.bin"), ["Depth first: at least 1 pipelines, 0 of them refused by Metal and made as usual. No pass drew with one."])
         self.assertIn("patch 78", said("Passes-f-3.bin")[0])
+        self.assertEqual(said("Passes-f-4.bin"), [])
+
+    def test_held_commits_are_reported(self):
+        log = self.p.logs / "Game.log"
+        line = "info:  LABCOMMIT {} presents {} frames {} unfit {} done {} early {} slipped {} held {} us {} longest {} over {} over500 {} aimed {} missed {}"
+        log.write_text("\nLABRUN Passes-f-1.bin DXMT_LAB_COMMIT_WINDOW=hold x=1\n" + line.format("hold", 1200, 1100, 9, 60, 1029, 1, 2, 700, 380, 0, 0, 0, 0) + "\r\n"
+                       + line.format("hold", 2400, 2300, 9, 99, 2187, 3, 5, 1900, 700, 1, 2, 0, 0) + "\nx " + line.format("hold", 9999, 9999, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0)
+                       + "\n\nLABRUN Passes-f-2.bin DXMT_LAB_COMMIT_WINDOW=aim x=1\n" + "\n".join(
+                           line.format(*x) for x in (("aim usual", 1200, 1190, 9, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0), ("aim bare", 1400, 200, 0, 2, 0, 0, 0, 0, 0, 0, 0, 198, 0),
+                                                     ("aim usual", 2600, 1200, 0, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0), ("aim held", 2800, 200, 1, 4, 1, 0, 190, 40000, 700, 1, 3, 195, 1),
+                                                     ("aim held", 4200, 200, 0, 0, 0, 0, 200, 41000, 610, 0, 2, 200, 0)))
+                       + "\n\nLABRUN Passes-f-3.bin DXMT_LAB_COMMIT_WINDOW=hold x=1\n\nLABRUN Passes-f-4.bin x=1\n" + line.format("hold", 1200, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0) + "\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Commit window")]
+        self.assertEqual(said("Passes-f-1.bin"), ["Commit window, hold: held 5 of 2300 frames for 1900 us in all and 700 us at most, 2 for over 500 us and 1 until the limit. "
+                                                  "Nothing was left in front in 99, the frame in front was still busy in 2187 (almost done in 3) and unfit in 9."])
+        self.assertEqual(said("Passes-f-2.bin"), [
+            "Commit window, aim usual: held 0 of 2390 frames for 0 us in all and 0 us at most, 0 for over 500 us and 0 until the limit. Nothing was left in front in 110, "
+            "the frame in front was still busy in 0 (almost done in 0) and unfit in 9. The test chose the moment of 0 and missed it 0 times.",
+            "Commit window, aim bare: held 0 of 200 frames for 0 us in all and 0 us at most, 0 for over 500 us and 0 until the limit. Nothing was left in front in 2, "
+            "the frame in front was still busy in 0 (almost done in 0) and unfit in 0. The test chose the moment of 198 and missed it 0 times.",
+            "Commit window, aim held: held 390 of 400 frames for 81000 us in all and 700 us at most, 5 for over 500 us and 1 until the limit. Nothing was left in front in 4, "
+            "the frame in front was still busy in 1 (almost done in 0) and unfit in 1. The test chose the moment of 395 and missed it 1 times."])
+        self.assertIn("patch 91", said("Passes-f-3.bin")[0])
         self.assertEqual(said("Passes-f-4.bin"), [])
 
     def test_counted_pixels_are_reported(self):

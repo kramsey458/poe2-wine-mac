@@ -66,6 +66,7 @@ SOURCE_PATCHES = (
     "83-depth-count",
     "85-steady-headroom",
     "90-lasting-store",
+    "91-commit-window",
 )
 
 
@@ -165,7 +166,8 @@ def apply_series(source, *, from_source):
                              ("stage_store.h", "src/winemetal/unix"), ("converter_id.py", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms"),
                              ("depth_first.hpp", "src/airconv/transforms"),
                              ("count_pixels.hpp", "src/airconv/transforms"),
-                             ("quad_corners.hpp", "src/airconv/transforms")):
+                             ("quad_corners.hpp", "src/airconv/transforms"),
+                             ("commit_window.hpp", "src/d3d12")):
             header = PATCH_DIR.parent / name
             regular(header)
             with (source / folder / name).open("xb") as dst:

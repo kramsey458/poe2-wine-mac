@@ -422,6 +422,17 @@ server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
 
+### Commits near the end of a frame
+
+```sh
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined labs/dxmt/tests/commit_window.cpp -o commit-window && ./commit-window
+python3 -IB labs/dxmt/tests/check91_wine.py lab-even
+```
+
+These test [patch 91](README.md#a-moment-to-avoid). The first one runs its rule against a simulated clock, without Wine or a GPU. It checks where the rule holds a commit and where it must not, and that the clock ends every hold.
+
+The second one uses the folder that `check81_wine.py setup` made, with a build that has patch 91. Its frames begin at uneven times, so that some reach the GPU just before the frame in front is done. It runs without the option, with `hold`, with `aim`, and with a program that signals only behind its present, where nothing may be held. It also compares off and `hold` beside patches 80 and 81, and with a copy in front of each frame's passes, sometimes a long one. Each run must give the exact last image, and the log must count every frame. With the rule of `hold`, no recorded commit may come beside the last small job in front of it. Beside patch 80, that patch must also keep over 600 frames waiting. The program then prints when the commits came. In the small window, the time between the end of the passes and the end of the frame is shorter than in the game. `--grid --spread 7000` makes it about as long, and more commits then come close to the end. **It cannot show that the pauses are gone:** no test program has made one at that moment. Only recordings of the game can.
+
 ### Steady brightness
 
 ```sh
