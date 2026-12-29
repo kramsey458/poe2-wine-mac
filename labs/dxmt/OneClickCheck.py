@@ -220,7 +220,7 @@ class First(Case):
 
     def test_too_little_space(self):
         self.setup()
-        with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=5 << 30)), self.assertRaisesRegex(Stop, "5 GB free.*12 GB"):
+        with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=5 << 30)), self.assertRaisesRegex(Stop, "5 GB free.*8 GB"):
             self.s.room("builds")
 
     def test_two_windows(self):
