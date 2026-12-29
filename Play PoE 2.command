@@ -112,7 +112,9 @@ if (( ! $#saved )); then
       say $'\n'"The makers of the game, Grinding Gear Games, have rules. Their page opens in your browser now."
       open $terms
       print -rn -- "Press A if you agree. Press any other key to stop: "
-      read -k 1 -u 0 key || key=
+      from=(-u 0)
+      if [[ -t 0 ]]; then from=(); fi  # With -u, a real terminal hands over the key only after Return.
+      read -k 1 $from key || key=
       say ""
       [[ $key == [aA] ]] || stop "Nothing was installed." "If you change your mind, open Play PoE 2 again."
       print -r -- "$(date) $terms" > $lab/terms-accepted

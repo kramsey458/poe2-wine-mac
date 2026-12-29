@@ -5,11 +5,15 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -699,6 +703,25 @@ class FirstMinute(unittest.TestCase):
             self.assertIn("Nothing was installed", self.play(keys, good=False))
             self.assertFalse((self.home / "urls").exists() or (self.home / "asked").exists() or (self.home / "rosetta").exists() or (self.lab / "terms-accepted").exists())
         self.play("A")
+
+    def test_one_key_is_enough_in_a_real_terminal(self):
+        for key, code in ((b"n", 1), (b"a", 0)):
+            child, line = pty.fork()
+            if not child:
+                os.execve("/bin/zsh", ["zsh", "-f", str(self.project / "Play PoE 2.command")], dict(HOME=str(self.home), TERM="xterm"))
+            out, end = b"", time.monotonic() + 10
+            while time.monotonic() < end and select.select([line], [], [], 10)[0]:
+                new = os.read(line, 4096)
+                if not new:  # It ended.
+                    break
+                out += new
+                if key and out.endswith(b"to stop: "):
+                    os.write(line, key)
+                    key = None
+            else:
+                os.kill(child, signal.SIGKILL)
+            os.close(line)
+            self.assertEqual((os.waitpid(child, 0)[1] >> 8, b"RUN" in out), (code, not code), out)
 
     def test_an_installed_game_needs_no_terms_no_installer_and_less_space(self):
         (self.home / "tools").touch()
