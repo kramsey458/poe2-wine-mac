@@ -250,10 +250,10 @@ def discard(work):
     shutil.rmtree(work)
 
 
-def sweep(folder):
+def sweep(folder, keep=None):
     """What interrupted builds left behind. The caller holds the menu lock, so none of them is running."""
     for work in [*folder.glob("refresh-*"), *(t for t in folder.glob("trial-*") if not os.path.lexists(t / "session"))]:
-        if work.is_dir() and not work.is_symlink():
+        if work != keep and work.is_dir() and not work.is_symlink():
             discard(work)
 
 
@@ -342,17 +342,15 @@ def unfinished(folder, engine):
         (folder / UNFINISHED).unlink()
         return None
     if os.path.lexists(trial / "session"):  # Never selected, so never started. The import begins again.
-        kept = trial.with_name("refresh-" + trial.name)
-        kept.mkdir(mode=0o700)
-        os.rename(trial / "session", kept / "session")
-        discard(kept)
+        # Out of the trial first, so that a cut in the middle of removing it leaves nothing that looks like a profile.
+        os.rename(trial / "session", Path(tempfile.mkdtemp(prefix="refresh-", dir=folder)) / "session")
     return item
 
 
 def make(folder, args):
     check_client(folder, args)
     item = unfinished(folder, args.engine)
-    sweep(folder) if not item else None
+    sweep(folder, item and Path(item["profile"]).parent)
     if item:
         print("Continuing with the driver that is already built and tested.", flush=True)
     else:
@@ -429,11 +427,12 @@ def perform(folder, args):
             target = make(folder, args)
         verify_or_play(target)
         need(key() == recipe, "The checkout changed during setup. Review it before retrying.")
+        # First of all, so that no saved profile can ever be taken for an unfinished one. Losing this costs one build.
+        (folder / UNFINISHED).unlink(missing_ok=True)
+        durable(folder)
         if not slots or slots[0] != target:
             save(path, [target] + [item for item in slots if item["profile"] != target["profile"]][:1])
         (folder / CURRENT).unlink(missing_ok=True)
-        if args.action == "build":
-            (folder / UNFINISHED).unlink(missing_ok=True)
         durable(folder)
         print("Verified. Start will use", target["profile"])
 

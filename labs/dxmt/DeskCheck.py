@@ -428,6 +428,33 @@ class Desk(unittest.TestCase):
             self.build()
         self.assertTrue(self.one.is_dir())
 
+    def test_choosing_a_profile_forgets_the_unfinished_one(self):
+        for played in (True, False):
+            profile = self.cut()
+            self.use(profile if played else self.one, B)
+            self.assertFalse((self.folder / desk.UNFINISHED).exists())
+            for other in (self.one, self.two):
+                self.use(other, A)
+            self.build()
+            self.assertTrue(profile.is_dir())
+
+    def test_a_cut_while_removing_a_half_import_is_no_dead_end(self):
+        profile = self.cut()
+        (profile / "half").touch()
+        data = dict(sha256="same", wine="wine")
+        ready = (patch.object(self.play, "verify_stamp", return_value=data), patch.object(self.play, "digests", return_value="same"),
+                 patch.object(self.play, "clean_engine", return_value="wine"))
+        for tool, name in ((desk.os, "rename"), (desk.shutil, "rmtree")) * 2:
+            profile.mkdir(exist_ok=True)
+            with ready[0], ready[1], ready[2], patch.object(tool, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.build()
+            self.assertTrue((self.folder / desk.UNFINISHED).exists())
+        with ready[0], ready[1], ready[2]:
+            self.build()
+        self.pop.assert_not_called()
+        self.assertEqual(desk.read(self.path)[0]["profile"], str(profile))
+        self.assertFalse(list(self.folder.glob("refresh-*")))
+
     def test_sweep_removes_only_leftovers(self):
         self.folder.mkdir(mode=0o700)
         for name in ("refresh-1/driver-build", "trial-1/driver-build", "trial-2/session", "logs", "launchers/refresh-3"):
