@@ -479,7 +479,7 @@ macOS keeps some brightness above white in reserve for HDR, its headroom. On the
 - It adds no pipelines, passes or shaders, and no frame waits for longer.
 - Changes from the brightness keys, the light sensor or real HDR content remain.
 
-Real play has not been measured.
+In the game, short launches standing still had no change with the option, and neither had one session of play. That session had no comparison without it.
 
 **In a test window** that fills the screen and draws a frame about every 9.5 ms, each of two runs without the option had three changes, at 15, 21 and 41 seconds. In the 3.4 seconds around each, 24% of the pictures took more than 6 ms from the end of the GPU's work to the screen. The two runs with the option had no change and 0.1% such pictures in the same seconds.
 

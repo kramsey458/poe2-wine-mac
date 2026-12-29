@@ -1,4 +1,4 @@
-// pb2 SECONDS PERIOD_MS [NAME]: the GPU driver's own counters for the memory between vertex and pixel stage, and beside them the footprint and the
+// geometry_memory SECONDS PERIOD_MS [NAME]: the GPU driver's own counters for the memory between vertex and pixel stage, and beside them the footprint and the
 // GPU memory in use. Reads only, no root, touches no other process. NAME: part of the name or path of the process whose footprint is read (default: wine or PathOfExile; the largest, looked for again every 5 s until it has 2 GB).
 // A line for every change of the parameter buffer by 0.4 MB, of the footprint by 25 MB or of all GPU memory by 40 MB against the line before, and one line a second.
 #include <CoreFoundation/CoreFoundation.h>

@@ -51,7 +51,9 @@ python3 -IB labs/dxmt/motion.py ~/PoE2Session/Logs/Passes-new-….bin --before ~
 python3 -IB labs/dxmt/motion.py ~/PoE2Session/Logs/Passes-both-….bin --turns
 ```
 
-**`--turns` is the better test.** It needs one launch with an option that switches off and on in blocks of 240 frames, such as `lead-abba`. Both sides then show the same scene. It does not fit `effect-tiles-abba`, which switches every 12 frames.
+**`--turns` is the better test.** It needs one launch with an option that switches off and on in blocks of 240 frames, such as `lead-abba`. Both sides then show the same scene. It does not fit `effect-tiles-abba`, `quad-reuse-abba` or `shader-abba`, which switch every 11 or 12 frames.
+
+**Run `abba.py` on the same recording first.** If it says `count shifted by`, do not use `--turns`. It does not correct such a shift and could then report the opposite of the truth.
 
 `--before` compares two launches. Record both with `--option pixels --option stalls` and play the same route. For one fight, name it on both sides: `--range "boss=21:05:00-21:06:25" --before-range "boss=20:41:10-20:42:30"`.
 
@@ -68,6 +70,7 @@ python3 -IB labs/dxmt/motion.py ~/PoE2Session/Logs/Passes-both-….bin --turns
 - **Heavy play is told by its effects:** at least 2 % of their pixels change in 0.1 s. A limit in GPU time would move the easier fights out of the group as soon as a build gets faster. Without `pixels` only the GPU time is left, and the report says so.
 - **Why the age does not start at the present call:** a setting can let the game wait inside that call. Counted from there, the wait would hide its own gain. The time between the call's return and the first GPU command comes from the file of `stalls`, for frames after a call over 5 ms.
 - **luck** is the share of random swaps between both sides that set them as far apart. A word needs 0.01 or less, shared by the rows behind it. When we compared recordings with themselves, 3 of 560 words claimed a change.
+- **A low number of freezes is no proof that there were few.** The comparison works in blocks of 5 seconds and misses freezes that cross a border, most often long ones. `freezes.py` lists every gap.
 - **No clear difference is not the same as no difference.** With `--turns`, one to two minutes of one kind of play showed a change of 5 ms in the age most of the time. 2 ms often stayed hidden.
 - **CAREFUL** means that the amount of work differs by over a quarter. Then a part of every change can come from the scene. If nothing is said, the scenes can still differ. Two launches of the same build show how much.
 
@@ -89,6 +92,8 @@ It asks the router about five times a second and counts the packets of this Mac 
 If you change the Wi-Fi or plug in a cable while it runs, the log keeps asking the old router. Start a new recording then.
 
 It cannot see everything. If only the game's own server stops, the router and the internet still answer in time. At most, the line **Packets** shows it.
+
+If you give `--internet` a name, your DNS server sees that name. With a VPN, the first router can be the one of the VPN and not yours at home.
 
 ### How strong a beat is
 
