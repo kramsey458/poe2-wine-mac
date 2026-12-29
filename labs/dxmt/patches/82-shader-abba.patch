@@ -1,0 +1,397 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -407,6 +407,59 @@ struct DepthFirst {
+   }
+ };
+ 
++// Compares one shader patch with itself switched off inside one launch. Each
++// pipeline that the patch changes gets two versions, the first without it and
++// the second with it. The queue picks one for a whole frame when lists arrive,
++// so a list may be recorded early or run again. In every 44 presents 11 are
++// without, 22 with and 11 without the patch, because 12 comes too close to the
++// game's own rhythm of 16 frames. DepthFirst is on already and has
++// a second form of its pipelines anyway, so there the list offers the usual one
++// beside it wherever it would draw with the second form.
++struct ShaderAbba {
++  enum Patch { None, ZeroAlpha, EarlyDiscard, NarrowOutputs, DepthFirst };
++  static Patch patch() {
++    static const Patch chosen = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_SHADER_ABBA");
++      return v == "zero-alpha" ? ZeroAlpha : v == "early-discard" ? EarlyDiscard :
++             v == "narrow-outputs" ? NarrowOutputs : v == "depth-first" ? DepthFirst : None;
++    }();
++    return chosen;
++  }
++  static inline std::atomic<uint64_t> presents{0};
++  static bool second() { return (presents.load(std::memory_order_relaxed) / 11 + 1) & 2; }
++
++  // Pixel shaders by the first 8 digits of their SHA-1, as in recordings and
++  // separated by commas. Without a list every pipeline takes part.
++  static const std::string &list() {
++    static const std::string only = env::getEnvVar("DXMT_LAB_SHADER_ABBA_ONLY");
++    return only;
++  }
++  static bool lists(std::string_view shader) {
++    for (std::string_view rest = list(); !rest.empty();) {
++      const auto end = rest.find(',');
++      if (rest.substr(0, end) == shader) return true;
++      rest = end == rest.npos ? std::string_view{} : rest.substr(end + 1);
++    }
++    return false;
++  }
++
++  // made: with two versions. same: the patch changes nothing there. refused:
++  // only the first version works. The time is what the second ones cost.
++  static void count(bool made, bool same, uint64_t us) {
++    static std::atomic<uint32_t> all{0}, twice{0}, equal{0};
++    static std::atomic<uint64_t> total{0}, longest{0};
++    twice += made;
++    equal += same;
++    total += us;
++    for (auto old = longest.load(); old < us && !longest.compare_exchange_weak(old, us);) {}
++    const uint32_t n = ++all;
++    if (n % 64 == 0 || !(n & (n - 1)) || !(made || same))
++      Logger::info(str::format("LABVERSIONS pipelines=", n, " made=", twice.load(), " same=", equal.load(),
++                               " refused=", n - std::min(n, twice.load() + equal.load()), " ms=", total.load() / 1000,
++                               " longest_us=", longest.load()));
++  }
++};
++
+ // The memory that the attachments of one pass can write.
+ struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -783,9 +783,23 @@ public:
+       static_cast<RenderEncoderData *>(allocator_->encoder_current)->depth_first = true;
+ 
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+-      auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+-      cmd_setpso.type = WMTRenderCommandSetPSO;
+-      cmd_setpso.pso = front ? WMT::RenderPipelineState(pso_graphics_->front) : pso_graphics_->GetRenderPipelineVariant(topology_);
++      WMT::RenderPipelineState first = pso_graphics_->GetRenderPipelineVariant(topology_), second{};
++      if (front && ShaderAbba::patch() == ShaderAbba::DepthFirst)
++        second = pso_graphics_->front;
++      else if (front)
++        first = pso_graphics_->front;
++      if (ShaderAbba::patch() && !second)
++        second = pso_graphics_->GetSecondVersion(front);
++      if (second) {
++        auto &cmd_setpair = allocator_->EncodeRenderCommand<wmtcmd_render_setpso_pair>();
++        cmd_setpair.type = WMTRenderCommandSetPSOPair;
++        cmd_setpair.pso[0] = first;
++        cmd_setpair.pso[1] = second;
++      } else {
++        auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
++        cmd_setpso.type = WMTRenderCommandSetPSO;
++        cmd_setpso.pso = first;
++      }
+ 
+       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+@@ -2151,9 +2165,10 @@ public:
+     case D3D12_QUERY_TYPE_OCCLUSION:
+     case D3D12_QUERY_TYPE_BINARY_OCCLUSION: {
+       static const bool told = [] {
+-        const bool zero_alpha = env::getEnvVar("DXMT_LAB_ZERO_ALPHA") == "1";
++        const bool zero_alpha = env::getEnvVar("DXMT_LAB_ZERO_ALPHA") == "1" ||
++                                ShaderAbba::patch() == ShaderAbba::ZeroAlpha;
+         if (zero_alpha)
+-          WARN("Occlusion queries miss pixels that DXMT_LAB_ZERO_ALPHA discards");
++          WARN("Occlusion queries miss pixels that DXMT_LAB_ZERO_ALPHA or its comparison discards");
+         return zero_alpha;
+       }();
+       (void)told;
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -872,6 +872,7 @@ public:
+     // One present in the middle of 240 explains its vertex stages.
+     static const bool lead_log = env::getEnvVar("DXMT_LAB_LEAD_LOG") == "1";
+     const bool explain = narrow && lead_log && presents_ % 240 == 120;
++    const bool versions = ShaderAbba::patch(), second = versions && ShaderAbba::second();
+     // This pass can only write textures. It has waited for fence_ already.
+     auto advance = [&](bool first) {
+       if (first) {
+@@ -1173,6 +1174,7 @@ public:
+           for (auto *stream = first;;) {
+             if (narrow && keep) stream->recordOutputs(last_writes_, step_);
+             else if (track && keep) stream->recordOutputs(written);
++            if (versions) stream->cmd_head.reserved[0] = second;
+             encoder.encodeCommands(&stream->cmd_head);
+             if (list_index == i && stream == data) break;
+             auto *following = stream->next;
+@@ -1372,6 +1374,7 @@ public:
+     trailed_ = 0;
+     holding_ = false;
+     made_depth_ = {};
++    if (ShaderAbba::patch()) ShaderAbba::presents.fetch_add(1, std::memory_order_relaxed);
+     if (PackedColor::counted() && ++color_cost_.frames == 60) ReportColor();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -242,6 +242,9 @@ public:
+   virtual WMT::RenderPipelineState
+   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) = 0;
+ 
++  // The pipeline with the patch that ShaderAbba compares, or null. With front, its second form.
++  virtual WMT::RenderPipelineState GetSecondVersion(bool front) { return {}; }
++
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+ };
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -389,6 +389,72 @@ protected:
+       Logger::info(str::format("LABOUTPUTS ", n, " ", bad));
+   }
+ 
++  // Only while ShaderAbba compares a patch, and only where that can matter.
++  struct Versions {
++    WMT::Reference<WMT::RenderPipelineState> second, second_front;
++    const Versions *first = nullptr; // set in the second version while it is made
++    size_t code[2] = {};             // hashes of the vertex and pixel stage, 0 if not known
++    bool narrow = false;
++    static size_t hash(const void *data, size_t size) {
++      return std::max<size_t>(1, std::hash<std::string_view>{}({static_cast<const char *>(data), size}));
++    }
++    // Only one of the patches changes vertex code.
++    bool same() const {
++      return first && code[1] && code[1] == first->code[1] &&
++             (ShaderAbba::patch() != ShaderAbba::NarrowOutputs || (code[0] && code[0] == first->code[0]));
++    }
++  };
++  std::unique_ptr<Versions> versions_;
++
++  // The compared patch is off in the first version and on in the second one.
++  // Any other patch, and any other pipeline, follows its own option.
++  bool Applies(ShaderAbba::Patch patch, bool given) const {
++    return versions_ && ShaderAbba::patch() == patch ? versions_->first != nullptr : given;
++  }
++
++  static bool WantsVersions(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
++    const auto patch = ShaderAbba::patch();
++    const auto &ps = desc.PS;
++    if (!patch || patch == ShaderAbba::DepthFirst || (patch == ShaderAbba::ZeroAlpha && !labZeroAlpha(desc)) ||
++        (patch != ShaderAbba::NarrowOutputs && !ps.pShaderBytecode))
++      return false;
++    return ShaderAbba::list().empty() ||
++           (ps.pShaderBytecode && ShaderAbba::lists(Sha1HashState::compute(ps.pShaderBytecode, ps.BytecodeLength).string().substr(0, 8)));
++  }
++
++  // Command lists read these while they record, before the version is known.
++  bool RecordsAlike(const MTLD3D12GraphicsPipelineStateImpl &other) const {
++    const auto &a = vertex_reads, &b = other.vertex_reads;
++    if (a.type != b.type || a.count != b.count)
++      return false;
++    for (unsigned i = 0; i < std::min<size_t>(a.count, std::size(a.slots)); ++i)
++      if (a.slots[i].parameter != b.slots[i].parameter || a.slots[i].qword != b.slots[i].qword || a.slots[i].offset != b.slots[i].offset)
++        return false;
++    return outputs_only == other.outputs_only && vertex_buffers == other.vertex_buffers && vertex_empty == other.vertex_empty &&
++           !front == !other.front && blends == other.blends && dsv_writes == other.dsv_writes && slot_mask == other.slot_mask &&
++           repeats_corners == other.repeats_corners;
++  }
++
++  // Made here, before the game gets the pipeline, and never at a first draw.
++  // Without a second version the first one serves in every frame.
++  void AddSecondVersion(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    using namespace std::chrono;
++    const auto start = steady_clock::now();
++    auto other = Com(new MTLD3D12GraphicsPipelineStateImpl(device_));
++    other->versions_ = std::make_unique<Versions>();
++    other->versions_->first = versions_.get();
++    const HRESULT hr = other->CreateVersion(pDesc);
++    const bool made = hr == S_OK && RecordsAlike(*other.ptr()) &&
++                      (ShaderAbba::patch() == ShaderAbba::NarrowOutputs || versions_->narrow == other->versions_->narrow);
++    if (made) {
++      versions_->second = std::move(other->pso);
++      versions_->second_front = std::move(other->front);
++    } else {
++      versions_.reset();
++    }
++    ShaderAbba::count(made, hr == S_FALSE, duration_cast<microseconds>(steady_clock::now() - start).count());
++  }
++
+ public:
+   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
+@@ -626,7 +692,17 @@ public:
+ 
+   virtual HRESULT
+   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
+-    narrow_ = NarrowOutputs();
++    if (WantsVersions(*pDesc))
++      versions_ = std::make_unique<Versions>();
++    const HRESULT hr = CreateVersion(pDesc);
++    if (versions_ && SUCCEEDED(hr))
++      AddSecondVersion(pDesc);
++    return hr;
++  }
++
++  HRESULT
++  CreateVersion(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    narrow_ = Applies(ShaderAbba::NarrowOutputs, NarrowOutputs());
+     HRESULT hr = Create(pDesc);
+     if (!narrow_)
+       return hr;
+@@ -674,6 +750,11 @@ public:
+ 
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = SM50_SHADER_FLAG(labGraphicsFlags(pDesc, metal) | (narrow_ ? SM50_SHADER_FLAG_NARROW_VARYINGS : 0));
++    // Patch 77 changes pixel shaders only, but its flag is part of every key.
++    // Both versions take the vertex stage that a launch with it has stored.
++    const bool compare_discard = versions_ && ShaderAbba::patch() == ShaderAbba::EarlyDiscard;
++    if (compare_discard)
++      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_EARLY_DISCARD);
+     common.type = SM50_SHADER_COMMON;
+     common.metal_version = SM50_SHADER_METAL_310;
+     common.next = nullptr;
+@@ -770,6 +851,8 @@ public:
+       SM50GetCompiledBitcode(vs_bitcode, &out);
+       if (!out.Data || !out.Size)
+         return E_FAIL;
++      if (versions_)
++        versions_->code[0] = Versions::hash(out.Data, out.Size);
+       auto data = WMT::MakeDispatchData(out.Data, out.Size);
+       auto lib = metal.newLibrary(data, err);
+       vs_func = lib.newFunction("vs_main");
+@@ -833,8 +916,10 @@ public:
+       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+       auto pixel_common = common;
+       static const bool zero_alpha = env::getEnvVar("DXMT_LAB_ZERO_ALPHA") == "1";
+-      if (zero_alpha && !dual_source_blending && labZeroAlpha(*pDesc))
++      if (Applies(ShaderAbba::ZeroAlpha, zero_alpha) && !dual_source_blending && labZeroAlpha(*pDesc))
+         pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | SM50_SHADER_FLAG_ZERO_ALPHA);
++      if (compare_discard && !versions_->first)
++        pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags & ~SM50_SHADER_FLAG_EARLY_DISCARD);
+       data_ps.next = &pixel_common;
+ 
+       memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+@@ -911,6 +996,8 @@ public:
+         SM50GetCompiledBitcode(ps_bitcode, &out);
+         if (!out.Data || !out.Size)
+           return E_FAIL;
++        if (versions_)
++          versions_->code[1] = Versions::hash(out.Data, out.Size);
+         auto data = WMT::MakeDispatchData(out.Data, out.Size);
+         auto lib = metal.newLibrary(data, err);
+         ps_func = lib.newFunction(ps_name.c_str());
+@@ -953,6 +1040,13 @@ public:
+       return hr;
+     vertex_reads = inputs;
+     vertex_reads.next = nullptr;
++    if (versions_) {
++      versions_->narrow = narrow_;
++      if (!pDesc->PS.pShaderBytecode)
++        versions_->code[1] = 1; // no pixel stage
++      if (versions_->same())
++        return S_FALSE; // The first version serves for both.
++    }
+ 
+     // PSO
+     {
+@@ -1049,6 +1143,13 @@ public:
+   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) {
+     return pso;
+   }
++
++  virtual WMT::RenderPipelineState
++  GetSecondVersion(bool front) {
++    if (!versions_)
++      return {};
++    return front ? versions_->second_front : versions_->second;
++  }
+ };
+ 
+ bool
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -616,7 +616,8 @@ enum { P_FRAMES = 64, P_STORES = 16, P_ROWS = 1024, P_PSOS = 4096, P_BUFFERS = 1
+        P_QUEUES = 8, P_TAGS = 1 << 16, P_LATE = 32, P_STUCK = 48, P_MARKS = 1 << 13 };
+ enum { P_RENDER, P_COMPUTE, P_BLIT };
+ enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
+-       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048 };
++       P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048,
++       P_FIRST = 4096, P_SECOND = 8192 }; // Pipelines in two versions: which of them this frame used.
+ enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16,
+        P_ROW_EARLY = 32, // The vertex stage has its own fence and can run beside earlier passes.
+        P_ROW_HELD = 64 }; // Its vertices also wait for the pixels of the pass eight places in front (even starts).
+@@ -714,6 +715,7 @@ static struct p_tag *p_tags;
+ static uint64_t p_tail, p_next, p_lost; // [tail, next) are allocated frames. The newest can still be open
+ static bool p_draining, p_halted;
+ static _Atomic(uint32_t) p_waits, p_early; // since the last present
++static _Atomic(uint32_t) p_versions;       // the same, P_FIRST and P_SECOND
+ static _Thread_local struct p_live p_now;
+ static dispatch_queue_t p_worker;
+ 
+@@ -1004,6 +1006,7 @@ static void p_present(id<MTLCommandBuffer> cmd, uint64_t ticket) {
+     p_open->head.request = now;
+     p_open->head.waits = atomic_exchange_explicit(&p_waits, 0, memory_order_relaxed);
+     p_open->head.early = atomic_exchange_explicit(&p_early, 0, memory_order_relaxed);
++    p_open->head.flags |= atomic_exchange_explicit(&p_versions, 0, memory_order_relaxed);
+     p_open->queue = p ? p->queue : p_queue_locked(queue);
+     p_open->closed = true;
+     p_open = NULL;
+@@ -1191,15 +1194,21 @@ static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsi
+   const uint64_t v = t->pso->vertices + vertices;
+   t->pso->vertices = v < UINT32_MAX ? v : UINT32_MAX;
+ }
++// Which version of a pipeline the commands behind this head use.
++static unsigned pair_version(const struct wmtcmd_base *head) {
++  return head && head->type == WMTRenderCommandNop && head->reserved[0] == 1;
++}
+ // A second walk over the same commands keeps the encoding loop untouched.
+ static void p_walk_render(obj_handle_t encoder, const struct wmtcmd_base *next) {
+   struct p_live *t = &p_now;
+   if (!p_on() || !t->row || t->encoder != encoder) return;
++  const struct wmtcmd_base *const head = next;
+ #define P_CASE(name, type) case name: { const struct type *c = (const struct type *)next;
+   for (; next; next = next->next.ptr) {
+     switch ((enum WMTRenderCommandType)next->type) {
+     default: break;
+     P_CASE(WMTRenderCommandSetPSO, wmtcmd_render_setpso) p_use(t, c->pso); break; }
++    P_CASE(WMTRenderCommandSetPSOPair, wmtcmd_render_setpso_pair) p_use(t, c->pso[pair_version(head)]); break; }
+     P_CASE(WMTRenderCommandWaitForFence, wmtcmd_render_fence_op)
+       if (c->stages == WMTRenderStageVertex) t->row->flags |= P_ROW_EARLY;
+       if (c->stages == (WMTRenderStageVertex | WMTRenderStageObject)) t->row->flags |= P_ROW_HELD; break; }
+@@ -3444,6 +3453,14 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       if (counting) p_mark(counting, encoder, body->pso);
+       break;
+     }
++    case WMTRenderCommandSetPSOPair: {
++      const unsigned version = pair_version(params->cmd_head.ptr);
++      const obj_handle_t pso = ((struct wmtcmd_render_setpso_pair *)next)->pso[version];
++      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
++      if (counting) p_mark(counting, encoder, pso);
++      atomic_fetch_or_explicit(&p_versions, version ? P_SECOND : P_FIRST, memory_order_relaxed);
++      break;
++    }
+     case WMTRenderCommandSetDSSO: {
+       struct wmtcmd_render_setdsso *body = (struct wmtcmd_render_setdsso *)next;
+       [encoder setDepthStencilState:(id<MTLDepthStencilState>)body->dsso];
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1549,6 +1549,7 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  WMTRenderCommandSetPSOPair,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1645,6 +1646,15 @@ struct wmtcmd_render_setpso {
+   obj_handle_t pso;
+ };
+ 
++// A pipeline in two versions. The nop at the head of the commands says in
++// reserved[0] which one all draws behind it use, 0 or 1.
++struct wmtcmd_render_setpso_pair {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t pso[2];
++};
++
+ enum WMTVisibilityResultMode : uint8_t {
+   WMTVisibilityResultModeDisabled = 0,
+   WMTVisibilityResultModeBoolean = 1,

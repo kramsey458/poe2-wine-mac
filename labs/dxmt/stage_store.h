@@ -46,16 +46,15 @@ enum { SS_HEX = 2 * CC_SHA256_DIGEST_LENGTH, SS_MAX_SHADER = 4 << 20, SS_MAX_COD
 
 static const char ss_magic[8] = {'D', 'X', 'S', 'T', 'A', 'G', 'E', '1'};
 struct ss_digest { unsigned char b[CC_SHA256_DIGEST_LENGTH]; };
-struct ss_reads { uint32_t count, slots[16][3]; };
+struct ss_reads { uint32_t count, slots[16][3], quads; };
 struct ss_head {
   char magic[8];
   struct ss_digest key, sum; // sum covers this header, with sum itself zero, and the data
   uint32_t kind, reserved;
   uint64_t size;
   struct ss_reads reads;
-  uint32_t pad;
 };
-_Static_assert(sizeof(struct ss_head) == 88 + 200 && sizeof(struct ss_reads) == 196, "no hidden padding");
+_Static_assert(sizeof(struct ss_head) == 88 + 200 && sizeof(struct ss_reads) == 200, "no hidden padding");
 
 // Handles given to the PE side. The converter returns aligned heap pointers, so
 // a set low bit marks ours. Handles from the 32-bit thunks are never ours.
@@ -335,7 +334,7 @@ static struct ss_file *ss_load(const struct ss_digest *key, uint32_t kind) {
       got += n > 0 ? n : 0;
     struct ss_digest sum;
     if (got == (size_t)st.st_size && !memcmp(f->head.magic, ss_magic, sizeof(ss_magic)) && f->head.size == got - sizeof(*f) &&
-        f->head.kind == kind && !memcmp(&f->head.key, key, sizeof(*key)) && f->head.reads.count <= 16) {
+        f->head.kind == kind && !memcmp(&f->head.key, key, sizeof(*key)) && f->head.reads.count <= 16 && f->head.reads.quads <= 1) {
       ss_sum(&sum, f);
       good = !memcmp(&sum, &f->head.sum, sizeof(sum));
     }
@@ -622,6 +621,7 @@ static bool ss_find(struct ss_ticket *t, uint32_t kind, sm50_shader_t a, sm50_sh
   if (t->reads) {
     t->reads->count = f->head.reads.count;
     memcpy(t->reads->slots, f->head.reads.slots, sizeof(t->reads->slots));
+    t->reads->quads = f->head.reads.quads;
   }
   if (error)
     *error = NULL;
@@ -640,6 +640,7 @@ static void ss_finish(struct ss_ticket *t, int ret, const sm50_bitcode_t *code) 
   if (t->reads && t->reads->count <= 16) {
     reads.count = t->reads->count;
     memcpy(reads.slots, t->reads->slots, sizeof(reads.slots));
+    reads.quads = t->reads->quads;
   }
   if (old) {
     // Only successful conversions are stored, so a failure is a mismatch too.

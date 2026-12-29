@@ -365,6 +365,28 @@ The first command tests [patch 76](README.md#vertices-behind-a-clear) through DX
 
 `vertex-waits.exe cost FRAMES PIXEL_LOOPS VERTEX_LOOPS DRAWS [neighbor]` repeats one frame for timing. With `neighbor`, the vertices read an image next to the cleared one on its heap.
 
+### Even starts
+
+```sh
+python3 -IB labs/dxmt/tests/check81_wine.py setup lab-even --engine wine-build/engine --build dxmt-fixed
+python3 -IB labs/dxmt/tests/check81_wine.py check lab-even
+python3 -IB labs/dxmt/tests/check81_wine.py window lab-even
+python3 -IB labs/dxmt/tests/check81_wine.py fresh lab-even
+```
+
+These test [patch 81](README.md#even-starts) through DX12. Every frame is a chain of passes in which each one reads what the pass in front drew, so the last image depends on all of them. `check` runs 16 modes offscreen with every value of the option, with and without patch 76. It compares all pixels with a CPU reference and requires the exact number of passes that the rule held. In ten modes the marked pass differs in one point, for example in a second color, a depth image of another size or a pass in between, and the rule must not start. `window` tests the values that depend on Present in a small window without input, so the display must be on. Its recording for `abba` must also pass `abba.py --even`.
+
+`fresh` repeats these frames together with [patch 80](README.md#fresh-pacing), in the picture and window size that it accepts. It compares the last image, requires the same number of held passes as without patch 80, and requires that patch 80 was on and kept frames waiting. `--set NAME=VALUE` adds another option to every run.
+
+`tests/pass-beat.m` shows the stop at every 80th pass without DXMT, Wine or a window:
+
+```sh
+clang -O2 -fobjc-arc -framework Metal -framework Foundation labs/dxmt/tests/pass-beat.m -o pass-beat
+./pass-beat
+```
+
+Each line is one setting: command buffers of other sizes, compute or blit passes in between, passes without a draw, larger vertex outputs, other target sizes, two queues, and vertices that may only run a fixed number of passes ahead. The last numbers are the passes at which the vertices stopped for the pixels eight passes back. On an M5 Pro with macOS 27.0 they are the multiples of 80 in every setting in which the vertices run further ahead than that, counted separately for each queue. A few other places can appear by chance. With at most eight passes ahead (`cap-8`) the stop is gone, with twelve it is still there. A pass without a draw keeps the vertices behind it from running ahead at all (`empty`), and so does a command buffer for each pass.
+
 The dispatch probe enables concurrent compute for its own process. It checks
 empty grids on all three axes and 1,584 nonempty dispatches across 16 submissions,
 compares 4,353,024 results with an
@@ -513,6 +535,22 @@ On one M5 Pro, 20 paired blocks per line gave these median savings for three ble
 
 A vote of each 2 × 2 group, as the quad exit uses it, saved less in every case and cost 2 to 4 % if nothing had faded.
 
+## Counted pixels
+
+Two checks cover [the counter for effect pixels](README.md#what-becomes-of-effect-pixels). Neither needs the game or shows a window.
+
+```sh
+python3 -IB labs/dxmt/tests/check83.py /path/to/patched/src
+python3 -IB labs/dxmt/tests/check83_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/dxc
+python3 -IB labs/dxmt/tests/check83_wine.py check /path/to/new-folder --name first
+```
+
+`check83.py` calls the patched Metal bridge directly with shaders of its own. The fate of every pixel is known in advance. The scene has triangles that cover one to three pixels, slopes, hidden pixels, prepared commands, the game's own occlusion query and a frame with more pipeline changes than there is room for. It takes the same `--arch` and `--sanitize` options as `check58.py`.
+
+`check83_wine.py` tests the converter and the renderer. It draws 210 frames through DX12 and Wine in a new private prefix and compares the counts with a CPU model of the scene. One shader computes its own depth, the other does not. Every image must stay the same with the option off, set to 0 and on, also together with patches 75, 77 and 79.
+
+On one M5 Pro, counting added at most 0.025 ms of GPU time for a million pixels that enter a counted shader. Five converted effect shaders ran with invented data and with none, half or all of their pixels dropped. **This is a fixture result.** Inside the game it has not been measured.
+
 ## Small tiles for effects
 
 `python3 -IB labs/dxmt/tests/check68_wine.py` tests [effect tiles](README.md#effects-in-many-layers) through DX12 and Wine in a new private prefix, without a visible window. It needs llvm-mingw in `PATH`, a clean Wine engine and a driver build.
@@ -549,6 +587,17 @@ python3 -IB labs/dxmt/tests/check77_wine.py check /path/to/new-folder --name fir
 
 `check` draws an effect with values around its limit into a packed and a plain float target. The colors must be the same without the option, with an unknown value and with `1`, and only `1` may change a shader. Then it gives both settings one folder of converted shaders. Neither may find a shader of the other. The translator itself is tested by `native.py --fixture factor` and its variants.
 
+## Depth first
+
+`python3 -IB labs/dxmt/tests/check78_wine.py` tests [the depth before the effect](README.md#the-depth-before-the-effect) through DX12 and Wine in a new private prefix, without a window. It needs the same things as the check above.
+
+```sh
+python3 -IB labs/dxmt/tests/check78_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/dxc
+python3 -IB labs/dxmt/tests/check78_wine.py check /path/to/new-folder --name first
+```
+
+`check` draws an effect with its own depth in 17 kinds of passes: through a read-only view, a writable one, with either direction of depth, with a stencil, after a clear, after a draw that takes a wall away, across two lists, with an indirect draw and so on. The depth buffer holds the same depth, its next neighbors, a bit more or less, nothing and a wall. Every pixel must be the same without the option, with an unknown value, with `1`, with the shader store and beside the other options. The log must show that only the right passes read the depth buffer, and 2,000 hidden layers must take less than half the time.
+
 ## Outputs in selections
 
 `python3 -IB labs/dxmt/tests/check79_wine.py` tests [narrow outputs](README.md#only-the-numbers-a-pixel-shader-reads) through DX12 and Wine in a new private prefix, offscreen. It needs llvm-mingw in `PATH`, a clean Wine engine, a driver build and the pinned DXC archive.
@@ -559,6 +608,28 @@ python3 -IB labs/dxmt/tests/check79_wine.py check /path/to/new-folder --name fir
 ```
 
 `check` draws triangles of every size, some of them behind the eye, into a 32-bit float target. The pixel shaders read all or a few of the numbers, by index, with slopes, and with every kind of interpolation: perspective, linear, flat, centroid, per sample and at a chosen place. They also read whole numbers and 16-bit ones. In four cases Metal would round differently if the unread numbers were simply dropped. In three of them they are harder to keep in use: one was never written, two are equal, or the selection begins with a number that was never written. One case draws depth alone first and then only the pixels with exactly that depth. Each case runs from DXBC and from DXIL. Every bit must stay the same with the option off, on, from the shader store and off again. The stored shaders must show which pipelines used it.
+
+## Two versions in one launch
+
+`python3 -IB labs/dxmt/tests/check82_wine.py` tests [the comparison within one launch](README.md#two-versions-of-a-shader-in-one-launch) through DX12 and Wine in a new private prefix. It has a window that is never shown. It needs llvm-mingw in `PATH`, a clean Wine engine, a driver build and a native DXC.
+
+```sh
+python3 -IB labs/dxmt/tests/check82_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/dxc
+python3 -IB labs/dxmt/tests/check82_wine.py check /path/to/new-folder --name first
+```
+
+`check` presents a still scene 132 times for each patch. Its passes reach the queue in several ways: recorded for the frame, recorded once and run again, recorded on another thread 13 frames ahead, two kinds of indirect draws, with a pipeline set for an earlier pass, as two lists that share one pass, as the launcher's settings allow, with other pipelines in between, and with a wall in front of a shader that has its own depth. Every frame must show the same pixels as without the setting. The recording must show one version in each frame, in the right order, with the pixel counts of a whole launch without or with the patch. Both versions must find all their shaders in a store that two such launches have filled, which shows that they are the same shaders. The part `others` covers lists of shaders, unknown values and other patches beside it. `--part` runs one part alone.
+
+## Quads that repeat corners
+
+`python3 -IB labs/dxmt/tests/check84_wine.py` tests [quads without indices](README.md#quads-without-indices) through DX12 and Wine in a new private prefix. It presents to a window that is never shown, so Wine needs its display driver. It also needs llvm-mingw in `PATH`, a clean Wine engine, a driver build and a native macOS build of DXC. The pinned DXC archive holds a Windows program and does not work here.
+
+```sh
+python3 -IB labs/dxmt/tests/check84_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc /path/to/native/dxc
+python3 -IB labs/dxmt/tests/check84_wine.py check /path/to/new-folder --name first
+```
+
+`check` draws a trail into a 32-bit float target. The pixel shader writes out what it got, with the triangle number and flat values. In 12 cases the corners repeat, with other first vertices and instances, half a quad at the end, few and very many corners, lines instead of areas, and depth that must be equal. In 10 cases the draw must stay as it is: one quad too many, a single triangle, a strip, an indirect draw, corners in another order, a corner that differs from its twin in one value, a shader that also uses the plain number, one with a vertex buffer, one that writes to memory, and one whose corners are only equal if fractions are multiplied exactly. The game's own indices in the right and in a wrong order show that a mistake would be seen. Each case runs with the option off, off with odd settings, on, from the shader store and in turns, without and with narrow outputs. Every bit must stay the same, and the recording must show the right kind of draw in every frame.
 
 ## Freeze causes
 

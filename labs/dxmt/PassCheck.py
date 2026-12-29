@@ -11,8 +11,10 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import abba
 import hitches
 import passes
+import shader_abba
 from HitchCheck import line
 
 MS = 1000000
@@ -30,7 +32,7 @@ def matches(capture, path):
     return passes.cross_check(capture, passes.own_lines(capture, path)[2])
 
 
-def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, encode=2 * MS, copies=(), waits=0, early=0, missed=(0, 0, 0), covered=None):
+def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, encode=2 * MS, copies=(), waits=0, early=0, missed=(0, 0, 0), covered=None, fates=None):
     at = first = request + MS
     body, psos = b"", b""
     for i, r in enumerate(rows):
@@ -41,7 +43,7 @@ def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, enc
         body += passes.ROW.pack(r["kind"], r["queue"], r["buffer"], 1, r["width"], r["height"], 1, 0,
                                 (passes.DEPTH_PLACED if r["depth"] else 0) | (passes.SMALL_TILES if r.get("small") else 0) | (passes.EARLY if r.get("early") else 0), r["placed"], r["load"], 1, *formats,
                                 r["draws"], 0, 1, r["blended"], 0, r["draws"], 3 * r["draws"], ids, 1, 0, 0, begin, end)
-        psos += passes.PSO.pack(i, 1 if r["blended"] else 0, r["shader"], r["shader"], r["draws"], r["draws"], 3 * r["draws"])
+        psos += passes.PSO.pack(i, (1 if r["blended"] else 0) | r.get("named", 0), r["shader"], r["shader"], r["draws"], r["draws"], 3 * r["draws"])
     main = [r for r in rows if not r["queue"]]
     if not flags & passes.KEPT:
         body = psos = b""
@@ -52,6 +54,9 @@ def pack(ticket, rows, request, shown, flags=passes.KEPT, busy=None, lost=0, enc
     if n and covered:
         flags |= passes.COUNTED
         psos += b"".join(c.to_bytes(8, "little") for c in covered)
+    if fates is not None:  # The recorder keeps the flag if the counts are missing.
+        flags |= passes.TESTED
+        psos += b"".join(passes.FATE.pack(*f) for f in fates) if n and covered else b""
     size = passes.HEAD.size + len(buffers) + len(body) + len(psos)
     head = passes.HEAD.pack(
         passes.FRAME, size, ticket, request - MS, request, shown, first, at, at - first if busy is None else int(busy * MS), 0,
@@ -91,6 +96,10 @@ class PassCheck(unittest.TestCase):
         flags = dict(re.findall(r"P_COPY_(\w+) = (\d+)", patch))
         self.assertEqual([int(flags[k]) for k in ("WHOLE", "SOURCE", "TARGET", "SOURCE_PLACED", "TARGET_PLACED")],
                          [passes.WHOLE, passes.COPY_SOURCE, passes.COPY_TARGET, passes.SOURCE_PLACED, passes.TARGET_PLACED])
+        later = (HERE / "patches/83-depth-count.patch").read_text()
+        self.assertEqual([int(re.search(rf"\+.*{k}[)]? ={{1,2}} (\d+)", later)[1]) for k in (r"sizeof\(struct p_fate", "P_FATE_COUNTED", "P_FATE_EARLY")],
+                         [passes.FATE.size, 1, 2])
+        self.assertEqual(1 << int(re.search(r"\+ *P_TESTED = 1 << (\d+)", later)[1]), passes.TESTED)
         limits = dict(re.findall(r"P_(ROWS|PSOS|BUFFERS|COPIES) = (\d+)", patch))
         self.assertEqual(limits, dict(ROWS="1024", PSOS="4096", BUFFERS="128", COPIES="256"))
 
@@ -117,6 +126,16 @@ class PassCheck(unittest.TestCase):
         new = r["shaders"][0]
         self.assertEqual((new["shader"], new["after"], new["blended"]), ("00000001", 260, False))
         self.assertIn(("00000009", 0, 40), [(s["shader"], s["before"], s["after"]) for s in r["shaders"]])
+
+    def test_a_recording_says_how_draws_named_their_vertices(self):
+        def fight(**extra):
+            return [row(2000, 1000, 5, 60, **extra), row(800, 800, 1, 4, color=115, depth=0, shader=9)]
+        for bits, want in ((passes.NUMBERED, "no"), (passes.INDEXED, "yes"), (passes.QUADS, "quads"), (0, ""), (passes.NUMBERED | passes.QUADS, "no and quads")):
+            rows = fight()
+            rows[0]["named"] = bits
+            found = {s["shader"]: s for s in self.growth(fight(), rows)["shaders"]}
+            self.assertEqual((found["00000001"]["indexed"], found["00000009"]["indexed"]), (want, ""))
+            self.assertFalse(found["00000001"]["blended"])
 
     def test_changed_resolution_is_the_same_pass(self):
         half = lambda w, h, k: [row(w, h, 4 * k, 50, depth=252), row(w, h, k, 1, shader=5, color=80), row(w // 2, h // 2, k / 4, 1, shader=6),
@@ -430,6 +449,38 @@ class PassCheck(unittest.TestCase):
         text = io.StringIO()
         passes.show(r, 5, text)
         self.assertIn("copy RG11B10F placed to RG11B10F committed (same format) 2000x1000 whole: 1.00 a frame", text.getvalue())
+
+    def test_the_fate_of_tested_pixels(self):
+        rows = [row(640, 400, 2, shader=0x29e999e1), row(640, 400, 1, shader=0xdf5a1b28), row(640, 400, 1, shader=5)]
+        fates = [(1000, 100, 200, 0, 300, 1), (500, 0, 50, 10, 500, 3), (0,) * 6]
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t, "Passes-a-1.bin")
+            path.write_bytes(capture([pack(n, rows, START + n * 20 * MS, START + (n + 1) * 20 * MS, covered=[300, 500, 7] if n != 3 else None,
+                                           fates=fates if n in (2, 3) else None) for n in range(1, 5)]))
+            c = passes.read(path)
+            self.assertEqual([f.fates() is None for f in c.frames], [True, False, True, True])
+            self.assertEqual([f.covered() for f in c.frames], [[300, 500, 7], [300, 500, 7], None, [300, 500, 7]])
+            # The depth test drops 400 behind the first shader. It ran before the second one, which then dropped 60 itself.
+            self.assertEqual(c.frames[1].fates(), [passes.Fate(1000, 100, 200, 0, 400, 300, False), passes.Fate(500, 0, 50, 10, 0, 440, True), None])
+            self.assertEqual([passes.complete(f.head) for f in c.frames], [True, False, False, True])  # Counting takes time.
+            self.assertTrue(abba.UNKNOWN & shader_abba.UNKNOWN & passes.TESTED)
+            self.assertEqual(passes.losses(c)["unusable"], 0)
+            r = subprocess.run([sys.executable, "-B", HERE / "passes.py", path, "--fates"], capture_output=True, text=True, check=True)
+            self.assertIn("1 tested frames, one in 4", r.stdout)
+            self.assertRegex(r.stdout, r"29e999e1 .* 1 +1\.0 +10\.0 +20\.0 +0\.0 +40\.0 +30\.0\n")
+            self.assertRegex(r.stdout, r"df5a1b28\* .* 1 +0\.5 +0\.0 +10\.0 +2\.0 +- +88\.0\n")
+            self.assertNotIn("INCOMPLETE", r.stdout)
+            # Prepared draws: 2000 pixels of the first shader beside counted ones, 700 of the second in an entry of its own.
+            other = Path(t, "Passes-a-2.bin")
+            other.write_bytes(capture([pack(1, [*rows, rows[1]], START, START + 20 * MS, covered=[2300, 500, 7, 700], fates=[*fates, (0,) * 6])]))
+            self.assertEqual(passes.unseen(passes.read(other).frames), {0x29e999e1: 2000, 0xdf5a1b28: 700})
+            r = subprocess.run([sys.executable, "-B", HERE / "passes.py", other, "--fates"], capture_output=True, text=True, check=True)
+            self.assertIn("INCOMPLETE: 29e999e1 put 2.0 thousand more pixels", r.stdout)
+            path.write_bytes(path.read_bytes()[:-1])
+            self.assertEqual(len(passes.read(path).frames), 3)
+            path.write_bytes(capture(series(rows, 1)))
+            r = subprocess.run([sys.executable, "-B", HERE / "passes.py", path, "--fates"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, "No tested frame" in r.stderr), (1, True))
 
     def test_older_rows(self):
         c = passes.read_binary(capture(series(QUIET, 6)))

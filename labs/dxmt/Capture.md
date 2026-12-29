@@ -170,6 +170,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | Name | Effect |
 | --- | --- |
 | `fights2` | Everything for heavy fights at once: `near-zero-reads`, `packed-color`, `zero-alpha`, `early-discard` and `vertex-waits`. An option beside it replaces the same setting, so `--option fights2 --option vertex-waits-abba` compares one part while the others stay on. It cannot be combined with `record-reads` or the effect tiles. The first launch converts every shader again, so record a warm-up with the same options first. |
+| `fights3` | `fights2` with `even-starts`, `narrow-outputs`, `quad-reuse` and `depth-first`. The same rules apply. Its shaders differ from those of `fights2`, so it needs a warm-up of its own. |
 | `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. Without `overlay` nothing covers the game in the copy, so it may change nothing there. [Test results](README.md#early-frame-handoff) |
 | `overlay` | Shows a small clock above the game, like a HUD would be. Clicks go through it, it cannot take focus, and it reads no input and records nothing. It ends with the session. `record` and `report` print for how many seconds it was above the game. In four launches of the real game, it was above the full-screen game in 100 to 102 of 101 to 102 seconds and never had the focus. The game still entered full screen. |
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
@@ -178,6 +179,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `pauses` | Does what `stalls` does, and divides each late frame into computing, kernel work, disk, waiting and no processor. [See who used the time](#see-who-used-the-time-of-a-freeze) |
 | `record-reads` | Experiment, patch 53. Checks a long structured record once instead of once per 32 bytes. |
 | `near-zero-reads` | Experiment, patch 57. Reads zeros by index instead of by pointer. It replaces `record-reads`, so the two cannot be combined. |
+| `depth-count` | Counts what becomes of the pixels of eight effect shaders, in one frame of 101: hidden, faded or on screen. It includes `pixels`. Patch 83. [Read the numbers](#what-becomes-of-effect-pixels). |
 | `early-discard` | Experiment, patch 77. Stops shading an effect pixel as soon as one factor of its alpha is certain to discard it. [What it does](README.md#discard-faded-pixels-early). Its shaders are new to macOS, so warm up first. |
 | `read-log` | Writes a line to the log for each converted shader whose reads changed. Use it in a warm-up only. [How to read it](#compare-structured-buffer-reads) |
 | `packed-color` | Experiment, patch 56. Lets Metal compress packed HDR targets. The layout is fixed when the game creates a target, so it cannot change within a launch. Compare separate launches. It takes slightly more memory, and much more for a target that receives raw data from a buffer. If the game makes [several partial copies](README.md#several-partial-copies) into one such target before it reads it, a few blocks can still be wrong. |
@@ -185,7 +187,14 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `lead-abba` | Turns early vertex work off, on, on, off in blocks of 240 frames. It is on all the time otherwise. [Read the blocks](#compare-on-and-off-within-one-launch). |
 | `fresh-pacing` | Experiment, patch 80. Starts each frame later, so that it does not wait behind the GPU. [What it does](README.md#fresh-pacing) In recordings of stalls and pauses, its wait counts as the present call itself, like the wait for a drawable. |
 | `fresh-pacing-abba` | The same, turned off, on, on, off in blocks of 240 frames. It cannot be combined with `lead-abba`, which takes the same turns, or with the other options that take turns. [Read the blocks](#compare-on-and-off-within-one-launch). |
+| `even-starts` | Experiment, patch 81. Keeps vertices from running far ahead at the end of a frame, so that frames do not start late in a beat. [What it does](README.md#even-starts). |
+| `even-starts-abba` | The same, turned off, on, on, off in blocks of 240 frames. It cannot be combined with the other options that take turns. [Read the blocks](#compare-on-and-off-within-one-launch). |
+| `even-starts-full`, `even-starts-tail` | Two other forms of the rule, [for comparison](README.md#even-starts). Use one of the four at a time. |
 | `narrow-outputs` | Experiment, patch 79. Vertex shaders hand over only the numbers that the pixel shader reads. [What it does](README.md#only-the-numbers-a-pixel-shader-reads). Every shader is converted and compiled again on the first launch with it, so record a warm-up first. `record` and `report` print how many pipelines used it. |
+| `shader-abba=zero-alpha`, `shader-abba=early-discard`, `shader-abba=narrow-outputs`, `shader-abba=depth-first` | Experiment, patch 82. Switches that one shader patch off, on, on, off in blocks of 11 frames, so that [one fight compares both](#compare-a-shader-patch-within-one-launch). Other options stay as they are, also `fights2`. Except for `depth-first`, you can add pixel shaders behind a colon to compare only those: `shader-abba=narrow-outputs:0123abcd,4567cdef`. It cannot be combined with the other options that take turns. Pipelines take longer to create, so record a warm-up with the same options first. Always name shaders for `narrow-outputs`. It changes most pipelines, and thousands of second versions take several hundred MB and make loading slower. |
+| `depth-first` | Experiment, patch 78. One costly effect shader that writes its own depth stops where a wall is clearly in front. [What it does](README.md#the-depth-before-the-effect). It adds a second pipeline for each of its pipelines, so record a warm-up first. `record` and `report` print how many passes used it. |
+| `quad-reuse` | Experiment, patch 84. Shaders for quads without indices run four times for each quad instead of six, where the corners provably repeat. [What it does](README.md#quads-without-indices). Vertex shaders are converted again on the first launch with it, so record a warm-up first. `record` and `report` print how many draws took part. |
+| `quad-reuse-abba` | The same, turned off, on, on, off in blocks of 11 frames. It cannot be combined with the other options that take turns. |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
 | `zero-alpha` | Experiment, patch 75. Skips the light of effect pixels that have faded out completely. [What it does](README.md#effects-that-have-faded-out). With `pixels`, such pixels also disappear from the counts, so compare the pixels per instance of a shader with a launch without the option to see its share. |
 | `effect-tiles` | Experiment, patches 68 and 73. Smaller GPU tiles for passes made of blended effects that only test depth. [What it does](README.md#effects-in-many-layers). It changes nothing on targets that `packed-color` compresses, so [the two cannot be combined](README.md#wrong-blocks-in-compressed-targets). |
@@ -226,6 +235,25 @@ Add `--option pixels` when you record. **Without it, nobody can tell whether eff
 | **clock** | How much longer passes with unchanged work took. Heat, power and other programs cause this. |
 | Counts explain … % | Whether a pass follows its draws, instances and vertices from frame to frame. A low value points to layers and covered pixels. |
 | Most likely targets | Up to five, by growth at p95, each with an experiment and how to judge it. |
+
+### What becomes of effect pixels
+
+After a launch with `--option depth-count`, this shows how many pixels of the counted shaders were hidden, had faded out or arrived on screen:
+
+```sh
+python3 -IB labs/dxmt/passes.py ~/PoE2Session/Logs/Passes-….bin --fates
+python3 -IB labs/dxmt/passes.py ~/PoE2Session/Logs/Passes-….bin --fates --combat 70:150
+```
+
+Each line is one shader in passes of one size. **entered** is thousands of pixels in one counted frame, and the other columns are shares of it. [What each number means](README.md#what-becomes-of-effect-pixels). A star marks a shader whose depth test runs first, so its hidden pixels are not in the table at all.
+
+- **scene %** and **depth %** together are the most that an earlier depth test could save. The shader has already done part of its work when its own comparison drops a pixel, so the time saved is smaller.
+- **alpha %** is what patches 75 and 77 work on.
+- One frame in 101 is counted, so a fight of a minute at 60 FPS gives about 35 frames. Read shares from a part of at least 30 seconds.
+
+- **INCOMPLETE** names a shader with draws that the counter cannot see, and how many pixels they put on screen. The table lacks these pixels. They come from draws that the GPU prepared, or from a pipeline that writes depth or stencil itself.
+
+A counted frame takes longer on the GPU. The other tables leave it out. A reader from before patch 83 refuses such a recording.
 
 ### Compare early vertices in one recording
 
@@ -273,6 +301,25 @@ python3 -IB labs/dxmt/fight.py ~/PoE2Session/Logs/Passes-….bin --abba --fight 
 
 Three minutes of fighting are a good amount. The slowest frames are rare, so p99 needs a much larger change than the median. `--dry` reads a launch with `--option effect-tiles-dry`. The checks are in `python3 -IB labs/dxmt/FightCheck.py` and `python3 -IB labs/dxmt/VerdictCheck.py`.
 
+### Compare a shader patch within one launch
+
+Record a warm-up with the same options first, then a launch with `--option shader-abba=NAME` and one or two minutes of fighting. Then give the seconds of the fights. Several recordings of the same patch count together:
+
+```sh
+python3 -IB labs/dxmt/shader_abba.py ~/PoE2Session/Logs/Passes-NAME.bin --range 70:150 --range 200:260
+```
+
+- A frame counts from the last pixel of the frame before to its own last pixel, without waits for the CPU. Vertices that start beside the frame before would count twice otherwise, and that comes and goes without any change of the work.
+- It compares all frames once, and heavy moments of 13 ms or more once more. `--heavy` sets another limit. Both versions together decide which moments are heavy, because either one alone would choose its own.
+- Each comparison uses two neighbouring blocks of 11 frames. The first two frames and the last frame of a block do not count, because GPU work of the other version can run beside them. The 90 % range comes from drawing whole pairs of blocks again.
+- One recording shows nothing below 0.04 ms for all frames and 0.2 ms for heavy ones. In recordings without any difference the ranges still miss zero by up to that much, because the game's own work has a rhythm. A smaller number is called **not shown**, even if its range excludes zero. If most of the chosen frames are heavy, 0.2 ms counts for all of them. Four recordings of the same patch halve both limits.
+- **detects** is the smallest change that such a recording shows in four of five cases. If no difference is seen, a smaller one can still be there.
+- **false labels** compares neighbouring blocks that used the same version. It must find nothing. One recording in ten shows a difference there by chance, and then the command warns.
+- `--pretend` reads a recording without two versions as if it had them. That must find nothing either.
+- With `zero-alpha`, `--option pixels` also counts fewer pixels in the frames with the patch.
+
+`record` and `report` print how many pipelines got two versions and how long that took. The pass table of `report` is not divided by version. A recording holds the version of each frame, and `passes.version` reads it. The checks are in `python3 -IB labs/dxmt/ShaderAbbaCheck.py`.
+
 ## Compare on and off within one launch
 
 Record with `--option lead-abba` and stand still in one place for at least a minute. Then give the seconds in which you stood still:
@@ -286,5 +333,7 @@ It prints the GPU time and the time between displayed frames for both settings, 
 We tried it on six launches without the option, all in one quiet scene, by comparing blocks that did not differ. 96 to 100 % of the intervals contained zero. Other scenes can vary more. The checks are in `python3 -IB labs/dxmt/AbbaCheck.py`.
 
 For a launch with `--option fresh-pacing-abba`, add `--pacing`. It then compares the time from the first command of a frame to the screen, how much one frame's start and display differ from the one before, and the frame interval. This works in a fight too, if it lasts for ten blocks or about 40 seconds.
+
+For a launch with `--option even-starts-abba`, add `--even`. It compares how much one frame's start and display differ from the one before, the time from the first command to the screen, and the GPU time. It finds the blocks by the vertices that the option held, and says in how many frames of each side they were. The option does nothing in frames without the pass that starts its rule, so choose a range that has it: 90 % or more of the frames in on blocks.
 
 [The recorder's rules, measured cost and limits](RUN.md#pass-recorder) are in the lab notes. With a lab profile from the [Finder menu](Desk.md), `./DXMT.command capture` records one launch of that profile instead.

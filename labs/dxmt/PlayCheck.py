@@ -288,7 +288,9 @@ class Recipe(unittest.TestCase):
                           "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
                           "61-stall-causes.patch", "65-pause-owner.patch", "77-early-discard.patch",
 
-                          "79-narrow-outputs.patch", "narrow_varyings.hpp"} <= names)
+                          "79-narrow-outputs.patch", "narrow_varyings.hpp", "84-quad-reuse.patch", "quad_corners.hpp",
+                          "78-depth-first.patch", "depth_first.hpp", "82-shader-abba.patch",
+                          "83-depth-count.patch", "count_pixels.hpp"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

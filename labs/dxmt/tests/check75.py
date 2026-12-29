@@ -19,7 +19,10 @@ def main():
         raise SystemExit("This source does not have patch 75.")
     with tempfile.TemporaryDirectory(prefix="alpha-check-") as name:
         folder = Path(name)
-        (folder / "rule.inc").write_text(text[text.index(first):text.index(last)])
+        # Patch 83 shares the part about depth and stencil, so there it is a function of its own.
+        depth = text.partition("static bool\nlabKeepsDepth(")
+        shared = depth[1] + depth[2][:depth[2].index("\n}\n") + 3] if depth[1] else ""
+        (folder / "rule.inc").write_text(shared + text[text.index(first):text.index(last)])
         binary = folder / "check"
         subprocess.run(["/usr/bin/xcrun", "clang++", "-O1", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-ignored-attributes",
                         "-Wno-unknown-attributes", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", folder,

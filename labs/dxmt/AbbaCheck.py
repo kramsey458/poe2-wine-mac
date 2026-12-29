@@ -25,7 +25,8 @@ def rows(early, first, gpu, clears=2):
     return out
 
 
-def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched_on, every=7, jolt=0., seed=3, flags=lambda n: 0, base=11., wait=0.):
+def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched_on, every=7, jolt=0., seed=3, flags=lambda n: 0, base=11., wait=0.,
+              held=lambda n, on: False, late=lambda n, on: 0):
     rng, body, shown = random.Random(seed), [], START
     for n in range(blocks * abba.BLOCK):
         on = rule(n + shift)
@@ -35,9 +36,10 @@ def recording(blocks, change=0., noise=.1, drift=0., shift=0, rule=abba.switched
         shown += int(ms * MS)
         first, gpu, kept = shown - 30 * MS, int(ms * MS), n % every == 0
         made = [tuple(map(int, r)) for r in rows(on, first, gpu)] if kept else []
-        packed = b"".join(passes.ROW.pack(kind, 0, 0, 1, 1000, 1000, 1, 0, 0, 0, 1, 1, 70, *(0,) * 9, draws, 0, 1, 0, 0, draws, 3 * draws, 1, 1, *times)
+        flag = passes.HELD if held(n, on) else 0
+        packed = b"".join(passes.ROW.pack(kind, 0, 0, 1, 1000, 1000, 1, 0, flag, 0, 1, 1, 70, *(0,) * 9, draws, 0, 1, 0, 0, draws, 3 * draws, 1, 1, *times)
                           for kind, draws, *times in made)
-        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS - int((0 if on else wait) * MS), first, shown, first, first + gpu, gpu, 0,
+        head = passes.HEAD.pack(passes.FRAME, passes.HEAD.size + len(packed), n + 1, first - MS - int((0 if on else wait) * MS) + int(late(n, on) * MS), first, shown, first, first + gpu, gpu, 0,
                                 MS, first, 0, 0, len(made), 0, 0, 60, 0, 0, 0, 0, len(made), 0, 0, 0, 0, flags(n) | (passes.KEPT if kept else 0), 0, 0, 0, 0)
         body.append(head + packed)
     return passes.read_binary(capture(body, every)).frames
@@ -66,6 +68,14 @@ class AbbaCheck(unittest.TestCase):
         out = io.StringIO()
         abba.show(r, out)
         self.assertEqual(out.getvalue().count("  clear\n"), 4)
+
+    def test_counted_frames_stay_out(self):
+        frames = recording(10, change=-.2, flags=lambda n: passes.TESTED if n % 101 == 0 else 0)
+        for block, b in abba.gather(frames, 0).items():
+            kept = lambda after: sum(n % 101 > after for n in range(block * abba.BLOCK + abba.SETTLE, (block + 1) * abba.BLOCK))
+            # Without the frame itself, the interval behind it, and the step from there to the next one.
+            self.assertEqual([len(b[k]) for k in ("gpu", "interval", "age", "start", "shown")], [kept(0), kept(1), kept(1), kept(2), kept(2)])
+        self.assertEqual([row["pairs"] for row in result(frames)[1].values()], [5] * 4)
 
     def test_no_change_stays_unproven(self):
         misses = 0
@@ -108,6 +118,27 @@ class AbbaCheck(unittest.TestCase):
         r, x = result(recording(24), pacing=True)  # Nothing changed, so nothing is found and no count is invented.
         self.assertEqual(r["shift"], 0)
         self.assertLess(abs(x["First command to screen, median"]["change"]), .1)
+
+    def test_even_starts_are_found_by_the_held_vertices(self):
+        patch = (HERE / "patches/81-even-starts.patch").read_text()
+        self.assertIn(f"mode() != Turns || ((present / {abba.BLOCK} + 1) & 2)", patch)
+        self.assertIn(f"P_ROW_HELD = {passes.HELD} ", patch)
+        off = dict(rule=lambda n: True)  # The vertices start early on both sides.
+        # Without the option, every fifth start is 2.4 ms late. Half of the scene lacks the pass that starts the rule.
+        for shift in (0, 300):
+            on = lambda n, shift=shift: abba.switched_on(n + shift)
+            r, x = result(recording(24, held=lambda n, _: on(n) and n % 2000 < 1000, late=lambda n, _: 0 if on(n) or n % 5 else 2.4, shift=shift, **off), even=True)
+            self.assertLessEqual(abs(r["shift"] - shift), 7)
+            self.assertEqual((r["agree"], r["held_off"]), (1, 0))
+            self.assertLess(x["Uneven starts, p95"]["high"], -1)
+            self.assertLess(abs(x["GPU elapsed, median"]["change"]), .05)
+        out = io.StringIO()
+        abba.show(r, out)
+        self.assertIn("Held vertices: in ", out.getvalue())
+        with self.assertRaisesRegex(ValueError, "Too few frames with held vertices"):
+            abba.compare(recording(14, **off), even=True)
+        with self.assertRaisesRegex(ValueError, "do not follow the switch"):
+            abba.compare(recording(14, held=lambda n, _: n // 100 % 2 == 0, **off), even=True)
 
     def test_a_pair_needs_both_blocks(self):
         frames = recording(14)

@@ -91,6 +91,34 @@ The number of pipelines stays the same. A pixel shader gets a second version onl
 
 Results can differ in three cases. An occlusion query around such draws counts fewer samples, and the log warns about that once. A color of infinity or NaN times an alpha of zero is a NaN, which the target no longer receives. The usual packed and UNORM targets keep every bit under a pixel without alpha, but SNORM, RGB9E5 and float targets can hold values that blending rewrites with other bits, such as denormals. There the option keeps the old bits.
 
+## What becomes of effect pixels
+
+*Pending review. Not in a released build.*
+
+Some effect shaders compute their own depth. Metal then knows the depth of a pixel only once its shader has ended, so every pixel is shaded, even behind a wall. `DXMT_LAB_PASSES_PIXELS=1` counts only the pixels that arrive on screen. [Patch 83](patches/83-depth-count.patch) and its [converter pass](count_pixels.hpp) count the others too:
+
+| Number | Meaning |
+| --- | --- |
+| **entered** | Pixels that the shader ran for |
+| **scene** | Dropped by the shader's own comparison with the depth of the scene |
+| **alpha** | Dropped by a test of alpha, including the tests that patches 75 and 77 add |
+| **other** | Dropped by any other test in the shader |
+| **depth** | Dropped by the depth test after the shader |
+| **landed** | Arrived on screen |
+
+Each pixel counts once, for the first test that drops it. Patch 77 puts a test of alpha in front of the comparison with the scene, so with both reasons a pixel then counts under **alpha**.
+
+`DXMT_LAB_DEPTH_COUNT=1` counts eight shaders whose pixels cost the most in recorded fights. A list of names such as `29e999e1,5b16b57f` counts those instead. It also needs `DXMT_LAB_PASSES` and `DXMT_LAB_PASSES_PIXELS=1`. It is off by default, and then every converted shader stays the same byte for byte.
+
+**The counter must not change what it counts.** A shader that writes to memory loses Metal's early depth test. So only two kinds of shader get a counter:
+
+- **A shader that computes its own depth.** It never had the early test, so its pixels take the same path with and without the counter.
+- **Any other shader, if its pipeline writes neither depth nor stencil.** Its counting version demands the early test by name. Metal tests early there anyway, because the order makes no difference to the picture. A pixel behind the scene never enters, so **depth** stays empty for it.
+
+Everything else is refused, also a shader that writes to memory itself or promises Metal a limit for its depth. The log counts the refusals, and the reader says how many pixels on screen that leaves out.
+
+Each pipeline on the list gets a second, counting version. Both are made together when the game creates the pipeline, so none is made later, when a frame wants to count. One frame in 101 uses the counting versions. [Every pixel stays the same](RUN.md#counted-pixels), but counting takes GPU time. The reader therefore leaves these frames out of all comparisons of time. [Read the numbers](Capture.md#what-becomes-of-effect-pixels).
+
 ## Vertices behind a clear
 
 *Pending review. Not in a released build.*
@@ -108,6 +136,27 @@ A shader can declare a texture that it never reads. The driver cannot tell, so i
 
 Pixels wait exactly as before. In [the fixture](RUN.md#vertices-behind-a-clear), removing the first wait alone changed nothing. Removing both made a frame full of small triangles faster by about a fifth, and one with costly vertex shaders by a twenty-fifth: vertices can only use what the pixels leave free. The effect in a real fight has not been measured.
 
+## Even starts
+
+*Pending review. Not in a released build.*
+
+Metal has a stop that no driver asks for. **At every 80th render pass of a command queue, no new vertex work starts until the pixels of the pass eight places back are done.** [A small Metal program](RUN.md#even-starts) without DXMT shows the same, whatever the passes draw. We only know this for an M5 Pro with macOS 27. The count goes on from frame to frame, so in a frame of 208 passes the stop moves by 32 or 48 places each time.
+
+Usually it costs nothing, because the vertices are not that far ahead. But if they run further ahead at the end of a frame, and the stop falls about 50 passes before the end, the next Present returns some 2 ms late. The frame after it starts late, and the picture stutters every fifth, seventh or twelfth frame.
+
+[Patch 81](patches/81-even-starts.patch) keeps the vertices at most eight passes ahead in that part of every frame. The stop then has nothing to hold, and all frames start alike. Set `DXMT_LAB_EVEN_STARTS=1` together with `DXMT_LAB_LEAD=1`. It is off by default and works with and without [patch 76](#vertices-behind-a-clear).
+
+- The rule starts at a pass that clears its only color and tests against the depth that the pass in front drew, with nothing but that depth as its target. The game draws its half-size effects this way. It holds until Present. Without such a pass in a frame, nothing changes.
+- From there on, vertices that could start early also wait for the pixels of the pass eight places in front. Each pass gets a fence for that. Vertices that wait for all pixels anyway do not change.
+- It adds no passes, pipelines or shaders, and no frame waits in a queue for longer.
+
+| `DXMT_LAB_EVEN_STARTS` | Use |
+| --- | --- |
+| `1` | The rule above |
+| `abba` | Off, on, on, off in blocks of 240 presents, for [a comparison within one launch](Capture.md#compare-on-and-off-within-one-launch) |
+| `full` | The vertices of that one pass wait for all pixels instead. Simpler, but it costs more in heavy frames |
+| `tail` | Starts 50 passes before the end that the last frame suggests, whatever the passes do. This also covers fights without such a pass |
+
 ## Only the numbers a pixel shader reads
 
 A vertex shader hands numbers to the pixel shader in groups of four. Metal drops a group that the pixel shader never reads. If it reads one number of the four, Metal keeps them all, and the GPU stores each of them for every vertex. Game shaders often read only one or two.
@@ -119,6 +168,51 @@ In [the fixture](RUN.md#outputs-in-selections), every pixel stays the same. The 
 Shaders allow fast math, and Metal may round a vertex output differently once its neighbors are gone. So the vertex shader keeps every unread number in use, through a condition that never comes true. Metal still computes such a number, but it no longer hands it over. **This is tested, not guaranteed.** Compare the vertex shaders of a game bit by bit before you rely on the option.
 
 **One case can change a pixel.** A pixel shader can read a number that its vertex shader never writes. D3D12 leaves that number undefined, with or without the option, and the two forms can give different values for it. Other numbers of the same group stay the same.
+
+## The depth before the effect
+
+The GPU usually tests the depth of a pixel before it runs the pixel shader, so an effect behind a wall costs little. A shader that writes its own depth loses this: the GPU learns the depth only at the end, runs the shader for every hidden pixel and then drops the result.
+
+[Patch 78](patches/78-depth-first.patch) and its [converter pass](depth_first.hpp) put a short block in front of such a shader. It computes only the depth, reads the depth buffer at the same place and discards the pixel if it is clearly behind. `DXMT_LAB_DEPTH_FIRST=1` or `--option depth-first` turns it on. It is off by default.
+
+**Which shaders:** one, by the first eight digits of its SHA-1. It costs the most of all shaders with their own depth in recorded fights, and nearly all of that goes to pixels that never land. The list decides only what gets faster. If a game changes the shader, the option does nothing. Each pipeline with it is made in both forms at the same time, and each draw picks one, so nothing is compiled at a first draw. `DXMT_LAB_DEPTH_FIRST_SHADERS` replaces the list for tests.
+
+**When it reads the depth buffer:** only in a pass that loads it and in which no draw writes depth. Then the depth buffer is the same from the first draw to the last, and the shader can read it without a copy. D3D12 allows the same through a read-only view. In any other pass the block does nothing. Indirect draws, other depth ranges, several samples, 16-bit depth and stencils that count hidden pixels keep the usual form.
+
+Apple does not promise that a shader can read the depth buffer it is tested against. On an M5 Pro with macOS 27, 53 setups gave no wrong pixel, also with tiles stored and loaded in the middle of a pass. Run `tests/check78_wine.py` again after an update of macOS.
+
+**Why the pixels stay the same:** the depth test would have dropped each of these pixels anyway. Metal may round the depth in the new block differently from the shader itself, because shaders allow fast math. So the block only discards what is behind by more than 0.2% of the depth and leaves the rest to the depth test. A NaN is left to it too. **This is tested, not guaranteed:** a shader that loses more than 0.2% to rounding would need a wider margin.
+
+**What it costs:** Metal makes a shader with this block a little slower, even where the block does nothing. On an M5 Pro, with made-up data, a hidden full-screen layer of the game's shader went from 10.3 to 0.17 ms and a visible one got 1 to 7% slower. So it pays once about one pixel in fifteen is hidden. Two shorter shaders lost up to 20% on visible pixels and are not on the list. The effect in a real fight has not been measured.
+
+## Two versions of a shader in one launch
+
+*Pending review. Not in a released build.*
+
+Two fights are never the same, so two launches cannot show a gain of a few percent. [Patch 82](patches/82-shader-abba.patch) switches one shader patch on and off within a launch: 11 frames without it, 22 with it, 11 without. Set `DXMT_LAB_SHADER_ABBA` to `zero-alpha`, `early-discard`, `narrow-outputs` or `depth-first`. It is a measuring tool, off by default, and makes nothing faster. [Compare a shader patch within one launch](Capture.md#compare-a-shader-patch-within-one-launch).
+
+- A pipeline that the patch changes gets a second version. The renderer makes both before the game receives the pipeline, never at a first draw, so creation takes longer. Each one also takes memory, between 0.05 and 0.2 MB in a fixture. If the converted code is the same, there is no second pipeline. The log counts them and the time in `LABVERSIONS` lines.
+- Command lists hold both versions. The queue picks one when a list arrives, and only a present can change the choice. So a frame never mixes them, even if a list was recorded frames ago or runs again.
+- Indirect draws take the pipeline of their pass, so they use the same version. D3D12 bundles are not implemented here. Pipelines with geometry or tessellation shaders have one version.
+- A pipeline that the comparison leaves out follows the patch's own option, such as `DXMT_LAB_ZERO_ALPHA`. If macOS refuses the second version, which the log counts as `refused`, the pipeline stays without the patch in every frame.
+- `DXMT_LAB_SHADER_ABBA_ONLY` limits the comparison to pixel shaders, by the 8 digits that a recording shows, with commas between them. Use it for `narrow-outputs`, which changes most pipelines.
+- `depth-first` also needs `DXMT_LAB_DEPTH_FIRST=1`. [Patch 78](#the-depth-before-the-effect) makes both forms of its pipelines anyway, so nothing is added. Only the draws that can use the second form take turns.
+
+Without the setting, no pipeline, command or shader changes.
+
+## Quads without indices
+
+*Pending review. Not in a released build.*
+
+A game can draw quads from the vertex number alone, with six corners for each. Two of the six are the same places as two others, but Metal cannot know that and runs the vertex shader for all six. Trails and ribbons can have tens of thousands of such corners.
+
+[Patch 84](patches/84-quad-reuse.patch) and its [proof](quad_corners.hpp) find vertex shaders in which corner 4 always gives the same as corner 2, and corner 5 the same as corner 1. Their draws then share one index buffer, `0 1 2 3 2 1` and so on, and Metal uses the finished corners again. `DXMT_LAB_QUAD_REUSE=1` turns it on. It is off by default. `abba` takes turns for whole frames: 11 presents without, 22 with it and 11 without.
+
+- **What counts as proof:** the shader uses the vertex number only minus the first one, and that only divided by 6 or as the remainder. The pass follows the code once for each of the two corners. Every number that depends on the corner must come out the same, from whole numbers and choices alone. It never works out a fraction itself, so rounding on the GPU cannot make it wrong. A shader that writes to memory or that the pass does not understand keeps its usual draw.
+- **Which draws:** triangle lists without indices, from 6 to 65,532 corners for each instance. The first vertex, the first instance, the vertex and triangle numbers and flat values stay the same. Indexed, indirect and mesh shader draws do not change, and neither does anything with geometry, tessellation or stream output.
+- **What it costs:** one buffer of 128 KiB, made when the game starts. The first launch with it converts the vertex shaders again. It adds no pipelines and no Metal shaders.
+
+In [the fixture](RUN.md#quads-that-repeat-corners), every pixel stays the same. The gain depends on how costly the vertex shader is. The effect in a real fight has not been measured. A game that brings its own indices gains nothing. The launch report says how many draws took part.
 
 ## Compressed HDR targets
 

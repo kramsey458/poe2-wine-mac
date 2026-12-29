@@ -53,7 +53,7 @@ def bind(root):
 def recipe():
     files = [HERE / name for name in ("run.py", "report.py", "build.py", "llvm.py",
                                       "wine-grid.patch", "present_lead.hpp", "shader_cache.hpp",
-                                      "stage_store.h", "narrow_varyings.hpp")]
+                                      "stage_store.h", "narrow_varyings.hpp", "quad_corners.hpp", "depth_first.hpp", "count_pixels.hpp")]
     # The draw probe includes the pattern and shader headers. The dxil case
     # extracts HLSL from filter-dxil.cpp and compiles it with the pinned DXC.
     fixtures = [probe.SOURCES[case] for case in CASES] + ["pattern.h", "shaders.h"]

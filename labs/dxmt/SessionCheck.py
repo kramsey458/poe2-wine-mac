@@ -730,17 +730,22 @@ class Record(Case):
     # One setting each: option, setting, value.
     PLAIN = (
         ("pixels", "PASSES_PIXELS", "1"),
+        ("depth-count", "DEPTH_COUNT", "1"),
         ("wait-log", "LEAD_LOG", "1"),
         ("zero-alpha", "ZERO_ALPHA", "1"),
         ("early-discard", "EARLY_DISCARD", "1"),
         ("narrow-outputs", "NARROW_OUTPUTS", "1"),
+        ("depth-first", "DEPTH_FIRST", "1"),
     )
-    # What the set for heavy fights turns on.
-    FIGHTS = dict(NEAR_ZERO="1", PACKED_COLOR="1", ZERO_ALPHA="1", EARLY_DISCARD="1", VERTEX_WAITS="1")
+    # What the sets for heavy fights turn on.
+    FIGHTS = {"fights2": ("NEAR_ZERO", "PACKED_COLOR", "ZERO_ALPHA", "EARLY_DISCARD", "VERTEX_WAITS"),
+              "fights3": ("NEAR_ZERO", "PACKED_COLOR", "ZERO_ALPHA", "EARLY_DISCARD", "VERTEX_WAITS", "EVEN_STARTS", "NARROW_OUTPUTS", "QUAD_REUSE", "DEPTH_FIRST")}
     # A setting that is 1, or takes turns with abba.
     TURNS = (
         ("VERTEX_WAITS", "vertex-waits", "vertex-waits-abba"),
         ("FRESH_PACING", "fresh-pacing", "fresh-pacing-abba"),
+        ("EVEN_STARTS", "even-starts", "even-starts-abba"),
+        ("QUAD_REUSE", "quad-reuse", "quad-reuse-abba"),
     )
 
     def test_options_are_named_and_need_a_build_that_knows_them(self):
@@ -753,7 +758,7 @@ class Record(Case):
         for name, setting in (("stalls", "STALLS"), ("pauses", "PAUSES"), ("record-reads", "RECORDS"), ("near-zero-reads", "NEAR_ZERO"), ("packed-color", "PACKED_COLOR"),
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
                               *((name, setting) for name, setting, value in self.PLAIN), *((name, "EFFECT_TILES") for name in session.SPRITES),
-                              *((name, setting) for setting, *names in self.TURNS for name in names)):
+                              *((name, setting) for setting, *names in self.TURNS for name in names), *((name, "SHADER_ABBA") for name in session.VERSIONS[:3]), (session.VERSIONS[3], "DEPTH_FIRST")):
             self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
@@ -772,26 +777,33 @@ class Record(Case):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
         for name in session.SPRITES:
             self.refused(f"packed-color or {name}, not both", "record", "idle", "--option", name, "--option", "packed-color")
-        turning = ["effect-tiles-abba", *(pair[1] for setting, *pair in self.TURNS)]
+        turning = ["effect-tiles-abba", *(pair[1] for setting, *pair in self.TURNS), *session.VERSIONS]
         for a, b in (*itertools.combinations(turning, 2), *(pair for setting, *pair in self.TURNS)):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
+        for a, b in itertools.combinations(session.EVEN, 2):
+            self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
+        for name, value in zip(session.EVEN[2:], ("full", "tail")):
+            self.run_tool("record", "none", "--option", name)
+            self.assertEqual(self.env["DXMT_LAB_EVEN_STARTS"], value)
         # Every option together, except those that exclude each other. Each one that takes turns has its own launch.
         for mode, other, reads, setting, off, tiles, value, taking in (
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", None, None, None),
-                *(("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1", setting) for setting, *names in self.TURNS),
+                *(("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles", "1", setting) for setting in (*(turn[0] for turn in self.TURNS), *session.VERSIONS)),
                 ("verify", "reuse", "near-zero-reads", "RECORDS", "NEAR_ZERO", "effect-tiles-dry", "dry", None),
                 ("reuse", "verify", "record-reads", "NEAR_ZERO", "RECORDS", "effect-tiles-abba", "abba", None)):
-            left_out = {"stage-store-" + other, reads, *session.SPRITES} - {tiles}
+            left_out = {"stage-store-" + other, reads, *session.SPRITES, *session.VERSIONS} - {tiles, taking}
             left_out.update(pair[setting != taking] for setting, *pair in self.TURNS)
-            left_out.update(["fights2", "packed-color"] if tiles else [])
-            left_out.update(["lead-abba"] if taking == "FRESH_PACING" else [])
+            left_out.update([*self.FIGHTS, "packed-color"] if tiles else [])
+            left_out.update(["even-starts-full", "even-starts-tail"])  # Other values of the same setting.
+            left_out.update(["lead-abba"] if taking in ("FRESH_PACING", "EVEN_STARTS") else [])
             out = self.run_tool("record", "idle", *(x for n in sorted(set(session.OPTIONS) - left_out) for x in ("--option", n)))
             self.assertEqual([self.env.get("DXMT_LAB_" + x) for x in (setting, off, "PACKED_COLOR", "BUFFER_GROUPS", "LEAD", "EFFECT_TILES", "TILE_LAYOUTS")],
-                             ["1", None, None if tiles else "1", "1", "1" if taking == "FRESH_PACING" else "abba", value, "tested" if tiles else None])
+                             ["1", None, None if tiles else "1", "1", "1" if taking in ("FRESH_PACING", "EVEN_STARTS") else "abba", value, "tested" if tiles else None])
             for name, plain, text in self.PLAIN:
                 self.assertEqual(self.env.get("DXMT_LAB_" + plain), text, name)
             for turning, *names in self.TURNS:
                 self.assertEqual(self.env.get("DXMT_LAB_" + turning), "abba" if turning == taking else "1", names)
+            self.assertEqual(self.env.get("DXMT_LAB_SHADER_ABBA"), taking.partition("=")[2] if taking in session.VERSIONS else None)
             self.assertIn(f" DXMT_LAB_{setting}=1 ", (self.p.logs / "Game.log").read_text().rpartition("LABRUN ")[2])
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE"], mode)
             self.assertEqual(self.env["DXMT_LAB_STAGE_STORE_PATH"], str(self.p.root / "Home/Stages"))
@@ -803,7 +815,7 @@ class Record(Case):
         self.assertIn("Recorded " + self.env["DXMT_LAB_STALLS"], out)
         self.assertNotIn("WARNING", out)
         self.run_tool("record", "none")
-        settings = {"STAGE_STORE", "GROUP_LOG", "RECORDS", "NEAR_ZERO", "PACKED_COLOR", "EFFECT_TILES", "TILE_LAYOUTS"}
+        settings = {"STAGE_STORE", "GROUP_LOG", "RECORDS", "NEAR_ZERO", "PACKED_COLOR", "EFFECT_TILES", "TILE_LAYOUTS", "SHADER_ABBA", "SHADER_ABBA_ONLY"}
         settings.update(setting for name, setting, value in self.PLAIN)
         settings.update(setting for setting, *names in self.TURNS)
         self.assertFalse({"DXMT_LAB_" + x for x in settings} & set(self.env))
@@ -825,26 +837,29 @@ class Record(Case):
             return {k[9:]: v for k, v in self.env.items() if k.startswith("DXMT_LAB_") and "/" not in v}, told
 
         plain, _ = settings()
-        self.assertFalse(set(self.FIGHTS) & set(plain))
-        chosen, told = settings("fights2")
-        self.assertEqual(chosen, {**plain, **self.FIGHTS})
-        for name, value in self.FIGHTS.items():
-            self.assertIn(f" DXMT_LAB_{name}={value}", told)
-        # One part of the set can take turns while the others stay on.
-        for setting, single, option in self.TURNS:
-            if setting in self.FIGHTS:
-                for order in ((option, "fights2"), ("fights2", option)):
-                    self.assertEqual(settings(*order)[0], {**plain, **self.FIGHTS, setting: "abba"})
-        for other in ("record-reads", *session.SPRITES):
-            self.refused(f"{other} or fights2, not both" if other == "record-reads" else f"fights2 or {other}, not both",
-                         "record", "idle", "--option", "fights2", "--option", other)
+        for name, parts in self.FIGHTS.items():
+            fight = dict.fromkeys(parts, "1")
+            self.assertFalse(set(fight) & set(plain))
+            chosen, told = settings(name)
+            self.assertEqual(chosen, {**plain, **fight})
+            for part in parts:
+                self.assertIn(f" DXMT_LAB_{part}=1", told)
+            # One part of the set can take turns while the others stay on. Pacing and counting are no parts, but run beside them.
+            for setting, single, option in self.TURNS:
+                for order in ((option, name), (name, option)):
+                    self.assertEqual(settings(*order)[0], {**plain, **fight, setting: "abba"})
+            self.assertEqual(settings(name, "fresh-pacing", "depth-count")[0], {**plain, **fight, "FRESH_PACING": "1", "PASSES_PIXELS": "1", "DEPTH_COUNT": "1"})
+            for other in ("record-reads", *session.SPRITES):
+                self.refused(f"{other} or {name}, not both" if other == "record-reads" else f"{name} or {other}, not both",
+                             "record", "idle", "--option", name, "--option", other)
 
     def test_a_build_without_one_part_of_the_fight_set_is_refused(self):
         self.run_tool("remove")
         self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d
                          if k.startswith("DXMT_") and k != "DXMT_LAB_VERTEX_WAITS"])
         self.prepare()
-        self.refused("does not know DXMT_LAB_VERTEX_WAITS.", "record", "idle", "--option", "fights2")
+        for name in self.FIGHTS:
+            self.refused("does not know DXMT_LAB_VERTEX_WAITS.", "record", "idle", "--option", name)
 
     def test_lead_abba_replaces_one_launcher_setting(self):
         lead = lambda: [self.env.get("DXMT_LAB_" + x) for x in ("LEAD", "HEAP_LEAD", "TEXTURE_LEAD")]
@@ -853,7 +868,7 @@ class Record(Case):
         self.assertEqual((lead(), logged()), (["abba", "1", "1"], ["DXMT_LAB_LEAD=abba"]))
         self.run_tool("record", "none")
         self.assertEqual((lead(), logged()), (["1", "1", "1"], ["DXMT_LAB_LEAD=1"]))
-        self.assertEqual([p for p in session.APART if "lead-abba" in p], [("lead-abba", "fresh-pacing-abba")])
+        self.assertEqual([p for p in session.APART if "lead-abba" in p], [("lead-abba", "fresh-pacing-abba"), ("lead-abba", "even-starts-abba")])
         self.refused("lead-abba or fresh-pacing-abba, not both", "record", "blocks", "--option", "fresh-pacing-abba", "--option", "lead-abba")
 
     def test_fresh_pacing_is_off_until_chosen(self):
@@ -867,6 +882,54 @@ class Record(Case):
             self.assertIn(f"Option {option}: DXMT_LAB_FRESH_PACING={value}", self.run_tool("record", "paced", "--option", option))
             self.assertEqual((pacing(), self.env["POE_WINE_TWO"]), (value, "1"))
         self.refused("fresh-pacing or fresh-pacing-abba, not both", "record", "none", *(x for n in session.PACED for x in ("--option", n)))
+
+    def test_one_shader_patch_takes_turns_for_all_or_for_named_shaders(self):
+        chosen = lambda: [self.env.get("DXMT_LAB_" + x) for x in ("SHADER_ABBA", "SHADER_ABBA_ONLY", "NARROW_OUTPUTS", "ZERO_ALPHA")]
+        self.run_tool("remove")
+        self.make_build([k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d if k.startswith("DXMT_")])
+        self.prepare()
+        self.refused("does not know DXMT_LAB_SHADER_ABBA_ONLY.", "record", "idle", "--option", "shader-abba=zero-alpha:0123abcd")
+        self.run_tool("record", "none")
+        self.assertEqual(chosen(), [None] * 4)
+        # The patch's own option may stay on. It decides for all pipelines that have one version.
+        self.run_tool("record", "turns", "--option", "shader-abba=zero-alpha", "--option", "fights2")
+        self.assertEqual(chosen(), ["zero-alpha", None, None, "1"])
+        self.run_tool("remove")
+        self.make_build([*(k for d in (session.LAUNCHER, session.RECORDER, *session.OPTIONS.values()) for k in d if k.startswith("DXMT_")), "DXMT_LAB_SHADER_ABBA_ONLY"])
+        self.prepare()
+        named = "shader-abba=narrow-outputs:0123abcd,4567cdef"
+        out = self.run_tool("record", "turns", "--option", named)
+        self.assertIn(f"Option {named}: DXMT_LAB_SHADER_ABBA=narrow-outputs DXMT_LAB_SHADER_ABBA_ONLY=0123abcd,4567cdef\n", out)
+        self.assertEqual(chosen(), ["narrow-outputs", "0123abcd,4567cdef", None, None])
+        self.assertIn(" DXMT_LAB_SHADER_ABBA=narrow-outputs DXMT_LAB_SHADER_ABBA_ONLY=0123abcd,4567cdef ", (self.p.logs / "Game.log").read_text())
+        self.assertIn("Shader versions: no pipeline got two.", out)
+        for other in (session.VERSIONS[0], session.VERSIONS[0] + ":0123abcd", "vertex-waits-abba"):
+            for a, b in ((named, other), (other, named)):
+                self.refused(", not both", "record", "idle", "--option", a, "--option", b)
+        out = self.run_tool("record", "turns", "--option", "shader-abba=depth-first")  # Its two forms are always there, and it has a list of its own.
+        self.assertEqual([*chosen(), self.env["DXMT_LAB_DEPTH_FIRST"]], ["depth-first", None, None, None, "1"])
+        self.assertIn("Depth first: ", out)
+        self.assertNotIn("Shader versions", out)
+        many = ",".join(["0123abcd"] * 28)
+        self.assertEqual(session.option("shader-abba=early-discard:" + many), "shader-abba=early-discard:" + many)
+        self.assertLess(len(many), 260)
+        for bad in ("shader-abba", "shader-abba=", "shader-abba=depth-first:0123abcd", "shader-abba=zero-alpha:", "shader-abba=zero-alpha:0123ABCD", "shader-abba=zero-alpha:123",
+                    "shader-abba=zero-alpha:0123abcd,", "shader-abba=zero-alpha:0123abcd 4567cdef", "shader-abba=zero-alpha:" + many + ",0123abcd", "pixels:0123abcd", "fights2:"):
+            told = io.StringIO()
+            with contextlib.redirect_stderr(told), self.assertRaises(SystemExit):
+                self.run_tool("record", "idle", "--option", bad)
+            self.assertIn("is not an option. Choose from", told.getvalue())
+
+    def test_the_log_tells_how_many_pipelines_have_two_versions(self):
+        log, line = self.top / "versions.log", "LABVERSIONS pipelines={} made={} same={} refused={} ms={} longest_us={}"
+        def remark(first, *lines):
+            log.write_text(f"\nLABRUN a.bin driver=0 {first}\n" + "\n".join(lines) + "\nLABRUN b.bin driver=0 DXMT_LAB_LEAD=1\n" + line.format(999, 9, 9, 9, 9, 9) + "\n")
+            return [x for x in session.remarks(log, "a.bin") if x.startswith("Shader versions")]
+        self.assertEqual(remark("DXMT_LAB_LEAD=1", line.format(1, 1, 0, 0, 5, 5)), [])
+        self.assertEqual(remark("DXMT_LAB_SHADER_ABBA=zero-alpha", "info:  " + line.format(64, 60, 3, 1, 900, 51000) + "\r", line.format(32, 32, 0, 0, 100, 4000)),
+                         ["Shader versions: at least 60 pipelines have two, which took 900 ms in all and 51000 us for the slowest. "
+                          "The patch changes nothing in 3 more, and 1 could not get a second version."])
+        self.assertIn("no pipeline got two", remark("DXMT_LAB_SHADER_ABBA=zero-alpha")[0])
 
     def test_a_distrusted_store_is_named_without_its_folder(self):
         store, warning = self.p.root / "Home/Stages", "WARNING: a check found a wrong shader in the store"
@@ -939,12 +1002,16 @@ class Record(Case):
         self.run_tool("record", "idle")
 
     def test_the_memory_log_covers_the_launch_and_cannot_stop_it(self):
-        counts = iter(range(1000))
-        self.during = lambda: session.time.sleep(.2)
+        counts, looks = iter(range(1000)), []
+        def during():  # Beside a running game, macOS lets every short sleep of this test take 0.1 s.
+            end = session.time.monotonic() + 5
+            while len(looks) < 8 and session.time.monotonic() < end:
+                session.time.sleep(.02)
+        self.during = during
         real, stage = session.memory.log, []
         def quick(path):
             stage.append(len(self.tools))
-            return real(path, .02, lambda: session.memory.Sample(1, 2, 3, 1, next(counts), 0, 0, 0, 0))
+            return real(path, .02, lambda: looks.append(1) or session.memory.Sample(1, 2, 3, 1, next(counts), 0, 0, 0, 0))
         with mock.patch.object(session.memory, "log", quick):
             out = self.run_tool("record", "idle", "--option", "overlay")
         log, = self.p.logs.glob("Memory-*")
@@ -1027,6 +1094,41 @@ class Record(Case):
         self.assertEqual(said("Passes-e-1.bin"), ["Narrow outputs: at least 9 pipelines, 1 of them refused by Metal and made as usual."])
         self.assertIn("patch 79", said("Passes-e-2.bin")[0])
         self.assertEqual(said("Passes-e-3.bin"), [])
+
+    def test_depth_first_is_reported(self):
+        log = self.p.logs / "Game.log"
+        head = "\nLABRUN Passes-f-{}.bin DXMT_LAB_DEPTH_FIRST=1 x=1\n"
+        log.write_text(head.format(1) + "info:  LABDEPTH pipelines 2 refused 0\ninfo:  LABDEPTH pipelines 5 refused 1\r\ninfo:  LABDEPTH passes 1 read 1 written 0 cleared 0 unreadable 0\n"
+                       "info:  LABDEPTH passes 64 read 60 written 3 cleared 0 unreadable 1\r\n" + head.format(2) + "info:  LABDEPTH pipelines 1 refused 0\n" + head.format(3)
+                       + "\nLABRUN Passes-f-4.bin x=1\ninfo:  LABDEPTH pipelines 2 refused 0\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Depth first")]
+        self.assertEqual(said("Passes-f-1.bin"), ["Depth first: at least 5 pipelines, 1 of them refused by Metal and made as usual. At least 64 passes, 60 of them read the depth buffer."])
+        self.assertEqual(said("Passes-f-2.bin"), ["Depth first: at least 1 pipelines, 0 of them refused by Metal and made as usual. No pass drew with one."])
+        self.assertIn("patch 78", said("Passes-f-3.bin")[0])
+        self.assertEqual(said("Passes-f-4.bin"), [])
+
+    def test_counted_pixels_are_reported(self):
+        log = self.p.logs / "Game.log"
+        log.write_text("\nLABRUN Passes-e-1.bin DXMT_LAB_DEPTH_COUNT=1 x=1\ninfo:  LABFATES pipelines=1 early=0 refused=0 ms=3\n"
+                       "info:  LABFATES pipelines=8 early=2 refused=0 ms=41\r\ninfo:  LABFATES pipelines=9 early=2 refused=1 ms=41\n"
+                       "\nLABRUN Passes-e-2.bin DXMT_LAB_DEPTH_COUNT=1 x=1\n\nLABRUN Passes-e-3.bin x=1\ninfo:  LABFATES pipelines=1 early=0 refused=0 ms=3\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Pixel counts")]
+        self.assertEqual(said("Passes-e-1.bin"), ["Pixel counts: at least 9 pipelines on the list, 1 of them without a counting version. "
+                                                  "Making those versions took 41 ms. Read the counts with passes.py --fates."])
+        self.assertIn("patch 83", said("Passes-e-2.bin")[0])
+        self.assertEqual(said("Passes-e-3.bin"), [])
+
+    def test_reused_corners_are_reported(self):
+        log = self.p.logs / "Game.log"
+        log.write_text("\nLABRUN Passes-f-1.bin DXMT_LAB_QUAD_REUSE=1 x=1\ninfo:  LABQUADS pipelines=1 repeat=0\ninfo:  LABQUADS pipelines=16 repeat=3\r\n"
+                       "info:  LABQUADS draws=1 vertices=600\ninfo:  LABQUADS draws=8 vertices=9600\nx LABQUADS draws=99 vertices=99\n"
+                       "\nLABRUN Passes-f-2.bin DXMT_LAB_QUAD_REUSE=abba x=1\ninfo:  LABQUADS pipelines=2 repeat=1\n"
+                       "\nLABRUN Passes-f-3.bin DXMT_LAB_QUAD_REUSE=1 x=1\n\nLABRUN Passes-f-4.bin x=1\ninfo:  LABQUADS pipelines=2 repeat=1\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Quads")]
+        self.assertEqual(said("Passes-f-1.bin"), ["Quads: 3 of at least 16 pipelines repeat two corners. At least 8 draws with 9600 vertices took part."])
+        self.assertIn("No draw took part", said("Passes-f-2.bin")[0])
+        self.assertIn("patch 84", said("Passes-f-3.bin")[0])
+        self.assertEqual(said("Passes-f-4.bin"), [])
 
     def test_full_screen_is_reported(self):
         log = self.p.logs / "Game.log"

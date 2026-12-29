@@ -20,7 +20,12 @@ OPTIONS = (  # shader options of our patches in the order of their bits, after t
     "SRV_NEAR_ZERO",  # 57
     "ZERO_ALPHA",  # 75
     "EARLY_DISCARD",  # 77
+    "DEPTH_FIRST",  # 78
+    "DEPTH_LESS",  # 78
     "NARROW_VARYINGS",  # 79
+    "COUNT_PIXELS",  # 83
+    "COUNT_EARLY",  # 83
+    "QUAD_CORNERS",  # 84
 )
 FLAGS = 5 + len(OPTIONS)
 VARIANTS, STORED, SHADERS = 54 + FLAGS, 50 + FLAGS, 6

@@ -58,6 +58,11 @@ SOURCE_PATCHES = (
     "79-narrow-outputs",
     "76-vertex-waits",
     "80-fresh-pacing",
+    "81-even-starts",
+    "84-quad-reuse",
+    "78-depth-first",
+    "82-shader-abba",
+    "83-depth-count",
 )
 
 
@@ -154,7 +159,10 @@ def apply_series(source, *, from_source):
         # Only these local headers are new. Keep the patch parser restricted
         # to edits of existing files and never replace an upstream file here.
         for name, folder in (("present_lead.hpp", "src/d3d12"), ("shader_cache.hpp", "src/d3d12"),
-                             ("stage_store.h", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms")):
+                             ("stage_store.h", "src/winemetal/unix"), ("narrow_varyings.hpp", "src/airconv/transforms"),
+                             ("depth_first.hpp", "src/airconv/transforms"),
+                             ("count_pixels.hpp", "src/airconv/transforms"),
+                             ("quad_corners.hpp", "src/airconv/transforms")):
             header = PATCH_DIR.parent / name
             regular(header)
             with (source / folder / name).open("xb") as dst:

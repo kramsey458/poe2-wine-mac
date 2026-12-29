@@ -26,6 +26,7 @@ BUFFER = struct.Struct("<4Q2I")
 ROW = struct.Struct("<4B2H4B2I10H6IQ2I4Q")
 PSO = struct.Struct("<2H5I")
 COPY = struct.Struct("<5H2BIQ")
+FATE = struct.Struct("<6I")
 MAGIC, VERSION, FRAME = b"LABPASS2", 1, 0x46534150
 RUN = re.compile(rb"^LABRUN (\S+) ([\w./= -]+)$", re.M)
 HINTS = re.compile(rb"LABHINTS presents=(\d+) discards=(\d+) aliases=(\d+)")
@@ -35,8 +36,15 @@ AMBIGUOUS = b"LABHITCH ambiguous=1"
 CAUSE = re.compile(rb"LABGAP n=(\d+) cause=([\w+.-]+)((?: \w+=[\w.+-]+)*)")
 KEPT, SLOW, PAUSED, NO_STORE, OVERFLOW, LIMIT, NO_DISPLAY, DROPPED, UNFINISHED, GPU_ERROR, NO_BUFFER, COUNTED = [
     1 << i for i in range(12)]
+FIRST, SECOND = 1 << 12, 1 << 13  # Since patch 82: which version of its pipelines this frame used, without or with the compared patch.
+TESTED = 1 << 14  # Since patch 83: some pixel shaders counted their pixels.
 RESOLVE, SMALL_TILES, DEPTH_PLACED = 8, 2, 16
 EARLY = 32  # Since patch 76: the vertices have their own fence, so they can run beside earlier passes.
+HELD = 64  # Patch 81: they also wait for the pixels of the pass eight places in front.
+# Since patch 84, beside the blend state of a pipeline: how its draws in this pass named their vertices. By number alone, with the game's
+# indices, or with the shared ones for quads. None of the three: an older recording, indirect draws or mesh shaders.
+NUMBERED, INDEXED, QUADS = 1 << 10, 1 << 11, 1 << 12
+QUADS_OFF, QUADS_ON = 1 << 12, 1 << 13  # Frames: with --option quad-reuse-abba, how the draws that can reuse corners were made.
 WHOLE, COPY_SOURCE, COPY_TARGET, SOURCE_PLACED, TARGET_PLACED = [1 << i for i in range(5)]
 PACKED = 92 # R11G11B10_FLOAT
 HELD_MS = 4.5
@@ -52,6 +60,9 @@ Head = namedtuple("Head", HEAD_NAMES)
 Pass = namedtuple("Pass", "kind queue buffer width height samples layers flags load store formats draws indirect switches "
                           "blended depth_writes instances vertices shaders pipelines times placed", defaults=(0,))
 Copy = namedtuple("Copy", "row width height source target flags level count pixels")
+# What became of the pixels of one shader: dropped by the test against the scene, by a test of alpha, by another test
+# in the shader, by the depth test, or on screen. early: the depth test ran first, so entered and hidden leave out what it dropped.
+Fate = namedtuple("Fate", "entered scene alpha other hidden landed early")
 
 
 def mix(h):
@@ -59,6 +70,13 @@ def mix(h):
     h = (h ^ h >> 33) * 0xff51afd7ed558ccd & mask
     h = (h ^ h >> 33) * 0xc4ceb9fe1a85ec53 & mask
     return h ^ h >> 33
+
+
+def version(head):
+    """With --option shader-abba: False for a frame without the compared patch, True for one with it, "both" should a frame ever mix them.
+
+    None if no pipeline of the frame has two versions."""
+    return {0: None, FIRST: False, SECOND: True}.get(head.flags & (FIRST | SECOND), "both")
 
 
 class Frame:
@@ -107,7 +125,24 @@ class Frame:
         h = self.head
         if self.source is None or not h.flags & COUNTED:
             return None
-        return list(struct.unpack_from(f"<{h.psos}Q", self.source, self.offset + h.bytes - 8 * h.psos))
+        return list(struct.unpack_from(f"<{h.psos}Q", self.source, self.offset + h.bytes - counted(h)))
+
+    def fates(self):
+        """A Fate or None for each entry of psos(). None if the recorder did not test this frame."""
+        h = self.head
+        if self.source is None or not (h.flags & COUNTED and h.flags & TESTED):
+            return None
+        out = []
+        for i in range(h.psos):
+            entered, scene, alpha, other, landed, flags = FATE.unpack_from(self.source, self.offset + h.bytes + (i - h.psos) * FATE.size)
+            left = entered - scene - alpha - other
+            out.append(Fate(entered, scene, alpha, other, 0 if flags & 2 else left - landed, left if flags & 2 else landed, bool(flags & 2)) if flags & 1 else None)
+        return out
+
+
+def counted(h):
+    """Bytes of the counts behind a frame."""
+    return (8 + (FATE.size if h.flags & TESTED else 0)) * h.psos if h.flags & COUNTED else 0
 
 
 class Capture:
@@ -134,7 +169,7 @@ def read_binary(data):
     while at + HEAD.size <= size:
         h = Head(*HEAD.unpack_from(data, at))
         want = HEAD.size + h.buffers * BUFFER.size + h.rows * ROW.size + h.psos * PSO.size + h.copies * COPY.size
-        want += 8 * h.psos if h.flags & COUNTED else 0
+        want += counted(h)
         if h.magic != FRAME or h.bytes != want or h.ticket <= prior or h.buffers > 128 or h.rows > 1024 or h.psos > 4096 or h.copies > 256:
             raise ValueError(f"Damaged frame record at byte {at}.")
         if at + want > size:
@@ -449,15 +484,21 @@ def compare(before, after):
     return out
 
 
+def indexed(state):
+    """How the draws named their vertices: "no", "yes", "quads" or several of them. "" if the recording does not say."""
+    return " and ".join(word for bit, word in ((NUMBERED, "no"), (INDEXED, "yes"), (QUADS, "quads")) if state & bit)
+
+
 def pipelines(before, after):
     """Mean draws a frame by pixel or compute shader. Counts only: Metal cannot time a draw on this GPU."""
-    sides = []
+    sides, named = [], defaultdict(int)
     for frames in (before, after):
         total = defaultdict(lambda: [0, 0, 0])
         for f in frames:
             rows = f.rows()
             for row, state, shader, _, draws, _, vertices in f.psos():
                 v = total[KINDS[rows[row].kind], shader]
+                named[KINDS[rows[row].kind], shader] |= state
                 v[0] += draws / len(frames)
                 v[1] += vertices / len(frames)
                 v[2] |= state & 0xff
@@ -465,7 +506,53 @@ def pipelines(before, after):
     a, b = sides
     order = sorted(set(a) | set(b), key=lambda k: a[k][0] - b[k][0])
     return [dict(kind=k[0], shader=f"{k[1]:08x}", before=a[k][0], after=b[k][0], vertices_before=a[k][1],
-                 vertices_after=b[k][1], blended=bool(a[k][2] or b[k][2])) for k in order]
+                 vertices_after=b[k][1], blended=bool(a[k][2] or b[k][2]), indexed=indexed(named[k])) for k in order]
+
+
+def fates(frames):
+    """What became of the pixels of each tested shader, by the size of the pass: [(shader, width, height, frames, Fate)]."""
+    out = {}
+    for f in frames:
+        found = f.fates()
+        for p, x in zip(f.psos(), found or ()):
+            if x:
+                r = f.rows()[p[0]]
+                v = out.setdefault((p[2], r.width, r.height), [set(), [0] * 6, x.early])
+                v[0].add(f.head.ticket)
+                v[1] = [a + b for a, b in zip(v[1], x)]
+    return sorted(((*key, len(seen), Fate(*sums, early)) for key, (seen, sums, early) in out.items()), key=lambda v: -v[4].entered)
+
+
+def unseen(frames):
+    """{shader: samples on screen that the counter of a tested shader did not see}.
+
+    Prepared draws and pipelines that write depth or stencil run without that counter, but the usual count of the shader has them.
+    """
+    kinds, out = {p[2] for f in frames for p, x in zip(f.psos(), f.fates()) if x}, defaultdict(int)
+    for f in frames:
+        rows = f.rows()
+        for p, x, n in zip(f.psos(), f.fates(), f.covered()):
+            if p[2] in kinds and rows[p[0]].samples < 2:  # With several samples, a pixel counts more than once here.
+                seen = 0 if x is None else x.entered if x.early else x.landed  # Early: also what the shader then dropped.
+                out[p[2]] += max(0, n - seen)
+    return {k: n for k, n in out.items() if n}
+
+
+def show_fates(capture, frames, out):
+    """The tested frames among these. Their GPU times include the counting, so no time stands here."""
+    tested = [f for f in frames if f.fates() is not None]
+    if not tested:
+        raise ValueError("No tested frame there. Record with --option depth-count and choose a longer part.")
+    print(f"{len(tested)} tested frames, one in {len(frames) / len(tested):.0f}. Thousand pixels a tested frame, then what stopped them:", file=out)
+    print(f"{'shader':10}{'pass':>12}{'frames':>8}{'entered':>10}{'scene %':>9}{'alpha %':>9}{'other %':>9}{'depth %':>9}{'landed %':>10}", file=out)
+    for shader, w, h, n, x in fates(tested):
+        part = lambda v: f"{100 * v / x.entered:.1f}" if x.entered else "-"
+        print(f"{shader:08x}{'*' if x.early else ' '} {f'{w}x{h}':>12}{n:>8}{x.entered / 1e3 / len(tested):>10.1f}{part(x.scene):>9}{part(x.alpha):>9}"
+              f"{part(x.other):>9}{'-' if x.early else part(x.hidden):>9}{part(x.landed):>10}", file=out)
+    if any(x.early for *_, x in fates(tested)):
+        print("* The depth test runs before this shader, so pixels that it stopped are not among those entered.", file=out)
+    for shader, n in sorted(unseen(tested).items()):
+        print(f"INCOMPLETE: {shader:08x} put {n / 1e3 / len(tested):.1f} thousand more pixels on screen in a tested frame, by draws without the counter.", file=out)
 
 
 def targets(frames):
@@ -631,7 +718,7 @@ def losses(capture):
                 sampled_due=len(due), sampled_kept=sum(x.kept for x in due),
                 missed_passes=sum(x.head.missed_rows for x in f), untimed_passes=sum(x.head.untimed for x in f),
                 passes=sum(x.head.rows for x in f), missed_pipelines=sum(x.head.missed_psos for x in f),
-                missed_copies=sum(x.head.missed_copies for x in f), unusable=sum(x.kept and not complete(x.head) for x in f), torn_bytes=capture.torn, **count)
+                missed_copies=sum(x.head.missed_copies for x in f), unusable=sum(x.kept and not x.head.flags & TESTED and not complete(x.head) for x in f), torn_bytes=capture.torn, **count)
 
 
 def busy_check(frames):
@@ -679,8 +766,11 @@ def divide(capture):
 
 
 def complete(head):
-    """Whether every pass of the frame was recorded and timed. A full pipeline or copy list does not change that."""
-    return not head.flags & GPU_ERROR and not (head.flags & OVERFLOW and (
+    """Whether every pass of the frame was recorded and timed. A full pipeline or copy list does not change that.
+
+    A tested frame spent GPU time on counting, so its times do not count.
+    """
+    return not head.flags & (GPU_ERROR | TESTED) and not (head.flags & OVERFLOW and (
         head.missed_rows or head.untimed or head.flags & NO_BUFFER))
 
 
@@ -1033,7 +1123,7 @@ def show(r, top, out, whole=True):
     say("\nShaders with the largest rise in draws a frame (counts, not cost)")
     for s in r["shaders"][:top]:
         if s["after"] >= s["before"] + .05:
-            say(f"{s['kind']:>7} {s['shader']} {s['before']:8.1f} > {s['after']:8.1f}{' blended' if s['blended'] else ''}")
+            say(f"{s['kind']:>7} {s['shader']} {s['before']:8.1f} > {s['after']:8.1f}{' blended' if s['blended'] else ''}{', indices: ' + s['indexed'] if s['indexed'] else ''}")
     say(f"\nHeaviest {len(r['heaviest'])} frames, with the passes furthest above the quiet mean")
     for f in r["heaviest"]:
         say(f"t{f['ticket']} {f['at_s']:7.1f} s gpu {f['gpu_ms']:6.2f} interval {number(f['interval_ms'])} after GPU {number(f['after_gpu_ms'])} encode {f['encode_ms']:.2f} "
@@ -1052,6 +1142,7 @@ def main():
     p.add_argument("--frames", type=int, default=60)
     p.add_argument("--json", type=Path, help="also write every number to a new file")
     p.add_argument("--text", type=Path, help="only convert to LABPASS rows in a new file")
+    p.add_argument("--fates", action="store_true", help="only show what became of the pixels of the tested shaders, in all frames or in --combat")
     a = p.parse_args()
     try:
         if len(a.capture) > 1:
@@ -1068,6 +1159,10 @@ def main():
         if a.text:
             with open(a.text, "x") as f:
                 legacy_text(read(a.capture[0]), f)
+            return
+        if a.fates:
+            c = read(a.capture[0])
+            show_fates(c, pick(c, a.combat) if a.combat else c.frames, sys.stdout)
             return
         near = a.capture[0].with_name("Game.log")
         good, bad = usable(a.capture[0])

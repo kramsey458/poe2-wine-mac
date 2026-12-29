@@ -5,7 +5,8 @@ DXMT_LAB_LEAD=abba turns early vertex work off, on, on, off in blocks of 240
 presents. Each comparison uses two neighbouring blocks around one switch, and
 the order alternates, so slow drift cancels. The interval comes from the spread
 between those pairs, never from single frames, which are not independent.
-With --pacing it reads DXMT_LAB_FRESH_PACING=abba, which takes the same turns.
+With --pacing it reads DXMT_LAB_FRESH_PACING=abba, and with --even
+DXMT_LAB_EVEN_STARTS=abba. Both take the same turns.
 """
 import argparse
 import json
@@ -22,13 +23,14 @@ BLOCK, CYCLE = 240, 960
 SETTLE = 60     # Presents left out after every switch.
 PAIRS = 5       # Fewer say too little about their own spread.
 ON, OFF = .5, .1  # Share of passes with an early vertex stage that marks a frame as on or off.
-UNKNOWN = passes.PAUSED | passes.LIMIT | passes.GPU_ERROR | passes.NO_BUFFER | passes.UNFINISHED
+UNKNOWN = passes.PAUSED | passes.LIMIT | passes.GPU_ERROR | passes.NO_BUFFER | passes.UNFINISHED | passes.TESTED
 ROWS = (("gpu", "median", "GPU elapsed, median"), ("gpu", "mean", "GPU elapsed, mean"),
         ("interval", "mean", "Frame interval, mean"), ("interval", "median", "Frame interval, median"))
 
 # The age of a frame counts from its first commands. The game started it a little earlier.
 PACING = (("age", "median", "First command to screen, median"), ("age", "p95", "First command to screen, p95"),
           ("start", "p95", "Uneven starts, p95"), ("shown", "p95", "Uneven pictures, p95"), *ROWS[2:])
+EVEN = (*PACING[2:4], PACING[0], *ROWS)
 
 
 def switched_on(present):
@@ -90,13 +92,39 @@ def find_paced(frames):
     return dict(shift=shift, gain=gain(shift))
 
 
+def find_held(frames):
+    """The same for even starts, checked against the passes whose vertices waited for the pass eight places in front.
+
+    A frame without the pass that starts the rule looks alike on both sides, so only frames with one can show a miss.
+    """
+    marks = [(f.head.ticket - 1, any(r.flags & passes.HELD for r in f.rows())) for f in frames if f.kept and passes.complete(f.head)]
+    held = [n for n, on in marks if on]
+    if len(held) < 40:
+        raise ValueError("Too few frames with held vertices. Does the scene have the pass that starts the rule, "
+                         "and was this launch recorded with --option even-starts-abba?")
+    fit = lambda shift: sum(switched_on(n + shift) for n in held) / len(held)
+    best = fit(0)
+    shift = 0
+    if best < .98:
+        best = max(map(fit, range(CYCLE)))
+        near = [s for s in range(CYCLE) if fit(s) == best]
+        shift = near[len(near) // 2]
+    if best < .95:
+        raise ValueError(f"The blocks do not follow the switch. Only {best:.0%} of {len(held)} frames with held vertices agree.")
+    share = lambda want: statistics.fmean(on for n, on in marks if switched_on(n + shift) == want)
+    if len({switched_on(n + shift) for n, _ in marks}) < 2:
+        raise ValueError("This range holds one side of the switch only.")
+    return dict(shift=shift, agree=best, detailed=len(marks), held_on=share(True), held_off=share(False))
+
+
 def gather(frames, shift, settle=SETTLE):
     """{block number: {name: [ms]}} without the first presents after each switch."""
     out, prior, steps = {}, None, None
     for f in frames:
         h = f.head
         present = h.ticket - 1 + shift
-        hidden = h.flags & passes.DROPPED  # Never displayed, so neither interval next to it is one frame long.
+        # A frame that was never displayed makes both intervals next to it longer. So can one that spent time on counting its pixels.
+        hidden = h.flags & (passes.DROPPED | passes.TESTED)
         whole = prior and not hidden and prior.ticket + 1 == h.ticket and prior.shown and h.shown > prior.shown
         if present % BLOCK >= settle:
             b = out.setdefault(present // BLOCK, dict(gpu=[], interval=[], age=[], start=[], shown=[]))
@@ -165,11 +193,11 @@ def interval(values, level=.95, draws=4000, seed=1):
     return mean, min(mean - half, means[cut]), max(mean + half, means[-1 - cut])
 
 
-def compare(frames, settle=SETTLE, pacing=False):
-    found = find_paced(frames) if pacing else find_blocks(frames)
+def compare(frames, settle=SETTLE, pacing=False, even=False):
+    found = (find_held if even else find_paced if pacing else find_blocks)(frames)
     blocks = gather(frames, found["shift"], settle)
     out = []
-    for name, kind, title in PACING if pacing else ROWS:
+    for name, kind, title in EVEN if even else PACING if pacing else ROWS:
         p = pairs(blocks, name, kind, settle)
         row = dict(title=title, pairs=len(p))
         if len(p) >= PAIRS:
@@ -188,6 +216,9 @@ def show(r, out=sys.stdout):
     shifted = f", count shifted by {r['shift']}" if r["shift"] else ""
     if "gain" in r:
         say(f"Wait after Present: frames of the on blocks are {r['gain']:.1f} ms younger on average{shifted}.")
+    elif "held_on" in r:
+        say(f"Held vertices: in {r['held_on']:.0%} of the detailed frames of on blocks, {r['held_off']:.0%} in off blocks{shifted}. "
+            "Frames without the pass that starts the rule are alike on both sides.")
     else:
         say(f"Early vertex work: {r['early_on']:.0%} of the drawing passes in on blocks, {r['early_off']:.0%} in off blocks. "
             f"{r['agree']:.1%} of {r['detailed']} detailed frames match the blocks" + shifted +
@@ -210,13 +241,16 @@ def main():
     p.add_argument("--range", default="0:", help="where you stood still: seconds a:b after the first present, tickets ta:tb, or local time HH:MM:SS-HH:MM:SS")
     p.add_argument("--settle", type=int, default=SETTLE, help=f"presents to leave out after each switch, default {SETTLE}")
     p.add_argument("--pacing", action="store_true", help="the recording was made with --option fresh-pacing-abba")
+    p.add_argument("--even", action="store_true", help="the recording was made with --option even-starts-abba")
     p.add_argument("--json", type=Path, help="also write every pair to a new file")
     a = p.parse_args()
     try:
         if not 1 <= a.settle <= BLOCK // 2:
             raise ValueError(f"Leave out 1 to {BLOCK // 2} presents.")
+        if a.pacing and a.even:
+            raise ValueError("Choose --pacing or --even.")
         capture = passes.read(a.capture)
-        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle, a.pacing)
+        r = compare(passes.pick(capture, a.range) if capture.frames else [], a.settle, a.pacing, a.even)
         show(r)
         if a.json:
             with open(a.json, "x") as f:

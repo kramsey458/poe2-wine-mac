@@ -68,6 +68,9 @@ class Iteration(unittest.TestCase):
         put(script.parent / "shader_cache.hpp")
         put(script.parent / "stage_store.h")
         put(script.parent / "narrow_varyings.hpp")
+        put(script.parent / "depth_first.hpp")
+        put(script.parent / "count_pixels.hpp")
+        put(script.parent / "quad_corners.hpp")
         self.applied = 0
         driver.copy_pinned = self.copy_pinned
         driver.apply_series = self.apply_series

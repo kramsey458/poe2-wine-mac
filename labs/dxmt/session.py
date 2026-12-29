@@ -88,7 +88,7 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73. The zero alpha needs patch 75, the narrow outputs patch 79.
+# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73. The zero alpha needs patch 75, the narrow outputs patch 79, the depth first patch 78, the quads patch 84. The depth count needs patches 68 and 83.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
@@ -96,6 +96,10 @@ PACKED = "packed-color"
 SPRITES = ("effect-tiles", "effect-tiles-abba", "effect-tiles-dry")
 WAITS = ("vertex-waits", "vertex-waits-abba")
 PACED = ("fresh-pacing", "fresh-pacing-abba")
+EVEN = ("even-starts", "even-starts-abba", "even-starts-full", "even-starts-tail")
+# Patch 82. Behind a colon the first three can name the pixel shaders it is for: shader-abba=narrow-outputs:0123abcd,4567cdef
+VERSIONS = tuple("shader-abba=" + name for name in ("zero-alpha", "early-discard", "narrow-outputs", "depth-first"))
+QUADS = ("quad-reuse", "quad-reuse-abba")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -109,6 +113,7 @@ OPTIONS = {
     "read-log": dict(DXMT_LAB_GROUP_LOG="1"),
     PACKED: dict(DXMT_LAB_PACKED_COLOR="1"),
     "pixels": dict(DXMT_LAB_PASSES_PIXELS="1"),
+    "depth-count": dict(DXMT_LAB_PASSES_PIXELS="1", DXMT_LAB_DEPTH_COUNT="1"),  # Patch 83.
     "zero-alpha": dict(DXMT_LAB_ZERO_ALPHA="1"),
     # Without tested, patch 73 keeps the default tiles in every pass that stores depth, and that is nearly all of them.
     **{name: dict(DXMT_LAB_EFFECT_TILES=value, DXMT_LAB_TILE_LAYOUTS="tested") for name, value in zip(SPRITES, ("1", "abba", "dry"))},
@@ -117,19 +122,41 @@ OPTIONS = {
     "wait-log": dict(DXMT_LAB_LEAD_LOG="1"),
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     **{name: dict(DXMT_LAB_FRESH_PACING=value) for name, value in zip(PACED, ("1", "abba"))},
+    # Patch 81. All need DXMT_LAB_LEAD, which the launcher always sets.
+    **{name: dict(DXMT_LAB_EVEN_STARTS=value) for name, value in zip(EVEN, ("1", "abba", "full", "tail"))},
     "narrow-outputs": dict(DXMT_LAB_NARROW_OUTPUTS="1"),
+    **{name: dict(DXMT_LAB_SHADER_ABBA=name.partition("=")[2]) for name in VERSIONS[:3]},
+    VERSIONS[3]: dict(DXMT_LAB_SHADER_ABBA="depth-first", DXMT_LAB_DEPTH_FIRST="1"),  # Patch 78 has both forms ready, and its own list of shaders.
+    "depth-first": dict(DXMT_LAB_DEPTH_FIRST="1"),
+    **{name: dict(DXMT_LAB_QUAD_REUSE=value) for name, value in zip(QUADS, ("1", "abba"))},
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
-FIGHTS = "fights2"
-FIGHT_SET = (NEAR, PACKED, "zero-alpha", "early-discard", "vertex-waits")
-OPTIONS[FIGHTS] = {k: v for name in FIGHT_SET for k, v in OPTIONS[name].items()}
+FIGHTS = {"fights2": (NEAR, PACKED, "zero-alpha", "early-discard", "vertex-waits")}
+FIGHTS["fights3"] = (*FIGHTS["fights2"], "even-starts", "narrow-outputs", "quad-reuse", "depth-first")
+OPTIONS.update({name: {k: v for part in parts for k, v in OPTIONS[part].items()} for name, parts in FIGHTS.items()})
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 # Small tiles change nothing on targets that packed-color compresses, so use one of the two.
 # All that take turns would switch in the same frames, so that a recording could not tell them apart.
-TURNS = tuple(pair[1] for pair in (SPRITES, WAITS, PACED))
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), (RECORDS, FIGHTS), *itertools.product((PACKED, FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, *itertools.combinations(TURNS, 2),
-         ("lead-abba", PACED[1]))  # Both take the same turns of 240 frames.
+TURNS = (*(pair[1] for pair in (SPRITES, WAITS, PACED, EVEN, QUADS)), *VERSIONS)
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), *((RECORDS, name) for name in FIGHTS), *itertools.product((PACKED, *FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, QUADS, *itertools.combinations(EVEN, 2), *itertools.combinations(TURNS, 2),
+         ("lead-abba", PACED[1]), ("lead-abba", EVEN[1]))  # They take the same turns of 240 frames.
+
+
+def option(text):
+    """An option as it was typed, if it is one."""
+    name, colon, shaders = text.partition(":")
+    # The renderer cannot read a setting of 260 characters or more. It would then compare every pipeline.
+    if name not in OPTIONS or colon and not (name in VERSIONS[:3] and re.fullmatch("[0-9a-f]{8}(,[0-9a-f]{8}){0,27}", shaders)):
+        raise argparse.ArgumentTypeError(f"{text!r} is not an option. Choose from {', '.join(sorted(OPTIONS))}. Behind {', '.join(VERSIONS[:3])} "
+                                         "you can list up to 28 pixel shaders after a colon, by the 8 digits that a recording shows, with commas between them.")
+    return text
+
+
+def settings(chosen):
+    """What one option sets."""
+    name, _, shaders = chosen.partition(":")
+    return {**OPTIONS[name], **(dict(DXMT_LAB_SHADER_ABBA_ONLY=shaders) if shaders else {})}
 
 
 def require(ok, message):
@@ -448,8 +475,8 @@ def base_environment(p, mark):
 def game_environment(p, mark, run, chosen):
     """(environment, the settings worth logging). Values with a path stay out of the log."""
     extra = {**LAUNCHER, **RECORDER}
-    for name in sorted(chosen, key=lambda n: n != FIGHTS):  # The set first.
-        extra.update(OPTIONS[name])
+    for name in sorted(chosen, key=lambda n: n not in FIGHTS):  # The sets first.
+        extra.update(settings(name))
     logged = {k: v for k, v in extra.items() if k.startswith(("CA_", "DXMT_LAB_", "POE_WINE_")) and "{" not in v}
     if OVERLAY in chosen:
         logged["SESSION_OVERLAY"] = "1"
@@ -795,7 +822,7 @@ def record(p, name, chosen, dry):
     require(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?", name), "Use a short name such as warm-up, idle or fight.")
     require(len(set(chosen)) == len(chosen), "Give each option once.")
     for pair in APART:
-        require(not set(pair) <= set(chosen), "Choose {} or {}, not both.".format(*pair))
+        require(not set(pair) <= {x.partition(":")[0] for x in chosen}, "Choose {} or {}, not both.".format(*pair))
     mark = ready(p)
     folder(p.source)
     plain(p.lock)
@@ -822,7 +849,7 @@ def record(p, name, chosen, dry):
         print("Writes", p.logs / f"Passes-{run}.bin")
         print("Writes", p.logs / f"Memory-{run}.txt", " (free, compressed and swapped memory of the whole Mac, once a second)")
         for option in chosen:
-            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in OPTIONS[option]) or "a small clock above the game")
+            print(f"Option {option}:", " ".join(f"{k}={env[k]}" for k in settings(option)) or "a small clock above the game")
         print("Settings", line.partition(" driver=")[2])
         distrusted = distrust(p)
         if distrusted:
@@ -856,7 +883,7 @@ def record(p, name, chosen, dry):
         for error in trouble:
             print(f"WARNING: the memory log stopped early or is missing. {error}")
         for option in chosen:
-            for value in OPTIONS[option].values():
+            for value in settings(option).values():
                 name = Path(value.replace("{run}", run)).name
                 if value.startswith("{logs}") and name not in {x.name for x in files}:
                     print(f"WARNING: option {option} wrote no file.")
@@ -917,6 +944,32 @@ def remarks(log, name):
         made = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABOUTPUTS (\d+) (\d+)\r?$", data, re.M)]
         out.append("Narrow outputs: " + ("at least {} pipelines, {} of them refused by Metal and made as usual.".format(*max(made)) if made else
                    "no pipeline used them. Check that the renderer has patch 79."))
+    if b"DXMT_LAB_SHADER_ABBA=" in data.partition(b"\n")[0].replace(b"DXMT_LAB_SHADER_ABBA=depth-first", b""):
+        # The same rhythm of lines, and one more for each pipeline that got only one version although the patch would change it.
+        keys = ("pipelines", "made", "same", "refused", "ms", "longest_us")
+        made = [tuple(map(int, x)) for x in re.findall(rb"^(?:info:  )?LABVERSIONS " + b" ".join(k.encode() + rb"=(\d+)" for k in keys) + rb"\r?$", data, re.M)]
+        n = dict(zip(keys, max(made))) if made else {}
+        out.append("Shader versions: " + ("at least {made} pipelines have two, which took {ms} ms in all and {longest_us} us for the slowest. The patch changes nothing in {same} more, "
+                   "and {refused} could not get a second version.".format(**n) if n else "no pipeline got two. Check the names of the shaders and that the renderer has patch 82."))
+    if b"DXMT_LAB_DEPTH_FIRST=1" in data.partition(b"\n")[0].split():
+        # Lines at 1, 2, 4, 8 pipelines or passes and so on. A game without the listed shaders writes none.
+        made = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABDEPTH pipelines (\d+) refused (\d+)\r?$", data, re.M)]
+        used = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABDEPTH passes (\d+) read (\d+) ", data, re.M)]
+        out.append("Depth first: " + ("at least {} pipelines, {} of them refused by Metal and made as usual. ".format(*max(made))
+                   + ("At least {} passes, {} of them read the depth buffer.".format(*max(used)) if used else "No pass drew with one.") if made else
+                   "no pipeline used it. The renderer needs patch 78, and the game may have changed its shaders."))
+    if b"DXMT_LAB_DEPTH_COUNT=1" in data.partition(b"\n")[0].split():
+        # Like the line above, a line at 1, 2, 4, 8 pipelines and so on, and for each one without a counting version.
+        made = [tuple(map(int, x)) for x in re.findall(rb"^(?:info:  )?LABFATES pipelines=(\d+) early=\d+ refused=(\d+) ms=(\d+)\r?$", data, re.M)]
+        out.append("Pixel counts: " + ("at least {} pipelines on the list, {} of them without a counting version. Making those versions took {} ms. "
+                   "Read the counts with passes.py --fates.".format(*max(made)) if made else
+                   "no pipeline on the list was made. Check that the renderer has patch 83."))
+    if b"DXMT_LAB_QUAD_REUSE=" in data.partition(b"\n")[0]:
+        # The same rhythm of lines for pipelines and for draws, so both are lower limits.
+        most = lambda pattern: max((tuple(map(int, x)) for x in re.findall(rb"^(?:info:  )?LABQUADS " + pattern + rb"\r?$", data, re.M)), default=None)
+        made, drawn = most(rb"pipelines=(\d+) repeat=(\d+)"), most(rb"draws=(\d+) vertices=(\d+)")
+        out.append("Quads: " + ("{1} of at least {0} pipelines repeat two corners. ".format(*made) + ("At least {} draws with {} vertices took part.".format(*drawn) if drawn else
+                   "No draw took part, so nothing got faster. The game may bring its own indices.") if made else "no pipeline was examined. Check that the renderer has patch 84."))
     if not told and b" DXMT_LAB_STAGE_STORE=" in data.partition(b"\n")[0]:
         out.append("Shader store: the log has no result, so assume that every shader was converted as usual.")
     return out
@@ -1083,7 +1136,7 @@ def main(argv=None, home=None):
     for p in (first, other):
         p.add_argument("--build", type=Path, required=True, help="output folder of iterate.py build")
     rec.add_argument("name", help="short name for this recording, such as warm-up, idle or fight")
-    rec.add_argument("--option", action="append", default=[], choices=sorted(OPTIONS), help="one extra setting, repeatable")
+    rec.add_argument("--option", action="append", default=[], type=option, metavar="NAME", help="one extra setting, repeatable: " + ", ".join(sorted(OPTIONS)))
     rep.add_argument("name", nargs="?", help="newest recording with this name")
     for flag in ("--quiet", "--combat"):
         rep.add_argument(flag, help="passed to passes.py")
