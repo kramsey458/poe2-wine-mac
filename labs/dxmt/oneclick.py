@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import pwd
 import shutil
 import signal
@@ -39,6 +40,8 @@ GAMES = ("Games/Path of Exile 2*", "Program Files*/Grinding Gear Games/Path of E
 # Not searched: folders for which macOS would ask, our own work, and copies made for a test.
 SKIPPED = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public",
            "DXMTInputs", "PoE2Session", "PoE2Recordings"}
+QUIET = 30  # Seconds without a change after which a game folder counts as completely copied.
+SCREEN = ("Unplug other screens, open the lid, and choose Default for the built-in screen in System Settings, Displays.")
 NEED = dict(tools=1, downloads=1, builds=12, install=6)  # GiB that a step can use, rounded up.
 
 
@@ -51,11 +54,12 @@ def fetch(files, cache):
     def download(url, part, sha):
         # Now and then one connection crawls while a new one is fast. Leave such a connection a few times and continue the
         # file on another one. The builder's own function then finishes it at any speed and checks the whole file.
-        for _ in range(5):
+        for pause in (1, 2, 4, 8, 8, 8, 8, 0):
             code = subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--connect-timeout", "20", "--speed-limit", "200000",
                                    "--speed-time", "15", "--max-filesize", str(assemble.MAX_BYTES), "-C", "-", "-o", part, url]).returncode
-            if code not in (18, 28, 35, 52, 55, 56, 92):  # Too slow or cut off.
+            if code not in (18, 22, 28, 35, 52, 55, 56, 92):  # Cut off, refused for the moment, or too slow.
                 break
+            time.sleep(pause)
         if code or assemble.digest(part) != sha:
             patient(url, part, sha)
 
@@ -241,7 +245,8 @@ class Setup:
         files = [(str(path), url, sha) for path, url, sha in self.archives() if not self.good(self.checks.archive, self.play, path, sha)]
         cache = "" if self.have_wine() else self.inputs / "cache"
         if files or cache:
-            code = "import json, sys; sys.path[:0] = sys.argv[1:3]; import oneclick; oneclick.fetch(json.loads(sys.argv[3]), sys.argv[4])"
+            code = ("import json, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                    "sys.path[:0] = sys.argv[1:3]; import oneclick; oneclick.fetch(json.loads(sys.argv[3]), sys.argv[4])")
             self.run("download", PYTHON, "-IB", "-c", code, self.repo / "engine", self.lab, json.dumps(files), cache, sorry=sorry, then=then)
         source = self.inputs / "dxmt-upstream"
         if not self.complete(source, self.check_source, source):
@@ -325,8 +330,29 @@ class Setup:
                 found.append((-info.st_mtime, len(found), path))
         return min(found)[2] if found else None
 
+    def settle(self, folders):
+        """Wait for as long as somebody is still copying a game folder. Only names, sizes and dates are read."""
+        told = False
+        while True:
+            try:
+                newest = max((path.lstat().st_ctime for folder in folders() for path in (folder, *folder.rglob("*"))), default=0)
+            except OSError:  # Something was renamed meanwhile.
+                newest = time.time()
+            if abs(time.time() - newest) > QUIET:
+                return
+            if not told:
+                self.say("  The game folder is still being copied, or just was. This continues by itself soon after that.")
+                told = True
+            time.sleep(5)
+
+    def closed(self):
+        if self.running():
+            raise Stop("Path of Exile is open.\nClose the game and its patcher, then double-click Play PoE 2 again.")
+
     def choose_game(self):
         self.step("Finding your installed game")
+        self.closed()
+        self.settle(self.places)
         game = self.find_game()
         if not game:
             self.say("  Path of Exile 2 for Windows was not found on this Mac.\n"
@@ -343,11 +369,26 @@ class Setup:
             except (OSError, ValueError):
                 raise Stop("That is not an installed Windows version of the game on this Mac's own disk.\n"
                            "Choose the folder with PathOfExile.exe and Content.ggpk inside. Double-click Play PoE 2 again.") from None
+            self.settle(lambda: [game])
         self.say(f"  Using {game}\n  It stays as it is. The setup makes its own copy, which takes almost no extra space.")
         return game
 
+    def panel(self):
+        """Whether this Mac has the built-in screen that the fight settings are made for, even if it is not usable right now."""
+        try:
+            found = plistlib.loads(subprocess.check_output(["/usr/sbin/ioreg", "-a", "-r", "-c", "IOMobileFramebuffer", "-d", "1"]))
+            return any(not item.get("external") and (item.get("DisplayWidth"), item.get("DisplayHeight")) == (3024, 1964) for item in found)
+        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            return False
+
     def choose_screen(self):
         self.step("Choosing the picture for your screen")
+        if not self.good(self.play.display_ok) and self.panel():
+            self.say(f"  Your built-in screen can have all improvements for heavy fights, but not like this.\n  {SCREEN}\n"
+                     "  This continues by itself then. If you want to play on another screen with the normal picture, close this\n"
+                     "  window and see \"Set up by hand\" in the README.")
+            while not self.good(self.play.display_ok):
+                time.sleep(3)
         if self.good(self.play.display_ok):
             self.say("  Your screen gets all improvements for heavy fights.")
             return True
@@ -362,8 +403,7 @@ class Setup:
     def install(self, game, grid):
         self.step("Building and testing the renderer, then copying the game")
         self.room("install")
-        if self.running():
-            raise Stop("Path of Exile is open.\nClose the game and its patcher, then double-click Play PoE 2 again.")
+        self.closed()
         self.say("  This takes a few minutes. A small Wine window can appear for a moment.")
         self.run("install", PYTHON, "-IB", self.lab / "desk.py", "bundle", "--inputs", self.inputs, "--game", game,
                  *(["--grid-76"] if grid else []), sorry="The renderer or the copy of the game could not be finished.")
@@ -391,21 +431,25 @@ class Setup:
         return None
 
     def keep_launcher(self):
-        """Keep the scripts that start this renderer, in case a later update does not work."""
+        """Keep the scripts that start this renderer, in case a later update does not work. Never a reason not to play."""
         target = self.folder / "launchers" / self.desk.key()
-        if target.exists():
-            return
-        target.parent.mkdir(mode=0o700, exist_ok=True)
         part = target.with_name("part")
-        if part.exists():
-            shutil.rmtree(part)
-        ours = shutil.ignore_patterns("__pycache__", ".*", "tmp*", "mock *")  # Without what running tests leave there.
-        for name in ("labs/dxmt", "engine", "setup"):
-            shutil.copytree(self.repo / name, part / name, ignore=ours)
-        # The copy counts only if it can check the profile that it is meant to start.
-        if not self.wait(self.begin("launcher", PYTHON, "-IB", part / "labs/dxmt/desk.py", "check")):
-            os.rename(part, target)
-            self.desk.durable(target.parent)
+        try:
+            if target.exists():
+                return
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            if part.exists():
+                shutil.rmtree(part)
+            ours = shutil.ignore_patterns("__pycache__", ".*", "tmp*", "mock *")  # Without what running tests leave there.
+            for name in ("labs/dxmt", "engine", "setup"):
+                shutil.copytree(self.repo / name, part / name, ignore=ours)
+            # The copy counts only if it can check the profile that it is meant to start.
+            if not self.wait(self.begin("launcher", PYTHON, "-IB", part / "labs/dxmt/desk.py", "check")):
+                os.rename(part, target)
+                self.desk.durable(target.parent)
+        except OSError as problem:
+            self.say(f"  This version could not be kept for later updates: {problem.strerror or problem}")
+            shutil.rmtree(part, ignore_errors=True)
 
     def failed_update(self, now=None):
         """Remember a failed update for a day. With an argument, whether this version failed since."""
@@ -430,8 +474,7 @@ class Setup:
             self.prepare_inputs()
             self.step("Building, testing and installing the new renderer")
             self.room("install")
-            if self.running():
-                raise Stop("Path of Exile is open.\nClose the game and its patcher, then double-click Play PoE 2 again.")
+            self.closed()
             self.say("  This takes a few minutes. A small Wine window can appear for a moment.")
             self.run("update", PYTHON, "-IB", self.lab / "desk.py", "refresh", "--inputs", self.inputs,
                      sorry="The new renderer could not be installed.")
@@ -473,6 +516,8 @@ class Setup:
         if not self.find_game():
             self.say("\nThe Windows game is not on this Mac yet. Everything else is prepared meanwhile.\n"
                      "Copy the installed game folder with PathOfExile.exe and Content.ggpk into your home folder.")
+        if not self.good(self.play.display_ok) and self.panel():
+            self.say(f"\nBefore step 6: {SCREEN}")
         self.prepare_inputs()
         game = self.choose_game()
         self.install(game, self.choose_screen())

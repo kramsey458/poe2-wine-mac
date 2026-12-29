@@ -51,7 +51,8 @@ class Case(unittest.TestCase):
             enter(patch.object(subprocess, name, side_effect=AssertionError("external process")))
         self.calls, self.started, self.cut, self.broken, self.recipe = [], [], None, set(), A
         self.game = self.make_game("Library/Application Support/PoE Wine/Prefix/drive_c/Games/Path of Exile 2")
-        self.grid, self.open = True, False
+        self.grid, self.open, self.panel = True, False, False
+        enter(patch.object(oneclick, "QUIET", -1))  # The invented game folders are new.
 
     def make_game(self, name, when=1000):
         path = self.home / name
@@ -72,6 +73,7 @@ class Case(unittest.TestCase):
         s.checks = SimpleNamespace(DXC_FILE="dxc.zip", archive=lambda play, path, sha: good(path),
                                    llvm_files=lambda play, prefix, parts: good(prefix / "lib"))
         s.running = lambda: self.open
+        s.panel = lambda: self.panel
         s.desk.key = lambda: self.recipe
         s.desk.controller = lambda: SimpleNamespace(PREDECESSORS=(A, B))
         s.play.display_ok = lambda: s.play.require(self.grid, "Another screen.")
@@ -278,6 +280,47 @@ class Game(Case):
         self.go()
         self.assertIn("only work on a single", self.out.getvalue())
 
+    def test_the_right_screen_in_the_wrong_state_is_waited_for(self):
+        self.grid, self.panel, waits = False, True, []
+        def sleep(seconds):
+            waits.append(seconds)
+            self.grid = len(waits) == 3
+        with patch.object(oneclick.time, "sleep", sleep):
+            self.go()  # The fake builder checks that it is asked for grid 76.
+        text = self.out.getvalue()
+        self.assertEqual((waits, text.count("Unplug other screens")), ([3] * 3, 2))
+        self.assertLess(text.index("Before step 6"), text.index("Step 1"))
+
+    def test_the_panel_is_recognized(self):
+        s = oneclick.Setup(self.home)
+        inner, outer = dict(DisplayWidth=3024, DisplayHeight=1964), dict(DisplayWidth=3024, DisplayHeight=1964, external=True)
+        for screens, found in (([inner, outer], True), ([outer], False), ([dict(DisplayWidth=3456, DisplayHeight=2234)], False), ([], False)):
+            with patch.object(subprocess, "check_output", return_value=oneclick.plistlib.dumps(screens)):
+                self.assertEqual(s.panel(), found)
+        for bad in (b"", b"text"):
+            with patch.object(subprocess, "check_output", return_value=bad):
+                self.assertFalse(s.panel())
+
+    def test_a_game_that_is_still_being_copied_is_waited_for(self):
+        shutil.rmtree(self.game)
+        game, waits = self.make_game("Path of Exile 2"), []
+        exe = (game / "PathOfExile.exe").rename(self.home / "later")
+        base = oneclick.time.time()
+        def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 4:
+                exe.rename(game / "PathOfExile.exe")
+        s = self.setup()
+        with patch.object(oneclick, "QUIET", 30), patch.object(oneclick.time, "sleep", sleep), \
+                patch.object(oneclick.time, "time", lambda: base + 5 * len(waits)):
+            self.assertEqual(s.choose_game(), game)
+            self.assertGreaterEqual(len(waits), 6)
+            self.assertEqual(self.out.getvalue().count("still being copied"), 1)
+            waits += [5] * 9
+            before = len(waits)
+            s.settle(s.places)
+            self.assertEqual(len(waits), before)
+
     def test_an_open_game_is_never_copied(self):
         self.open = True
         with self.assertRaisesRegex(Stop, "Close the game"):
@@ -356,6 +399,13 @@ class Later(Case):
         self.assertEqual(len(self.started), 1)
         self.assertFalse((self.home / f".poe2-dxmt-lab/launchers/{A}").exists())
 
+    def test_a_full_disk_does_not_stop_the_game(self):
+        with patch.object(shutil, "copytree", side_effect=OSError(28, "No space left on device")):
+            self.go()
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("could not be kept for later updates: No space left", self.out.getvalue())
+        self.assertFalse(list(self.home.glob(".poe2-dxmt-lab/launchers/*")))
+
     def test_start(self):
         self.install()
         s = self.setup()
@@ -414,7 +464,7 @@ class Mac(Case):
 
 class Download(unittest.TestCase):
     def test_a_crawling_connection_is_replaced_and_every_file_is_checked(self):
-        for codes, patient in (([28, 56, 0], False), ([0], False), ([28] * 5, True), ([22], True), ([0, "bad"], True)):
+        for codes, patient in (([28, 56, 22, 0], False), ([0], False), ([28] * 8, True), ([6], True), ([0, "bad"], True)):
             with self.subTest(codes), tempfile.TemporaryDirectory() as tmp:
                 path, runs, calls = Path(tmp).resolve() / "file.zip", [], []
                 def run(cmd):
@@ -429,7 +479,8 @@ class Download(unittest.TestCase):
                     part.write_text("good")
                 assemble = SimpleNamespace(download=slow, digest=lambda part: part.read_text(), MAX_BYTES=9)
                 build = SimpleNamespace(downloads=lambda cache, win64_only: calls.append((cache, win64_only)))
-                with patch.dict(sys.modules, assemble=assemble, build=build), patch.object(subprocess, "run", side_effect=run):
+                with patch.dict(sys.modules, assemble=assemble, build=build), patch.object(subprocess, "run", side_effect=run), \
+                        patch.object(oneclick.time, "sleep"):
                     oneclick.fetch([(str(path), "https://host/file.zip", "good")], "")
                     self.assertEqual((path.read_text(), calls), ("good", ["https://host/file.zip"] if patient else []))
                     self.assertEqual(len(runs), len([c for c in codes if c != "bad"]))
