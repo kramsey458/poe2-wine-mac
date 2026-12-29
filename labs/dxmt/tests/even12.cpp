@@ -1,10 +1,14 @@
-// DX12 passes for even starts (patch 81). All data and shaders are synthetic. check81_wine.py runs it.
+// DX12 passes for even starts (patch 81) and drawn clears (patch 92). All data and shaders are synthetic.
+// check81_wine.py, check91_wine.py and check92_wine.py run it.
 // even12.exe                offscreen: every mode on a queue of its own
 // even12.exe window FRAMES  one mode with a real Present after each frame, in a small, nearly black window without input
+// even12.exe clears FRAMES LOOPS VERTICES  the same with a clear that no draw follows, in the middle of each frame. The pass
+//                           behind it has that many more vertices. The window is never shown.
 //
 // A frame is a chain of passes. The pixels of each one read what the pass in front drew, so one image at the end
 // holds the result of all. In the middle, a pass draws nothing but depth and the next one uses that depth and
 // clears its only color. The rule starts there. The other modes change one thing, and it must not start.
+// Some modes instead clear a target of its own there and draw nothing into it. A later pass reads its color.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
@@ -30,6 +34,7 @@ static UINT loops = 300, shownWidth = 128, shownHeight = 128;  // The size in th
 // For patch 91: one frame ahead at most, each one begins up to so many us later, and it also signals in front of its present.
 static UINT spread = 0;
 static bool silent = false, queued = false;  // The same without that signal, or with as many frames ahead as patch 80 lets through.
+static UINT many = 0;  // More vertices for the pass behind the clear. They lie outside the picture and calculate nearly nothing.
 static bool copies = false;  // Each frame first submits a copy of its own. In every fifth frame, it is a long one.
 constexpr UINT64 bulkBytes = 48 << 20;
 constexpr D3D12_RESOURCE_STATES target = D3D12_RESOURCE_STATE_RENDER_TARGET, src = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -45,15 +50,23 @@ static void require(bool ok, const char *what) { if (!ok) check(E_FAIL, what, 0)
 
 static const char hlsl[] = R"(
 cbuffer Constants : register(b0) { uint seed, loops; };
+#if defined(PS_LOOK)
+Texture2D<float4> light : register(t0);
+#else
 Texture2D<uint4> before : register(t0);
+#endif
 struct V { float4 position : SV_Position; nointerpolation uint4 data : DATA; };
 uint spin(uint v) { [loop] for (uint i = 0; i < loops; ++i) v = v * 1664525u + 1013904223u; return v; }
+#if !defined(PS_LOOK)
 uint4 next(V v) {
   uint2 at = (uint2)v.position.xy;
   uint4 old = before.Load(int3(at, 0));
   return uint4(spin(old.x + seed), old.yzw * 3 + seed + at.xyx) + v.data;
 }
-#if defined(PS_ONE)
+#endif
+#if defined(PS_LOOK)
+uint4 main(V v) : SV_Target0 { return uint4(light.Load(int3((int2)v.position.xy, 0)) * 4) + uint4(0, (uint2)v.position.xy, seed); }
+#elif defined(PS_ONE)
 uint4 main(V v) : SV_Target0 { return next(v); }
 #elif defined(PS_TWO)
 void main(V v, out uint4 a : SV_Target0, out uint4 b : SV_Target1) { a = next(v); b = a + 1; }
@@ -74,17 +87,23 @@ V main(uint id : SV_VertexID) {
 #else
   v.data = 0;
 #endif
+#if defined(VS_MANY)
+  v.position.xy += 8.0 + (float)(id & 7);
+#endif
   return v;
 }
 #endif
 )";
 
-enum { A, B, Mark, Extra, Images };  // The chain goes from A to B and back. Mark is what the marked pass draws into.
+// The chain goes from A to B and back. Mark is what the marked pass draws into. A clear without a draw goes to one of the
+// last three, in memory of its own, on a heap, or in memory of its own but open to unordered access. Seen gets its color.
+enum { A, B, Mark, Extra, Seen, Quick, Placed, Viewed, Images };
+constexpr UINT Layer = Images + slots, Targets = Layer + 1;  // Behind the back buffers: Quick as an array of one image.
 enum { Small, Large, Depths };       // 64 and 128 pixels wide
 struct Step {
-  enum Kind { Draw, Depth, Clear } kind = Draw;
+  enum Kind { Draw, Depth, Clear, Lone, Look } kind = Draw;
   int to = A, from = B;
-  bool clear = false, two = false, read = false, apart = false;
+  bool clear = false, two = false, read = false, apart = false, layer = false, busy = false;
   int depth = -1;
   bool clearDepth = false, drawDepth = true;
   enum Cut { None, NewList, Submit } cut = None;
@@ -94,8 +113,12 @@ constexpr Mode modes[] = {
   {"plain", 9, 12}, {"soon", 2, 12}, {"lists", 9, 12}, {"submissions", 9, 12}, {"reader", 9, 12}, {"twice", 9, 12},
   {"kept", 9, 12}, {"two", 9, 12}, {"size", 9, 12}, {"colored", 9, 12}, {"cleared", 9, 12}, {"between", 9, 12},
   {"undrawn", 9, 12}, {"alone", 9, 12}, {"flat", 9, 12}, {"apart", 9, 12},
+  {"quick", 9, 12}, {"layer", 9, 12}, {"both", 9, 12}, {"placed", 9, 12}, {"viewed", 9, 12},
 };
-constexpr Mode windowed = {"window", 30, 26};
+constexpr Mode windowed = {"window", 30, 26}, clears = {"quick", 30, 26};
+static bool lone(const std::string &name) { return name == "quick" || name == "layer" || name == "both" || name == "placed" || name == "viewed"; }
+static bool marks(const std::string &name) { return !lone(name) || name == "both"; }
+static UINT compared(const std::string &name) { return 1 + UINT(marks(name)) + UINT(lone(name)); }  // The last image, Mark and Seen, if drawn.
 
 static std::vector<Step> plan(const Mode &m) {
   const std::string name = m.name;
@@ -137,7 +160,20 @@ static std::vector<Step> plan(const Mode &m) {
     if (name == "submissions") s.cut = Step::Submit;
     steps.push_back(s);
   };
-  marked();
+  if (lone(name)) {
+    Step c;
+    c.kind = Step::Lone;
+    c.to = name == "placed" ? Placed : name == "viewed" ? Viewed : Quick;
+    c.layer = name == "layer";
+    steps.push_back(c);
+    chain();
+    steps.back().busy = true;
+    c.kind = Step::Look;
+    c.from = c.to;
+    c.to = Seen;
+    steps.push_back(c);
+  }
+  if (marks(name)) marked();
   for (UINT i = 0; i < m.after; ++i) {
     if (name == "twice" && i == 6) marked();
     chain(name == "reader" && i % 4 == 2);
@@ -154,6 +190,7 @@ struct Probe {
   std::map<std::string, ComPtr<ID3D12PipelineState>> pipelines;
   ComPtr<ID3D12DescriptorHeap> views, rtvs, dsvs;
   ComPtr<ID3D12Resource> images[Images], depths[Depths], readback;
+  ComPtr<ID3D12Heap> heap;
   ComPtr<ID3D12CommandAllocator> allocators[slots];
   std::vector<ComPtr<List>> lists;
   HANDLE event = nullptr;
@@ -223,15 +260,17 @@ struct Probe {
     OK(device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(), IID_PPV_ARGS(&root)));
     pipeline("draw", "VS_FAR", "PS_ONE", 1, false, false);
     pipeline("read", "VS_READ", "PS_ONE", 1, false, false);
+    pipeline("many", "VS_MANY", "PS_ONE", 1, false, false);
     pipeline("test", "VS_FAR", "PS_ONE", 1, true, true);
     pipeline("test-two", "VS_FAR", "PS_TWO", 2, true, true);
     pipeline("depth", "VS_NEAR", nullptr, 0, true, false);
     pipeline("depth-color", "VS_NEAR", "PS_ONE", 1, true, false);
+    pipeline("look", "VS_FAR", "PS_LOOK", 1, false, false);
     pipeline("show", "VS_FAR", "PS_SHOW", 1, false, false, shown);
 
     D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Images, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&views)));
-    h = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Images + slots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    h = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Targets, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&rtvs)));
     h = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, Depths, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     OK(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&dsvs)));
@@ -244,10 +283,23 @@ struct Probe {
     d.Format = words;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     for (UINT i = 0; i < Images; ++i) {
-      OK(device->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &d, target, nullptr, IID_PPV_ARGS(&images[i])));
+      if (i == Quick) d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      if (i == Viewed) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      if (i == Placed) {
+        const D3D12_HEAP_DESC room{1 << 20, memory, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+        OK(device->CreateHeap(&room, IID_PPV_ARGS(&heap)));
+        OK(device->CreatePlacedResource(heap.Get(), 0, &d, target, nullptr, IID_PPV_ARGS(&images[i])));
+      } else {
+        OK(device->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &d, target, nullptr, IID_PPV_ARGS(&images[i])));
+      }
       device->CreateRenderTargetView(images[i].Get(), nullptr, rtv(i));
       device->CreateShaderResourceView(images[i].Get(), nullptr, handle(device.Get(), views.Get(), i));
     }
+    D3D12_RENDER_TARGET_VIEW_DESC layer{};
+    layer.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    layer.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    layer.Texture2DArray.ArraySize = 1;
+    device->CreateRenderTargetView(images[Quick].Get(), &layer, rtv(Layer));
     d.Format = DXGI_FORMAT_D32_FLOAT;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     for (UINT i = 0; i < Depths; ++i) {
@@ -257,7 +309,7 @@ struct Probe {
     }
     d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = frames * 2 * imageBytes;
+    d.Width = frames * 3 * imageBytes;
     d.Height = d.DepthOrArraySize = d.MipLevels = 1;
     d.SampleDesc.Count = 1;
     d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -302,6 +354,8 @@ struct Probe {
   void finish() { OK(queue->Signal(fence.Get(), ++ticket)); wait(ticket); }
 
   static UINT seed(UINT frame, UINT step) { return 1000 * frame + 7 * step + 5; }
+  // The color of a clear without a draw. A half float holds it exactly, and so does the integer that "look" makes of it.
+  static std::array<FLOAT, 4> light(UINT frame, UINT step) { const UINT n = seed(frame, step) % 997; return {FLOAT(n) / 4, FLOAT(n % 61) / 2, .75f, FLOAT(n % 13)}; }
   static Words tint(UINT frame, UINT step) { const UINT n = seed(frame, step); return {n, n + 1, 2 * n, 3 * n}; }
 
   void draw(List *cmd, const char *pso, int from, UINT frame, UINT step, UINT size, UINT width) {
@@ -336,6 +390,17 @@ struct Probe {
         result = s.to;
         continue;
       }
+      if (s.kind == Step::Lone) {
+        cmd->ClearRenderTargetView(s.layer ? rtv(Layer) : to[0], light(f, i).data(), 0, nullptr);
+        transition(cmd, images[s.to].Get(), target, reads);
+        continue;
+      }
+      if (s.kind == Step::Look) {
+        cmd->OMSetRenderTargets(1, to, FALSE, nullptr);
+        draw(cmd, "look", s.from, f, i, side, side);
+        transition(cmd, images[s.from].Get(), reads, target);
+        continue;
+      }
       if (s.clearDepth) cmd->ClearDepthStencilView(deep, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
       if (s.kind == Step::Depth) {
         // Only the left half is near.
@@ -357,6 +422,10 @@ struct Probe {
       if (s.apart) transition(cmd, images[s.from].Get(), target, reads);
       cmd->OMSetRenderTargets(1 + UINT(s.two), to, FALSE, s.depth < 0 ? nullptr : &deep);
       draw(cmd, s.depth < 0 ? (s.read ? "read" : "draw") : s.two ? "test-two" : "test", s.from, f, i, side, side);
+      if (s.busy && many) {
+        cmd->SetPipelineState(pipelines.at("many").Get());
+        cmd->DrawInstanced(many, 1, 0, 0);
+      }
       transition(cmd, images[s.from].Get(), reads, target);
       result = s.to;
     }
@@ -369,15 +438,15 @@ struct Probe {
       transition(cmd, images[result].Get(), reads, target);
       transition(cmd, shows, target, D3D12_RESOURCE_STATE_PRESENT);
     }
-    for (UINT n = 0; copy >= 0 && n < 2; ++n) {
-      ID3D12Resource *image = images[n ? int(Mark) : result].Get();
+    for (UINT n = 0; copy >= 0 && n < 3; ++n) {
+      ID3D12Resource *image = images[n == 2 ? int(Seen) : n ? int(Mark) : result].Get();
       transition(cmd, image, target, src);
       D3D12_TEXTURE_COPY_LOCATION from{}, to{};
       from.pResource = image;
       from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       to.pResource = readback.Get();
       to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-      to.PlacedFootprint = {UINT64(2 * copy + n) * imageBytes, {words, side, side, 1, pitch}};
+      to.PlacedFootprint = {UINT64(3 * copy + n) * imageBytes, {words, side, side, 1, pitch}};
       cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
       transition(cmd, image, src, target);
     }
@@ -399,6 +468,12 @@ struct Probe {
         if (s.depth == Small) for (UINT x = 0; x < side; ++x) near_[x] = s.drawDepth && x < side / 2;
         continue;  // Nothing reads what "colored" draws next to its depth.
       }
+      if (s.kind == Step::Lone || s.kind == Step::Look) {
+        const auto c = light(f, i - 2);  // The clear is two steps in front of the pass that reads it.
+        for (UINT y = 0; s.kind == Step::Look && y < side; ++y)
+          for (UINT x = 0; x < side; ++x) im[Seen][y * side + x] = {UINT(c[0] * 4), UINT(c[1] * 4) + x, UINT(c[2] * 4) + y, UINT(c[3] * 4) + n};
+        continue;
+      }
       if (s.kind == Step::Clear || s.clear) im[size_t(s.to)].assign(side * side, t);
       if (s.kind == Step::Clear) { result = s.to; continue; }
       const Image old = im[size_t(s.from)];
@@ -415,14 +490,15 @@ struct Probe {
   }
   UINT compare(const char *name, UINT f, UINT copy, const std::vector<Image> &im, int result) {
     const BYTE *p = nullptr;
-    const D3D12_RANGE all{0, frames * 2 * imageBytes}, none{0, 0};
+    const D3D12_RANGE all{0, frames * 3 * imageBytes}, none{0, 0};
     OK(readback->Map(0, &all, (void **)&p));
     UINT wrong = 0;
-    for (UINT n = 0; n < 2; ++n) {
-      const Image &want = im[size_t(n ? int(Mark) : result)];
+    for (UINT n = 0; n < 3; ++n) {
+      if ((n == 1 && !marks(name)) || (n == 2 && !lone(name))) continue;
+      const Image &want = im[size_t(n == 2 ? int(Seen) : n ? int(Mark) : result)];
       for (UINT i = 0; i < side * side; ++i) {
         Words got;
-        std::memcpy(got.data(), p + (2 * copy + n) * imageBytes + 16 * i, 16);
+        std::memcpy(got.data(), p + (3 * copy + n) * imageBytes + 16 * i, 16);
         if (got != want[i] && wrong++ < 3)
           std::printf("wrong %s frame %u image %u at %u,%u: %u %u %u %u instead of %u %u %u %u\n", name, f, n, i % side, i / side,
                       got[0], got[1], got[2], got[3], want[i][0], want[i][1], want[i][2], want[i][3]);
@@ -444,13 +520,13 @@ struct Probe {
       const int result = simulate(steps, f, im);
       wrong += compare(m.name, f, f, im, result);
     }
-    std::printf("EVEN12 %s pixels %u wrong %u\n", m.name, frames * 2 * side * side, wrong);
+    std::printf("EVEN12 %s pixels %u wrong %u\n", m.name, frames * compared(m.name) * side * side, wrong);
     std::fflush(stdout);
     queue.Reset();  // The driver writes its counts now, after this line.
     return wrong;
   }
 
-  UINT window(HWND hwnd, UINT count) {
+  UINT window(HWND hwnd, UINT count, const Mode &mode) {
     newQueue();
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = shownWidth;
@@ -476,7 +552,7 @@ struct Probe {
       const D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bulkBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
       OK(device->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&bulk[i])));
     }
-    const auto steps = plan(windowed);
+    const auto steps = plan(mode);
     UINT64 recent[2] = {};
     for (UINT f = 0; f < count; ++f) {
       MSG m;
@@ -505,8 +581,8 @@ struct Probe {
     finish();
     std::vector<Image> im(Images, Image(side * side));
     const int result = simulate(steps, count - 1, im);
-    const UINT wrong = compare("window", count - 1, 0, im, result);
-    std::printf("EVEN12 window pixels %u wrong %u\n", 2 * side * side, wrong);
+    const UINT wrong = compare(mode.name, count - 1, 0, im, result);
+    std::printf("EVEN12 window pixels %u wrong %u\n", compared(mode.name) * side * side, wrong);
     std::fflush(stdout);
     for (auto &b : back) b.Reset();
     swap.Reset();
@@ -533,12 +609,13 @@ int main(int argc, char **argv) {
   Probe probe;
   probe.setup();
   UINT wrong = 0;
-  if (argc >= 3 && !std::strcmp(argv[1], "window")) {
-    if (argc >= 5) spread = UINT(std::atoi(argv[4]));  // The next argument is large, silent, queued or copies.
+  const bool cleared = argc >= 3 && !std::strcmp(argv[1], "clears");
+  if (cleared || (argc >= 3 && !std::strcmp(argv[1], "window"))) {
+    if (argc >= 5) (cleared ? many : spread) = UINT(std::atoi(argv[4]));  // Behind spread: large, silent, queued or copies.
     silent = argc == 6 && !std::strcmp(argv[5], "silent");
     queued = argc == 6 && !std::strcmp(argv[5], "queued");
     copies = argc == 6 && !std::strcmp(argv[5], "copies");
-    const bool large = argc == 4 || (argc == 6 && !silent);
+    const bool large = !cleared && (argc == 4 || (argc == 6 && !silent));
     if (argc >= 4) loops = UINT(std::atoi(argv[3]));
     if (large) shownWidth = 2432, shownHeight = 1368;  // The picture and window that patch 80 accepts.
     WNDCLASSW wc{};
@@ -549,8 +626,8 @@ int main(int argc, char **argv) {
     const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"DXMT even", WS_POPUP, 24, 56, large ? 416 : 128, large ? 234 : 128,
                                       nullptr, nullptr, wc.hInstance, nullptr);
     require(hwnd != nullptr, "window");
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    wrong = probe.window(hwnd, UINT(std::atoi(argv[2])));
+    if (!cleared) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    wrong = probe.window(hwnd, UINT(std::atoi(argv[2])), cleared ? clears : windowed);
   } else {
     require(argc == 1, "arguments");
     for (const auto &m : modes) wrong += probe.offscreen(m);

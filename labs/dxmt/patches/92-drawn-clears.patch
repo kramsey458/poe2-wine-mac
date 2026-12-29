@@ -1,0 +1,136 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -460,6 +460,29 @@ struct ShaderAbba {
+   }
+ };
+ 
++// If no draw touches a target that Metal compresses, Metal clears it outside the
++// pixel stage. The wait for all earlier pixels then holds the vertices instead,
++// and no later pass can start its own before they are done (tests/lone-clear.m,
++// seen with macOS 27 on an M5 Pro). DXMT_LAB_DRAWN_CLEARS=1 adds a draw that
++// writes nothing, so the wait stays in the pixel stage. Later vertices can then
++// run far ahead, so this only acts beside even starts, which hold them from
++// there on. abba leaves the draw out in the blocks of ShaderAbba.
++struct DrawnClears {
++  enum Mode { Off, On, Turns };
++  static Mode mode() {
++    static const Mode value = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_DRAWN_CLEARS");
++      return v == "1" ? On : v == "abba" ? Turns : Off;
++    }();
++    return value;
++  }
++  // One format, so that one pipeline from the start of the queue is enough.
++  static constexpr WMTPixelFormat Format = WMTPixelFormatRGBA16Float;
++  static bool stops(const Texture &target) {
++    return target.pixelFormat() == Format && !(target.usage() & WMTTextureUsagePixelFormatView);
++  }
++};
++
+ // The memory that the attachments of one pass can write.
+ struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -224,6 +224,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   uint32_t trailed_ = 0, last_trailed_ = 0;
+   bool holding_ = false;
+   EvenStarts::Depth made_depth_;
++  WMT::Reference<WMT::RenderPipelineState> drawn_clear_; // Drawn clears: a draw that writes nothing.
+ 
+   // Commit window: the latest signal, the one in front of the latest present,
+   // and the command buffer of that present.
+@@ -297,7 +298,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+     unsigned larger_tiles = 0;
+     unsigned kept_clears = 0, narrow_inputs = 0;
+-    unsigned held = 0;
++    unsigned held = 0, drawn_clears = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -747,9 +748,10 @@ public:
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+       unsigned parallel = 0, joined = 0, distributed = 0, effects = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+-      unsigned kept_clears = 0, narrow_inputs = 0, held = 0;
++      unsigned kept_clears = 0, narrow_inputs = 0, held = 0, drawn_clears = 0;
+       for (const auto &s : samples_) {
+         held += s.held;
++        drawn_clears += s.drawn_clears;
+         kept_clears += s.kept_clears;
+         narrow_inputs += s.narrow_inputs;
+         texture_inputs += s.texture_inputs;
+@@ -780,6 +782,8 @@ public:
+         Logger::info(str::format("LABNARROW ", kept_clears, " ", narrow_inputs));
+       if (EvenStarts::mode())
+         Logger::info(str::format("LABEVEN ", held));
++      if (DrawnClears::mode())
++        Logger::info(str::format("LABDRAWN ", drawn_clears));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       unsigned larger = 0;
+@@ -824,6 +828,18 @@ public:
+       for (auto &fence : trail_) fence = metal_device.newFence();
+ 
+     WMT::Reference<WMT::Error> err;
++    if (trail_[0] && DrawnClears::mode()) {
++      WMTRenderPipelineInfo info;
++      WMT::InitializeRenderPipelineInfo(info);
++      const auto vertices = device_->GetLib().getLibrary().newFunction("vs_clear_rt");
++      info.vertex_function = vertices;
++      info.colors[0].pixel_format = DrawnClears::Format;
++      info.colors[0].write_mask = 0;
++      info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
++      drawn_clear_ = metal_device.newRenderPipelineState(info, err);
++      if (err || !drawn_clear_)
++        return E_FAIL;
++    }
+     auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
+     pso_occlusion_query_resolve_ = metal_device.newComputePipelineState(occlusion_query_resolve_function, err);
+ 
+@@ -922,6 +938,7 @@ public:
+     // Every render pass of the present updates its own fence, so that a
+     // later vertex stage can wait for the pass eight places in front of it.
+     const bool even = trail_[0] && EvenStarts::turn(presents_);
++    const bool draw_clears = drawn_clear_ && even && (EvenStarts::mode() == EvenStarts::On || EvenStarts::mode() == EvenStarts::Turns);
+     auto trail = [&](auto &encoder, EvenStarts::Depth made) {
+       if (!even) return;
+       encoder.updateFence(trail_[trailed_++ % EvenStarts::Ring], WMTRenderStageFragment);
+@@ -1010,6 +1027,27 @@ public:
+               seeded = true;
+               if (timing_) scope.inflight.stats.kept_clears += keep;
+             }
++            if (draw_clears && !data->clear_dsv && DrawnClears::stops(*data->attachment->allocation->descriptor)) {
++              const bool turns = DrawnClears::mode() == DrawnClears::Turns;
++              if (!turns) {
++                encoder.setRenderPipelineState(drawn_clear_);
++              } else {
++                // The recorder learns from the pair which block this is. Without a draw, it changes nothing.
++                wmtcmd_render_nop head{};
++                wmtcmd_render_setpso_pair pair{};
++                head.type = WMTRenderCommandNop;
++                head.reserved[0] = ShaderAbba::second();
++                head.next.set(&pair);
++                pair.type = WMTRenderCommandSetPSOPair;
++                pair.pso[0] = pair.pso[1] = drawn_clear_;
++                encoder.encodeCommands(&head);
++              }
++              if (!turns || ShaderAbba::second()) {
++                encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
++                holding_ = true;
++                if (timing_) ++scope.inflight.stats.drawn_clears;
++              }
++            }
+             trail(encoder, {});
+             encoder.updateFence(fence_, WMTRenderStageFragment);
+             encoder.endEncoding();
+@@ -1424,7 +1462,7 @@ public:
+       if (signaled_.event.handle) ending_.set(signaled_.event, signaled_.value);
+       if (window_.mode() == Window::Aim ? window_.turned() : window_.presents() % 1200 == 0) ReportWindow();
+     }
+-    if (ShaderAbba::patch()) ShaderAbba::presents.fetch_add(1, std::memory_order_relaxed);
++    if (ShaderAbba::patch() || DrawnClears::mode() == DrawnClears::Turns) ShaderAbba::presents.fetch_add(1, std::memory_order_relaxed);
+     if (PackedColor::counted() && ++color_cost_.frames == 60) ReportColor();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 

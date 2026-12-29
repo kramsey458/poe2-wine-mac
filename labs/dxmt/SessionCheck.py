@@ -752,6 +752,7 @@ class Record(Case):
         ("FRESH_PACING", "fresh-pacing", "fresh-pacing-abba"),
         ("EVEN_STARTS", "even-starts", "even-starts-abba"),
         ("QUAD_REUSE", "quad-reuse", "quad-reuse-abba"),
+        ("DRAWN_CLEARS", "drawn-clears", "drawn-clears-abba"),
     )
 
     def test_options_are_named_and_need_a_build_that_knows_them(self):
@@ -766,7 +767,8 @@ class Record(Case):
                               ("read-log", "GROUP_LOG"), ("color-log", "COLOR_LOG"),
                               *((name, setting) for name, setting, value in self.PLAIN), *((name, "EFFECT_TILES") for name in session.SPRITES),
                               *((name, setting) for setting, *names in self.TURNS for name in names), *((name, "SHADER_ABBA") for name in session.VERSIONS[:3]), (session.VERSIONS[3], "DEPTH_FIRST"), ("commit-aim", "COMMIT_WINDOW")):
-            self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", "--option", name)
+            beside = ("even-starts", "vertex-waits") if name in session.CLEARS else ()
+            self.refused(f"does not know DXMT_LAB_{setting}.", "record", "idle", *(x for n in (name, *beside) for x in ("--option", n)))
         self.refused("does not know DXMT_LAB_STAGE_STORE", "record", "idle", "--option", "stage-store-reuse")
         self.refused("once", "record", "idle", "--option", "early-handoff", "--option", "early-handoff")
         self.assertEqual(len(self.tools), 1)
@@ -791,6 +793,11 @@ class Record(Case):
         for a, b in itertools.combinations(session.EVEN, 2):
             self.refused(f"{a} or {b}, not both", "record", "idle", "--option", b, "--option", a)
         self.refused("commit-hold or commit-aim, not both", "record", "idle", "--option", "commit-aim", "--option", "commit-hold")
+        for name in session.CLEARS:
+            for beside in ((), ("even-starts",), ("vertex-waits",), ("fights2",)):
+                self.refused("drawn-clears needs even-starts and vertex-waits beside it", "record", "idle", *(x for n in (name, *beside) for x in ("--option", n)))
+            for other in session.EVEN[2:]:
+                self.refused(f"{name} or {other}, not both", "record", "idle", *(x for n in (name, other, "vertex-waits") for x in ("--option", n)))
         self.run_tool("record", "none", "--option", "commit-aim")
         self.assertEqual(self.env["DXMT_LAB_COMMIT_WINDOW"], "aim")
         for name, value in zip(session.EVEN[2:], ("full", "tail")):
@@ -858,6 +865,8 @@ class Record(Case):
                 self.assertIn(f" DXMT_LAB_{part}=1", told)
             # One part of the set can take turns while the others stay on. Pacing and counting are no parts, but run beside them.
             for setting, single, option in self.TURNS:
+                if setting == "DRAWN_CLEARS" and "EVEN_STARTS" not in parts:
+                    continue  # Refused, see above.
                 for order in ((option, name), (name, option)):
                     self.assertEqual(settings(*order)[0], {**plain, **fight, setting: "abba"})
             self.assertEqual(settings(name, "fresh-pacing", "depth-count")[0], {**plain, **fight, "FRESH_PACING": "1", "PASSES_PIXELS": "1", "DEPTH_COUNT": "1"})

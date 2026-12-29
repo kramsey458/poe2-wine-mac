@@ -174,6 +174,26 @@ Usually it costs nothing, because the vertices are not that far ahead. But if th
 | `full` | The vertices of that one pass wait for all pixels instead. Simpler, but it costs more in heavy frames |
 | `tail` | Starts 50 passes before the end that the last frame suggests, whatever the passes do. This also covers fights without such a pass |
 
+## Clears that nothing draws into
+
+*Pending review. Not in a released build.*
+
+Metal has a second stop. **If a pass clears a compressed target and draws nothing, no later pass starts its vertices until all earlier pixels are done.** Metal does such a clear outside the pixel stage, in under a microsecond at any size. The driver asks the clear to wait for earlier pixels, and that wait then holds the vertices. [A small Metal program](RUN.md#clears-that-nothing-draws-into) without DXMT shows it. The same clear without the wait stops nothing, and neither does one on a heap or in a target that allows other formats. We only know this for an M5 Pro with macOS 27.
+
+In the game, one or two such clears stand in most frames of a fight, right in front of its effects. All vertices of those effects then run alone.
+
+[Patch 92](patches/92-drawn-clears.patch) adds a triangle that writes nothing. The clear then has a pixel stage, the wait stays there, and later vertices run beside the earlier pixels. Set `DXMT_LAB_DRAWN_CLEARS=1` together with [`DXMT_LAB_VERTEX_WAITS=1`](#vertices-behind-a-clear) and [`DXMT_LAB_EVEN_STARTS=1`](#even-starts). It is off by default.
+
+- It only acts on a clear of a whole `R16G16B16A16_FLOAT` target that Metal compresses, so with `DXMT_LAB_COLOR=1`. No other clear in our recordings stopped the vertices. A clear that a draw follows into the same target was never affected.
+- Without the stop, vertices could run far ahead, and frames would start late again. So the rule of even starts begins at this clear, and without that rule the patch does nothing.
+- The pass takes some 10 to 60 microseconds of pixel time instead of none, depending on the size of the target. If only few vertices follow, this can cost more than it gains.
+- It adds one small pipeline for the whole launch, made with the queue, and no shaders.
+- `abba` takes turns of 11 presents, without, with, with, without, for [a comparison within one launch](Capture.md#compare-a-shader-patch-within-one-launch).
+
+How much it gains depends on the vertex shaders. Vertices beside pixels are not free. In a larger version of the Metal program, light vertices saved 70 to 80 % of their time this way. With vertex shaders built like those of the game's large effect meshes, it was 36 to 57 %, and with calculations alone only 8 to 17 %, because then they just take the cores away from the pixels. **The gain in a real fight has not been measured.**
+
+More vertices wait for their pixels at the same time. In the Metal program, the driver did not take more memory for them, because its size follows the largest single pass.
+
 ## A moment to avoid
 
 *Pending review. Not in a released build.*

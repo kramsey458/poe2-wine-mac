@@ -103,6 +103,7 @@ EVEN = ("even-starts", "even-starts-abba", "even-starts-full", "even-starts-tail
 VERSIONS = tuple("shader-abba=" + name for name in ("zero-alpha", "early-discard", "narrow-outputs", "depth-first"))
 QUADS = ("quad-reuse", "quad-reuse-abba")
 COMMITS = ("commit-hold", "commit-aim")
+CLEARS = ("drawn-clears", "drawn-clears-abba")
 OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
@@ -136,6 +137,7 @@ OPTIONS = {
     **{name: dict(DXMT_LAB_QUAD_REUSE=value) for name, value in zip(QUADS, ("1", "abba"))},
     "steady-headroom": dict(DXMT_LAB_STEADY_HEADROOM="1"),  # Patch 85.
     **{name: dict(DXMT_LAB_COMMIT_WINDOW=value) for name, value in zip(COMMITS, ("hold", "aim"))},  # Patch 91.
+    **{name: dict(DXMT_LAB_DRAWN_CLEARS=value) for name, value in zip(CLEARS, ("1", "abba"))},  # Patch 92, beside patches 76 and 81.
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
@@ -145,8 +147,8 @@ OPTIONS.update({name: {k: v for part in parts for k, v in OPTIONS[part].items()}
 # With both reads on, patch 57 replaces patch 53, and the recording would claim both.
 # Small tiles change nothing on targets that packed-color compresses, so use one of the two.
 # All that take turns would switch in the same frames, so that a recording could not tell them apart.
-TURNS = (*(pair[1] for pair in (SPRITES, WAITS, PACED, EVEN, QUADS)), *VERSIONS)
-APART = ((VERIFY, REUSE), (RECORDS, NEAR), *((RECORDS, name) for name in FIGHTS), *itertools.product((PACKED, *FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, QUADS, *itertools.combinations(EVEN, 2), *itertools.combinations(TURNS, 2),
+TURNS = (*(pair[1] for pair in (SPRITES, WAITS, PACED, EVEN, QUADS, CLEARS)), *VERSIONS)
+APART = ((VERIFY, REUSE), (RECORDS, NEAR), *((RECORDS, name) for name in FIGHTS), *itertools.product((PACKED, *FIGHTS), SPRITES), *itertools.combinations(SPRITES, 2), WAITS, PACED, QUADS, CLEARS, *itertools.product(CLEARS, EVEN[2:]), *itertools.combinations(EVEN, 2), *itertools.combinations(TURNS, 2),
          COMMITS, ("lead-abba", PACED[1]), ("lead-abba", EVEN[1]))  # They take the same turns of 240 frames.
 
 
@@ -830,6 +832,9 @@ def record(p, name, chosen, dry, internet=None):
     require(len(set(chosen)) == len(chosen), "Give each option once.")
     for pair in APART:
         require(not set(pair) <= {x.partition(":")[0] for x in chosen}, "Choose {} or {}, not both.".format(*pair))
+    given = {setting for x in chosen for setting in settings(x)}
+    require(not set(CLEARS) & set(chosen) or {"DXMT_LAB_EVEN_STARTS", "DXMT_LAB_VERTEX_WAITS"} <= given,
+            "drawn-clears needs even-starts and vertex-waits beside it, for example from fights3.")
     require(LASTING not in chosen or {VERIFY, REUSE} & set(chosen), f"{LASTING} needs {VERIFY} or {REUSE} beside it.")
     require(internet is None or NETWORK in chosen, "--internet belongs to --option network.")
     require(internet is None or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", internet), "Give --internet a name or an address like 192.0.2.1.")
