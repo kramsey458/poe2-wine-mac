@@ -121,10 +121,10 @@ int main() {
   auto views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true), colors = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false),
        depths = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32, false);
   UINT used_depths = 0;
-  auto depth = [&](DXGI_FORMAT format, UINT16 layers = 1, bool hide = false) {
+  auto depth = [&](DXGI_FORMAT format, UINT16 layers = 1, bool hide = false, DXGI_FORMAT stored = DXGI_FORMAT_UNKNOWN) {
     Depth out;
     out.format = format;
-    out.image = texture(W, H, layers, format, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | (hide ? D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE : D3D12_RESOURCE_FLAG_NONE),
+    out.image = texture(W, H, layers, stored ? stored : format, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | (hide ? D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE : D3D12_RESOURCE_FLAG_NONE),
                         D3D12_RESOURCE_STATE_DEPTH_WRITE);
     for (bool reads : {false, true}) {
       D3D12_DEPTH_STENCIL_VIEW_DESC v{};
@@ -186,7 +186,7 @@ int main() {
   ComPtr<ID3D12RootSignature> root;
   OK(d->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
   const std::vector<char> vs = load("first12-vs.bin"), effect = load("first12-ps.bin"), fill = load("first12-fill.bin"), reveal = load("first12-reveal.bin");
-  auto pipeline = [&](const std::vector<char> &ps, D3D12_COMPARISON_FUNC func, bool writes, DXGI_FORMAT format, Stencil stencil = None, bool blind = false) {
+  auto pipeline = [&](const std::vector<char> &ps, D3D12_COMPARISON_FUNC func, bool writes, DXGI_FORMAT format, Stencil stencil = None, bool blind = false, INT bias = 0) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = root.Get();
     p.VS = {vs.data(), vs.size()};
@@ -198,6 +198,8 @@ int main() {
     p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     p.RasterizerState.DepthClipEnable = TRUE;
+    p.RasterizerState.DepthBias = bias;
+    p.RasterizerState.SlopeScaledDepthBias = bias / 1e5f;
     p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     if (&ps != &fill || blind) {
       p.NumRenderTargets = 2;
@@ -260,7 +262,7 @@ int main() {
       l->ClearRenderTargetView(rtv[i], black, 0, nullptr);
     }
   };
-  auto report = [&](const char *name) {
+  auto report = [&](const char *name, UINT64 more = 0) {
     auto l = list();
     for (UINT i = 0; i < 2; ++i) {
       barrier(l, image[i].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -273,7 +275,7 @@ int main() {
       barrier(l, image[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     finish(l);
-    UINT64 hash = 1469598103934665603ull;
+    UINT64 hash = 1469598103934665603ull ^ more;
     UINT lit = 0;
     for (UINT i = 0; i < 2; ++i) {
       const UINT *data = nullptr;
@@ -331,17 +333,17 @@ int main() {
     run({two.cmd.Get(), again.cmd.Get()});
     report("list-again");
   }
+  D3D12_INDIRECT_ARGUMENT_DESC a{};
+  a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+  const D3D12_COMMAND_SIGNATURE_DESC sd{sizeof(D3D12_DRAW_ARGUMENTS), 1, &a, 0};
+  ComPtr<ID3D12CommandSignature> signature;
+  OK(d->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&signature)));
+  auto args = buffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+  D3D12_DRAW_ARGUMENTS *data = nullptr;
+  OK(args->Map(0, nullptr, reinterpret_cast<void **>(&data)));
+  *data = {3, 2, 0, 0};
+  args->Unmap(0, nullptr);
   { // A direct draw and an indirect one in one pass. Only the first may leave early.
-    D3D12_INDIRECT_ARGUMENT_DESC a{};
-    a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
-    const D3D12_COMMAND_SIGNATURE_DESC sd{sizeof(D3D12_DRAW_ARGUMENTS), 1, &a, 0};
-    ComPtr<ID3D12CommandSignature> signature;
-    OK(d->CreateCommandSignature(&sd, nullptr, IID_PPV_ARGS(&signature)));
-    auto args = buffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
-    D3D12_DRAW_ARGUMENTS *data = nullptr;
-    OK(args->Map(0, nullptr, reinterpret_cast<void **>(&data)));
-    *data = {3, 2, 0, 0};
-    args->Unmap(0, nullptr);
     auto l = list();
     prepare(l, any, -1, base, any_fill.Get());
     clear(l);
@@ -434,6 +436,151 @@ int main() {
   simple("array", depth(D32, 2), any_draw.Get(), any_fill.Get(), true, base);
   simple("denied", depth(D32, 1, true), any_draw.Get(), any_fill.Get(), true, base);
   simple("16-bit", depth(D16), usual(D16).Get(), pipeline(fill, ALWAYS, true, D16).Get(), true, base);
+
+  // A bias moves the tested depth, but not one that the shader writes.
+  simple("bias-nearer", any, pipeline(effect, GE, false, D32, None, false, 1000000).Get(), any_fill.Get(), true, base);
+  simple("bias-away", any, pipeline(effect, GE, false, D32, None, false, -1000000).Get(), any_fill.Get(), true, base);
+  simple("bias-less-away", any, pipeline(effect, LE, false, D32, None, false, 1000000).Get(), any_fill.Get(), true, turned);
+  simple("bias-less-nearer", any, pipeline(effect, LE, false, D32, None, false, -1000000).Get(), any_fill.Get(), true, turned);
+  simple("typeless", depth(D32, 1, false, DXGI_FORMAT_R32_TYPELESS), any_draw.Get(), any_fill.Get(), true, base);
+  simple("typeless-stencil", depth(D32S8, 1, false, DXGI_FORMAT_R32G8X24_TYPELESS), both_draw.Get(), both_fill.Get(), false, base);
+  auto none = base;
+  none.at = 0;
+  none.share = 2;
+  { // Two viewports, one, another range of depths, a part, and the other direction of the test, all in one pass.
+    const D3D12_VIEWPORT area[]{{0, 0, W, H, 0, 1}, {0, 0, W, H, 0, 1}}, low{0, 0, W, H, 0, .005f}, part{13, 7, W / 2, H / 2, 0, 1};
+    const D3D12_RECT all[]{{0, 0, W, H}, {0, 0, W, H}};
+    const auto less_draw = pipeline(effect, LE, false, D32);
+    auto l = list();
+    prepare(l, any, -1, base, any_fill.Get());
+    clear(l);
+    begin(l, &any, any.reads, true, base);
+    l->RSSetViewports(2, area);
+    l->RSSetScissorRects(2, all);
+    draw(l, any_draw.Get());
+    l->RSSetViewports(1, area);
+    l->DrawInstanced(3, 1, 0, 1);
+    l->RSSetViewports(1, &low);
+    l->DrawInstanced(3, 1, 0, 2);
+    l->RSSetViewports(1, &part);
+    l->DrawInstanced(3, 1, 0, 3);
+    l->RSSetViewports(1, area);
+    draw(l, less_draw.Get());
+    draw(l, any_draw.Get());
+    finish(l);
+    report("viewports");
+  }
+  { // Old walls everywhere. An indirect draw in the same pass takes them away, between two direct ones.
+    auto l = list();
+    prepare(l, any, 1, base, any_fill.Get());
+    clear(l);
+    begin(l, &any, any.writes, true, base);
+    draw(l, any_draw.Get());
+    l->SetGraphicsRoot32BitConstants(0, sizeof(none) / 4, &none, 0);
+    l->SetPipelineState(away.Get());
+    l->ExecuteIndirect(signature.Get(), 1, args.Get(), 0, nullptr, 0);
+    l->SetGraphicsRoot32BitConstants(0, sizeof(base) / 4, &base, 0);
+    draw(l, any_draw.Get(), 2);
+    finish(l);
+    report("indirect-writes");
+  }
+  { // Indirect draws come first and in between. The binding of the pass must survive them.
+    auto l = list();
+    prepare(l, any, -1, base, any_fill.Get());
+    clear(l);
+    begin(l, &any, any.reads, true, base);
+    for (UINT k = 0; k < 4; ++k) {
+      l->SetPipelineState(any_draw.Get());
+      l->ExecuteIndirect(signature.Get(), 1, args.Get(), 0, nullptr, 0);
+      l->DrawInstanced(3, 1, 0, k);
+    }
+    finish(l);
+    report("indirect-first");
+  }
+  { // The effect behind walls, then a copy replaces the depth buffer, then the effect again.
+    const auto fresh = depth(D32);
+    auto l = list();
+    prepare(l, any, 1, base, any_fill.Get());
+    prepare(l, fresh, -1, base, any_fill.Get());
+    clear(l);
+    begin(l, &any, any.writes, true, base);
+    draw(l, any_draw.Get());
+    barrier(l, any.image.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_DEST);
+    barrier(l, fresh.image.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l->CopyResource(any.image.Get(), fresh.image.Get());
+    barrier(l, any.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    begin(l, &any, any.writes, true, base);
+    draw(l, any_draw.Get(), 2);
+    finish(l);
+    report("copied");
+  }
+  { // No depth buffer at all.
+    auto l = list();
+    clear(l);
+    begin(l, nullptr, {}, true, base);
+    draw(l, any_draw.Get(), 2);
+    finish(l);
+    report("no-depth");
+  }
+  { // The number of samples that pass is part of the result.
+    ComPtr<ID3D12QueryHeap> queries;
+    const D3D12_QUERY_HEAP_DESC hd{D3D12_QUERY_HEAP_TYPE_OCCLUSION, 2, 0};
+    OK(d->CreateQueryHeap(&hd, IID_PPV_ARGS(&queries)));
+    auto result = buffer(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto l = list();
+    prepare(l, any, -1, base, any_fill.Get());
+    clear(l);
+    begin(l, &any, any.reads, true, holes);
+    for (UINT k = 0; k < 2; ++k) {
+      l->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, k);
+      draw(l, any_draw.Get(), 1 + 3 * k);
+      l->EndQuery(queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, k);
+    }
+    l->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_OCCLUSION, 0, 2, result.Get(), 0);
+    finish(l);
+    const UINT64 *got = nullptr;
+    OK(result->Map(0, nullptr, reinterpret_cast<void **>(const_cast<UINT64 **>(&got))));
+    std::printf("FIRST12 samples %llu %llu\n", (unsigned long long)got[0], (unsigned long long)got[1]);
+    const UINT64 passed = got[0] * 1000003 + got[1];
+    result->Unmap(0, nullptr);
+    report("query", passed);
+  }
+  { // The depth buffer changes in front of every pass, in one list. A late read would show an older one.
+    auto l = list();
+    clear(l);
+    for (UINT k = 0; k < 24; ++k) {
+      auto c = base;
+      c.seed = 3 + 5 * k;
+      c.share = .5f;
+      prepare(l, any, k % 5 == 4 ? 1 : -1, c, any_fill.Get());
+      begin(l, &any, k & 1 ? any.writes : any.reads, true, c);
+      draw(l, any_draw.Get(), 2);
+    }
+    finish(l);
+    report("alternating");
+  }
+  { // The same in 24 submissions of two lists without a wait.
+    std::vector<List> keep;
+    for (UINT k = 0; k < 24; ++k) {
+      auto c = base;
+      c.seed = 11 + 7 * k;
+      c.share = .5f;
+      auto one = list(), two = list();
+      if (!k)
+        clear(one);
+      prepare(one, any, k % 5 == 4 ? 1 : -1, c, any_fill.Get());
+      begin(two, &any, k & 1 ? any.writes : any.reads, true, c);
+      draw(two, any_draw.Get(), 2);
+      OK(one->Close());
+      OK(two->Close());
+      ID3D12CommandList *lists[]{one.cmd.Get(), two.cmd.Get()};
+      queue->ExecuteCommandLists(2, lists);
+      keep.push_back(one);
+      keep.push_back(two);
+    }
+    run({});
+    report("submissions");
+  }
 
   // The time of many layers behind a wall and in front of nothing.
   for (float level : {1.f, 0.f}) {

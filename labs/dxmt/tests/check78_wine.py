@@ -2,7 +2,7 @@
 """Draw an effect with its own depth through D3D12 with and without the depth test of patch 78, in a new private Wine prefix. Offscreen.
 
 setup  clones a clean engine, installs one source-built driver and compiles the fixture. The shaders need a native DXC.
-check  the same pixels in 17 kinds of passes with the option off, on, taken from the shader store and beside the other options.
+check  the same pixels in 31 kinds of passes with the option off, on, taken from the shader store and beside the other options.
        The log must name the passes that may read the depth buffer, and hidden layers must get cheap.
 """
 import argparse
@@ -22,7 +22,8 @@ import run as probe
 from check79_wine import end
 
 CASES = ("read-only writable with-stencil stencil-kept less list-again indirect cleared moved-away two-lists half-cleared writes-depth "
-         "stencil-counts half-range array denied 16-bit").split()
+         "stencil-counts half-range array denied 16-bit bias-nearer bias-away bias-less-away bias-less-nearer typeless typeless-stencil viewports "
+         "indirect-writes indirect-first copied no-depth query alternating submissions").split()
 OTHERS = {"DXMT_LAB_" + name: value for name, value in (
     ("ZERO_ALPHA", "1"), ("EARLY_DISCARD", "1"), ("NARROW_OUTPUTS", "1"), ("TILES", "1"), ("LEAD", "1"), ("HEAP_LEAD", "1"), ("TEXTURE_LEAD", "1"),
     ("VERTEX_WAITS", "1"), ("BUFFER_GROUPS", "1"), ("PIXEL_LOOPS", "1"), ("QUAD_EXIT", "1"), ("NEAR_ZERO", "1"), ("PACKED_COLOR", "1"))}
@@ -96,8 +97,8 @@ def check(work, name):
         probe.require(on == bool(got["passes"]) == bool(got["pipelines"]) and not any(bad for _, bad in got["pipelines"]), f"{step}: unexpected pipelines {got}")
         probe.require(set(got["converted"]) == ({"yes"} if on and step != "store-again" else set()), f"{step}: unexpected conversions {got['converted']}")
         if on:
-            all_, read, written, cleared, unread = got["passes"]
-            probe.require(all_ == 32 and written >= 2 and cleared == 1 and unread == 3 and read == all_ - written - cleared - unread,
+            # At the 64th pass. Written: moved-away, two-lists, writes-depth, indirect-writes. Unreadable: array, denied, 16-bit, no-depth.
+            probe.require(got["passes"] == (64, 55, 4, 1, 4),
                           f"{step}: the wrong passes read the depth buffer: {got['passes']}")
             before = seen["others-off" if step.startswith("others") else "off"]["times"]
             probe.require(got["times"]["hidden"] < before["hidden"] / 2, f"{step}: hidden layers cost {got['times']} instead of {before}")

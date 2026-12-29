@@ -437,6 +437,7 @@ struct Probe {
       wrong += compare(m.name, f, f, im, result);
     }
     std::printf("EVEN12 %s pixels %u wrong %u\n", m.name, frames * 2 * side * side, wrong);
+    std::fflush(stdout);
     queue.Reset();  // The driver writes its counts now, after this line.
     return wrong;
   }
@@ -477,6 +478,7 @@ struct Probe {
     const int result = simulate(steps, count - 1, im);
     const UINT wrong = compare("window", count - 1, 0, im, result);
     std::printf("EVEN12 window pixels %u wrong %u\n", 2 * side * side, wrong);
+    std::fflush(stdout);
     for (auto &b : back) b.Reset();
     swap.Reset();
     chain.Reset();
@@ -497,7 +499,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
 }
 
 int main(int argc, char **argv) {
-  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::setvbuf(stdout, nullptr, _IOFBF, 4096);  // The driver writes to the same log. A line must go out in one piece.
   CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
   Probe probe;
   probe.setup();

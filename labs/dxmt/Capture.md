@@ -85,6 +85,8 @@ The first words say where the time went: **inside DXMT**, **outside DXMT**, **GP
 
 [What each word means](RUN.md#how-a-cause-is-named).
 
+It stutters, but there are no long gaps? [Tell slow frames, uneven starts, a waiting game and bad Wi-Fi apart](Motion.md).
+
 ## See who used the time of a freeze
 
 Many long gaps say **outside DXMT**. `--option pauses` divides that time. It includes `stalls`, so use it instead.
@@ -148,7 +150,7 @@ The copy's `system32` folder keeps the first build's DLLs. Wine loads the ones f
 python3 -IB labs/dxmt/session.py remove
 ```
 
-Recordings, memory logs, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
+Recordings, memory and network logs, screenshots and `Game.log` move to `PoE2Recordings` in your home folder. `Game.log` can name folders on your Mac, so read it before you share it. Everything else goes, including the sign-in you saved in the copy. Your normal launcher works as before. If `prepare` or `remove` was interrupted, run `remove` again.
 
 ## What is made
 
@@ -156,7 +158,7 @@ Recordings, memory logs, screenshots and `Game.log` move to `PoE2Recordings` in 
 | --- | --- | --- |
 | `~/PoE2Session` | Cloned engine with the new driver, a new Wine prefix, the cloned game and its own shader caches, recordings | Deleted |
 | `poe2-session-<id>` in your macOS cache folder | Metal's shader cache for the copy | Deleted. macOS may keep an empty temporary folder of the same name. |
-| `~/PoE2Recordings/<id>` | Recordings, memory logs, screenshots and `Game.log` | Made by `remove` and kept |
+| `~/PoE2Recordings/<id>` | Recordings, memory and network logs, screenshots and `Game.log` | Made by `remove` and kept |
 | `org.poe2-wine-mac.game.plist` and `org.winehq.wine.plist` in `~/Library/Preferences` | macOS keeps preferences by app name, so the copy cannot have its own. It may create or change these small files, as your normal launcher's Wine can. | Left alone, and named by `prepare` and `remove` |
 
 The copy leaves out your sign-in, account and shop data, the old Windows registry and item filters. From `poe2_production_Config.ini` it takes only display settings, both sets of key bindings, sound volumes and the WASD switch. Each line must match a known section, name and plain value. `prepare` prints how many lines were carried over and left out. **Other interface settings start at the game's defaults.** Kestrel's HUD, the guide and other helpers do not run.
@@ -173,6 +175,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `fights3` | `fights2` with `even-starts`, `narrow-outputs`, `quad-reuse` and `depth-first`. The same rules apply. Its shaders differ from those of `fights2`, so it needs a warm-up of its own. |
 | `early-handoff` | macOS receives each frame before its GPU work ends. This avoids a wait when another window covers part of the game under Rosetta. Without `overlay` nothing covers the game in the copy, so it may change nothing there. [Test results](README.md#early-frame-handoff) |
 | `overlay` | Shows a small clock above the game, like a HUD would be. Clicks go through it, it cannot take focus, and it reads no input and records nothing. It ends with the session. `record` and `report` print for how many seconds it was above the game. In four launches of the real game, it was above the full-screen game in 100 to 102 of 101 to 102 seconds and never had the focus. The game still entered full screen. |
+| `network` | Asks your router for an answer about five times a second and counts packets, in a file next to the recording. The file holds no addresses. `--internet HOST` also asks a computer of your choice, and is off otherwise. [Bad Wi-Fi or slow frames](Motion.md) |
 | `stage-store-verify` | Keeps converted shaders in the copy and compares them on later launches. `record` and `report` print the counts of each program that ran and what they prove. After the second launch, `hits` should be close to `lookups`, `checked` close to `hits`, and `mismatches` 0. It makes nothing faster. |
 | `stage-store-reuse` | Uses the shaders that `stage-store-verify` kept and skips their conversion. Nothing is compared, so use it only after a verify launch ended with **Good.** The result shows how many were found. Missing ones are converted as usual and kept. After an update of macOS or the renderer, that is all of them. Both options let the store grow to 1024 MiB, enough for several sets of shaders. Every renderer build and every choice of shader options needs its own set. Beyond the limit, the store drops those that were not used for longest. It cannot be combined with `stage-store-verify`. |
 | `stage-store-lasting` | Experiment, patch 90. Use it beside one of the two options above. Kept shaders then survive a new renderer build, as long as its shader converter is the same. They form a set of their own, so the first launch with it starts empty. Run `stage-store-verify` once after each new renderer build. [How it decides](README.md#entries-that-outlive-a-renderer-build). |
@@ -196,7 +199,7 @@ Add `--option NAME` to `record`. A build that does not know a setting is refused
 | `depth-first` | Experiment, patch 78. One costly effect shader that writes its own depth stops where a wall is clearly in front. [What it does](README.md#the-depth-before-the-effect). It adds a second pipeline for each of its pipelines, so record a warm-up first. `record` and `report` print how many passes used it. |
 | `quad-reuse` | Experiment, patch 84. Shaders for quads without indices run four times for each quad instead of six, where the corners provably repeat. [What it does](README.md#quads-without-indices). Vertex shaders are converted again on the first launch with it, so record a warm-up first. `record` and `report` print how many draws took part. |
 | `quad-reuse-abba` | The same, turned off, on, on, off in blocks of 11 frames. It cannot be combined with the other options that take turns. |
-| `steady-headroom` | Experiment, patch 85. Asks macOS for a steady brightness reserve, so that banners and the Dock do not disturb the pictures. [What it does](README.md#steady-brightness). |
+| `steady-headroom` | Experiment, patch 85. Asks macOS for a steady brightness reserve, so that banners and the Dock disturb the pictures for less time. [What it does](README.md#steady-brightness). |
 | `pixels` | Also counts the pixels that every shader put on screen, for [the slowest fight frames](#find-what-makes-the-worst-fight-frames-slow). Patch 68. |
 | `zero-alpha` | Experiment, patch 75. Skips the light of effect pixels that have faded out completely. [What it does](README.md#effects-that-have-faded-out). With `pixels`, such pixels also disappear from the counts, so compare the pixels per instance of a shader with a launch without the option to see its share. |
 | `effect-tiles` | Experiment, patches 68 and 73. Smaller GPU tiles for passes made of blended effects that only test depth. [What it does](README.md#effects-in-many-layers). It changes nothing on targets that `packed-color` compresses, so [the two cannot be combined](README.md#wrong-blocks-in-compressed-targets). |

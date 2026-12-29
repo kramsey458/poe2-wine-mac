@@ -225,7 +225,7 @@ A game can draw quads from the vertex number alone, with six corners for each. T
 
 [Patch 84](patches/84-quad-reuse.patch) and its [proof](quad_corners.hpp) find vertex shaders in which corner 4 always gives the same as corner 2, and corner 5 the same as corner 1. Their draws then share one index buffer, `0 1 2 3 2 1` and so on, and Metal uses the finished corners again. `DXMT_LAB_QUAD_REUSE=1` turns it on. It is off by default. `abba` takes turns for whole frames: 11 presents without, 22 with it and 11 without.
 
-- **What counts as proof:** the shader uses the vertex number only minus the first one, and that only divided by 6 or as the remainder. The pass follows the code once for each of the two corners. Every number that depends on the corner must come out the same, from whole numbers and choices alone. It never works out a fraction itself, so rounding on the GPU cannot make it wrong. A shader that writes to memory or that the pass does not understand keeps its usual draw.
+- **What counts as proof:** the shader uses the vertex number only minus the first one, and that only divided by 6 or as the remainder. The pass follows the code once for each of the two corners. Every number that depends on the corner must come out the same, from whole numbers and choices alone. It never works out a fraction itself, so the answer does not depend on rounding in our code. Metal's own compiler comes after it, so the fixture compares the pixels too. A shader that writes to memory or that the pass does not understand keeps its usual draw.
 - **Which draws:** triangle lists without indices, from 6 to 65,532 corners for each instance. The first vertex, the first instance, the vertex and triangle numbers and flat values stay the same. Indexed, indirect and mesh shader draws do not change, and neither does anything with geometry, tessellation or stream output.
 - **What it costs:** one buffer of 128 KiB, made when the game starts. The first launch with it converts the vertex shaders again. It adds no pipelines and no Metal shaders.
 
@@ -474,14 +474,16 @@ macOS keeps some brightness above white in reserve for HDR, its headroom. On the
 [Patch 85](patches/85-steady-headroom.patch) lets the game's own layer ask for 1.2 all the time, so that nothing is left to change. Set `DXMT_LAB_STEADY_HEADROOM=1`. It is off by default and needs macOS 26 or later. The log says `LABHEADROOM 1.2` once it asks.
 
 - The picture's format, color space and values stay as they are. macOS may not tone map it.
-- It takes part only in plain SDR: 8 or 10 bits a channel in sRGB or BT.2020. If the game chooses HDR or a floating-point format, the layer goes back to the values that macOS sets by itself.
+- It takes part only in plain sRGB with 8 or 10 bits a channel. If the game chooses HDR, BT.2020 or a floating-point format, the layer goes back to the values that macOS sets by itself.
 - The driver still sees HDR as off, because it reads another property.
 - It adds no pipelines, passes or shaders, and no frame waits for longer.
 - Changes from the brightness keys, the light sensor or real HDR content remain.
 
-In a full-screen test window, not in the game itself, each of the two runs without the option had three changes, at 15, 21 and 41 seconds. In them, 38% of the pictures took more than 6 ms from the end of the GPU's work to the screen. The two runs with the option had no change and 0.2% such pictures around the same seconds. Outside the changes, pictures took 1.9 ms in all four.
+In the game, short launches standing still had no change with the option, and neither had one session of play. That session had no comparison without it.
 
-For the same still picture, the backlight drew about 0.01 W more at 1.2 than at 1.0, of 2.4 W. Whether the picture looks equally bright is for your eyes to judge. `show` in the checks is made for that.
+**In a test window** that fills the screen and draws a frame about every 9.5 ms, each of two runs without the option had three changes, at 15, 21 and 41 seconds. In the 3.4 seconds around each, 24% of the pictures took more than 6 ms from the end of the GPU's work to the screen. The two runs with the option had no change and 0.1% such pictures in the same seconds.
+
+On this Mac, the backlight drew 0.01 to 0.02 W more at 1.2 than at 1.0, of 2.4 W, for the same still picture. Another panel may need more. Whether the picture looks equally bright is for your eyes to judge. `show` in the checks is made for that. Screenshots by macOS and external displays are untested.
 
 [The checks](RUN.md#steady-brightness) cover the layer without a window, and the brightness and the pictures' way to the screen with one.
 

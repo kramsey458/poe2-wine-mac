@@ -94,6 +94,9 @@ def moved(info, field=2):
     return os.stat_result([v + (i == field) for i, v in enumerate(info[:10])], {k: getattr(info, k) for k in more})
 
 
+LOOP = "127.0.0.1", session.network.socket.if_nametoindex("lo0")  # No test asks the real router.
+
+
 def foreign(info):
     """The same file with another owner."""
     return moved(info, 4)
@@ -127,7 +130,8 @@ class Case(unittest.TestCase):
         for target, name, new in (
                 (session, "processes", lambda: list(self.running)), (session, "tool", self.tool),
                 (session, "programs", lambda: self.programs()), (session, "LOOK", .01), (session, "QUIET", .3), (session, "CLOSING", .3),
-                (session, "user_cache", lambda: self.cache), (play, "bind", lambda root: None),
+                (session, "user_cache", lambda: self.cache),
+                (session.network, "router", lambda: LOOP), (play, "bind", lambda root: None),
                 (play, "display_ok", lambda: None), (play.receipt, "verify_build", self.verify),
                 (session.time, "strftime", self.stamp)):
             patch = mock.patch.object(target, name, new)
@@ -1028,6 +1032,38 @@ class Record(Case):
             out = self.run_tool("record", "idle")
         self.assertIn("WARNING: the memory log stopped early or is missing. Cannot read the memory counters.", out)
         self.assertIn("Recorded", out)
+
+    def test_the_network_log_is_an_option_and_names_nobody(self):
+        self.during = lambda: session.time.sleep(.5)
+        self.assertNotIn("Network-", self.run_tool("record", "idle"))
+        self.assertEqual(list(self.p.logs.glob("Network-*")), [])
+        self.refused("--internet belongs to", "record", "idle", "--internet", "far.example")
+        self.refused("Give --internet a name", "record", "idle", "--option", "network", "--internet", "-f far.example")
+        self.assertIn("asks nothing outside", self.run_tool("record", "idle", "--dry-run", "--option", "network"))
+        self.assertEqual(list(self.p.logs.glob("Network-*")), [])
+        asked = mock.Mock(return_value=LOOP[0])
+        with mock.patch.object(session.network.socket, "gethostbyname", asked):
+            out = self.run_tool("record", "idle", "--option", "network")
+            self.assertFalse(asked.called)
+            log, = self.p.logs.glob("Network-*")
+            self.assertEqual(log.stem.partition("-")[2], Path(self.env["DXMT_LAB_PASSES"]).stem.partition("-")[2])
+            self.assertIn(f"Recorded {log} ", out)
+            self.assertNotIn("WARNING: the network", out)
+            self.assertEqual(list(session.network.Log(log).usual), ["router"])
+            out = self.run_tool("record", "far", "--option", "network", "--internet", "far.example")
+        asked.assert_called_once_with("far.example")
+        self.assertIn("sees your address", out)
+        self.assertNotIn("far.example", out + (self.p.logs / "Game.log").read_text() + "".join(x.read_text() for x in self.p.logs.glob("Network-*")))
+        with mock.patch.object(session.network, "router", mock.Mock(side_effect=ValueError("No router was found."))):
+            out = self.run_tool("record", "cut", "--option", "network")
+        self.assertIn("WARNING: the network log is incomplete or missing. No router was found.", out)
+        self.assertIn("Recorded", out)
+        with mock.patch.object(session.subprocess, "run", mock.Mock(return_value=mock.Mock(returncode=0))) as run:
+            self.run_tool("report", "idle")
+        self.assertEqual([Path(c[0][0][2]).name for c in run.call_args_list], ["passes.py", "memory.py", "network.py"])
+        self.assertEqual([Path(x).name[:7] for x in run.call_args_list[2][0][0][3:]], ["Network", "Passes-"])
+        self.run_tool("remove")
+        self.assertEqual(len(list(self.p.kept.glob("*/Network-*"))), 2)
 
     def test_a_game_that_recorded_nothing(self):
         self.writes = []
