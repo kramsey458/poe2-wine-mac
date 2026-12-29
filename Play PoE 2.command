@@ -96,10 +96,8 @@ hours() {  # Minutes as words, rounded up.
 }
 
 saved=($lab/[0-9a-f](#c64).json) speed=
-if (( ! $#saved )) || [[ -e $lab/downloading ]]; then
-  caffeinate -i -w $$ &!  # The Mac stays awake for the setup and for the big download.
-fi
 if (( ! $#saved )); then
+  caffeinate -i -w $$ &!  # The Mac stays awake during the setup. For the download of the game, oneclick.py does the same.
   zmodload zsh/mathfunc
   mkdir -p $lab $inputs
   say "Hi! This sets up Path of Exile 2 on your Mac."
@@ -140,7 +138,9 @@ if ! ready; then
   xcode-select --install >/dev/null 2>&1 || true
 fi
 if (( ! $#saved )); then
-  say $'\n'"That was everything. You can walk away now. Plug in the charger and leave the lid open."
+  now="You can walk away now."
+  ready || now="When Apple's window shows that it is downloading, you can walk away."
+  say $'\n'"That was everything. $now Plug in the charger and leave the lid open."
   say "First your Mac builds what it needs. That took about 11 minutes on a very fast Mac and takes longer on others."
   if [[ -n $new ]]; then
     say "Then the game opens and downloads itself, about $game_size GB."

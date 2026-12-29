@@ -443,6 +443,8 @@ class Later(Case):
             self.launched.append((name, [str(c) for c in cmd], awake))
             return name, Job(self.codes[0])
         s.begin = begin
+        self.awake = []
+        s.stay_awake = self.awake.append
         return s, item, game
 
     def test_start(self):
@@ -478,6 +480,7 @@ class Later(Case):
             with self.assertRaisesRegex(Stop, "before its download was done.*\n.*again to go on"):
                 s.start(oneclick.REPO, item)
             self.assertTrue(note.exists())
+        self.assertEqual(len(self.awake), 5)
         os.truncate(game / "Content.ggpk", oneclick.COMPLETE)
         self.codes[0] = 1
         with self.assertRaisesRegex(Stop, "stopped with an error"):
@@ -489,6 +492,7 @@ class Later(Case):
         self.out.truncate(0)
         s.start(oneclick.REPO, item)
         self.assertNotIn("downloads itself", self.out.getvalue())
+        self.assertEqual(len(self.awake), 7)  # Not for a normal start.
 
     def test_a_client_that_was_cut_off_while_it_replaced_itself_comes_back(self):
         self.install()
@@ -606,6 +610,10 @@ class Command(unittest.TestCase):
                 s.run("one", "/bin/sh", "-c", "exit 3", sorry="No")
             self.assertTrue((s.logs / "one.old").is_file())
 
+    def test_a_mac_that_stays_awake_sleeps_again_afterwards(self):
+        s, job = oneclick.Setup(HERE), subprocess.Popen(["/bin/sleep", "0.2"])
+        self.assertEqual((s.stay_awake(job).wait(10), job.wait(10)), (0, 0))
+
 
 class FirstMinute(unittest.TestCase):
     """The double-clicked file itself, with fake tools and an invented home folder."""
@@ -671,7 +679,7 @@ class FirstMinute(unittest.TestCase):
 
     def test_a_new_mac_asks_everything_before_anybody_walks_away(self):
         out = self.play()
-        order = ["Hi!", "have rules", "Press A if you agree", "installer of the game", "needs Rosetta", "Command Line Tools", "Click Install", "You can walk away now", "4 hours to 8 hours", "RUN"]
+        order = ["Hi!", "have rules", "Press A if you agree", "installer of the game", "needs Rosetta", "Command Line Tools", "Click Install", "it is downloading, you can walk away", "4 hours to 8 hours", "RUN"]
         places = [out.index(words) for words in order]
         self.assertEqual(places, sorted(places))
         self.assertIn("only a guess", out)
@@ -680,6 +688,7 @@ class FirstMinute(unittest.TestCase):
         self.assertIn("terms-of-use", (self.lab / "terms-accepted").read_text())
         # Until something is saved, the next start goes on without asking the same again.
         out = self.play(keys="")
+        self.assertIn("You can walk away now", out)
         for words in ("rules", "Rosetta", "Command Line", "Getting the installer"):
             self.assertNotIn(words, out)
         self.saved()
@@ -746,15 +755,12 @@ class FirstMinute(unittest.TestCase):
             self.tool("ioreg", f"cat <<'X'\n{text}{outer}X")
             self.assertNotIn("unplug", self.play())
 
-    def test_the_big_download_keeps_the_mac_awake_later_too(self):
+    def test_the_mac_stays_awake_only_during_the_setup(self):
         self.tool("caffeinate", 'echo "$*" >> "$HOME/awake"')
         self.play()
         self.saved()
         self.play()
-        self.assertEqual(len((self.home / "awake").read_text().splitlines()), 1)
-        (self.lab / "downloading").touch()
-        self.play()
-        self.assertRegex((self.home / "awake").read_text().splitlines()[1], "^-i -w [0-9]+$")
+        self.assertRegex((self.home / "awake").read_text(), "^-i -w [0-9]+\n$")
 
     def test_the_app_opens_the_project_or_says_what_to_do(self):
         project = self.home / "it's here"

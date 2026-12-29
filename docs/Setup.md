@@ -1,6 +1,6 @@
 # Apple D3DMetal launcher
 
-This guide covers **PoE 2 Wine.app** and the three commands in the repository root. They still use Apple’s evaluation environment. The primary development path is [DXMT](../README.md#set-up-the-launcher), which uses its own Wine build, game copy and start command. You can keep this app installed while trying DXMT.
+This guide covers **PoE 2 Wine.app** and the three commands in the repository root. They still use Apple’s evaluation environment. The primary development path is [DXMT](../README.md#set-up-and-play), which uses its own Wine build, game copy and start command. You can keep this app installed while trying DXMT.
 
 [Build the app](#build-from-a-checkout) · [Check an installation](#verify-or-diagnose) · [Update or roll back](#updating-and-rolling-back) · [Optional tools](#optional-tools)
 

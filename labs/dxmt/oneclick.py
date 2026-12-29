@@ -126,6 +126,10 @@ class Setup:
                                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                           pass_fds=(self.lock,) if self.lock is not None else ())
 
+    def stay_awake(self, job):
+        """No sleep while this one runs."""
+        return subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(job.pid)], env=self.env, stdin=subprocess.DEVNULL)
+
     def wait(self, *jobs):
         """Wait for all of them, so that one failure costs nothing that another one finished."""
         start, told = time.monotonic(), 0
@@ -562,6 +566,8 @@ class Setup:
         else:
             self.say("\nStarting the game. Leave this window open while you play. Sign in only inside the game.")
         name, job = self.begin("play", PYTHON, "-IB", source / "labs/dxmt/desk.py", "start", awake=False)
+        if loading:
+            self.stay_awake(job)
         failed = job.wait()
         if loading and archive.exists() and archive.stat().st_size >= COMPLETE:
             if not failed:
