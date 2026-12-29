@@ -730,9 +730,10 @@ class Record(Case):
     # One setting each: option, setting, value.
     PLAIN = (
         ("pixels", "PASSES_PIXELS", "1"),
-        ("early-discard", "EARLY_DISCARD", "1"),
         ("wait-log", "LEAD_LOG", "1"),
         ("zero-alpha", "ZERO_ALPHA", "1"),
+        ("early-discard", "EARLY_DISCARD", "1"),
+        ("narrow-outputs", "NARROW_OUTPUTS", "1"),
     )
     # What the set for heavy fights turns on.
     FIGHTS = dict(NEAR_ZERO="1", PACKED_COLOR="1", ZERO_ALPHA="1", EARLY_DISCARD="1", VERTEX_WAITS="1")
@@ -1017,6 +1018,15 @@ class Record(Case):
         self.assertEqual([x.partition(". ")[0] for x in said("Passes-d-1.bin")], ["Packed HDR targets: 12 raw copies, 3 of them kept the raw words"])
         self.assertIn("--option color-log", said("Passes-d-2.bin")[0])
         self.assertEqual(said("Passes-d-3.bin"), [])
+
+    def test_narrow_outputs_are_reported(self):
+        log = self.p.logs / "Game.log"
+        log.write_text("\nLABRUN Passes-e-1.bin DXMT_LAB_NARROW_OUTPUTS=1 x=1\ninfo:  LABOUTPUTS 1 0\ninfo:  LABOUTPUTS 9 1\r\ninfo:  LABOUTPUTS 8 0\n"
+                       "\nLABRUN Passes-e-2.bin DXMT_LAB_NARROW_OUTPUTS=1 x=1\n\nLABRUN Passes-e-3.bin x=1\ninfo:  LABOUTPUTS 1 0\n")
+        said = lambda name: [x for x in session.remarks(log, name) if x.startswith("Narrow")]
+        self.assertEqual(said("Passes-e-1.bin"), ["Narrow outputs: at least 9 pipelines, 1 of them refused by Metal and made as usual."])
+        self.assertIn("patch 79", said("Passes-e-2.bin")[0])
+        self.assertEqual(said("Passes-e-3.bin"), [])
 
     def test_full_screen_is_reported(self):
         log = self.p.logs / "Game.log"

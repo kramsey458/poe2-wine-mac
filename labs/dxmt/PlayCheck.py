@@ -286,7 +286,9 @@ class Recipe(unittest.TestCase):
                          "41-stable-grid.patch", "42-parallel-stages.patch", "43-frame-intervals.patch",
                           "52-heap-payloads.patch", "53-record-reads.patch", "56-packed-color.patch", "57-near-zero-reads.patch",
                           "58-pass-capture.patch", "59-stage-store.patch", "stage_store.h",
-                          "61-stall-causes.patch", "65-pause-owner.patch", "77-early-discard.patch"} <= names)
+                          "61-stall-causes.patch", "65-pause-owner.patch", "77-early-discard.patch",
+
+                          "79-narrow-outputs.patch", "narrow_varyings.hpp"} <= names)
 
 
 class Lifecycle(unittest.TestCase):

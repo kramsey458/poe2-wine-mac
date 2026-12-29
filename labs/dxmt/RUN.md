@@ -549,6 +549,17 @@ python3 -IB labs/dxmt/tests/check77_wine.py check /path/to/new-folder --name fir
 
 `check` draws an effect with values around its limit into a packed and a plain float target. The colors must be the same without the option, with an unknown value and with `1`, and only `1` may change a shader. Then it gives both settings one folder of converted shaders. Neither may find a shader of the other. The translator itself is tested by `native.py --fixture factor` and its variants.
 
+## Outputs in selections
+
+`python3 -IB labs/dxmt/tests/check79_wine.py` tests [narrow outputs](README.md#only-the-numbers-a-pixel-shader-reads) through DX12 and Wine in a new private prefix, offscreen. It needs llvm-mingw in `PATH`, a clean Wine engine, a driver build and the pinned DXC archive.
+
+```sh
+python3 -IB labs/dxmt/tests/check79_wine.py setup /path/to/new-folder --engine /path/to/engine --build /path/to/driver-build --dxc dxc_2026_11_26.zip
+python3 -IB labs/dxmt/tests/check79_wine.py check /path/to/new-folder --name first
+```
+
+`check` draws triangles of every size, some of them behind the eye, into a 32-bit float target. The pixel shaders read all or a few of the numbers, by index, with slopes, and with every kind of interpolation: perspective, linear, flat, centroid, per sample and at a chosen place. They also read whole numbers and 16-bit ones. In four cases Metal would round differently if the unread numbers were simply dropped. In three of them they are harder to keep in use: one was never written, two are equal, or the selection begins with a number that was never written. One case draws depth alone first and then only the pixels with exactly that depth. Each case runs from DXBC and from DXIL. Every bit must stay the same with the option off, on, from the shader store and off again. The stored shaders must show which pipelines used it.
+
 ## Freeze causes
 
 `python3 -IB labs/dxmt/tests/check61_wine.py` causes 29 known situations in a DX12 window, such as a pipeline on the presenting thread, a pipeline another thread needs first, a burst nobody waits for, a wait for a busy worker through the game's own event, a sleep, a full submission queue and a slow GPU frame. `check` compares each with the side and cause that `freezes.py` names. Two of them have a launch of their own: steady game work with some extra GPU work, and more threads than the recorder has room for. `bench` measures the cost against no recording and against frame intervals alone. `python3 -IB labs/dxmt/tests/check61.py /path/to/patched/src` runs the scenes of the pass recorder's test with both recorders on. Seven more threads make nested calls, and one of them stays in a single call from the first frame to the last. It also covers a stopped writer, the size limit, a killed process and the default path, and takes the same `--arch` and `--sanitize` options. The reader has its own CPU-only tests in `python3 -IB labs/dxmt/StallCheck.py`. See [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).

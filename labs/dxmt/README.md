@@ -108,6 +108,18 @@ A shader can declare a texture that it never reads. The driver cannot tell, so i
 
 Pixels wait exactly as before. In [the fixture](RUN.md#vertices-behind-a-clear), removing the first wait alone changed nothing. Removing both made a frame full of small triangles faster by about a fifth, and one with costly vertex shaders by a twenty-fifth: vertices can only use what the pixels leave free. The effect in a real fight has not been measured.
 
+## Only the numbers a pixel shader reads
+
+A vertex shader hands numbers to the pixel shader in groups of four. Metal drops a group that the pixel shader never reads. If it reads one number of the four, Metal keeps them all, and the GPU stores each of them for every vertex. Game shaders often read only one or two.
+
+[Patch 79](patches/79-narrow-outputs.patch) and its [converter pass](narrow_varyings.hpp) let a vertex shader offer each group in every selection of its numbers. The pixel shader takes the selection it needs, and Metal drops the others. `DXMT_LAB_NARROW_OUTPUTS=1` turns it on. It is off by default. Positions, clip distances, 16-bit numbers, the kind of interpolation and the order of the inputs stay the same. There is one such form of each shader, whatever it is combined with, so the option adds no shaders or pipelines. The first launch with it converts and compiles each shader again. If Metal refuses a pipeline in this form, the renderer creates it in the usual one. Pipelines with geometry or tessellation shaders keep the usual form.
+
+In [the fixture](RUN.md#outputs-in-selections), every pixel stays the same. The gain depends on how many numbers a shader leaves unread. The effect in a real fight has not been measured.
+
+Shaders allow fast math, and Metal may round a vertex output differently once its neighbors are gone. So the vertex shader keeps every unread number in use, through a condition that never comes true. Metal still computes such a number, but it no longer hands it over. **This is tested, not guaranteed.** Compare the vertex shaders of a game bit by bit before you rely on the option.
+
+**One case can change a pixel.** A pixel shader can read a number that its vertex shader never writes. D3D12 leaves that number undefined, with or without the option, and the two forms can give different values for it. Other numbers of the same group stay the same.
+
 ## Compressed HDR targets
 
 *Pending review. Not in a released build.*

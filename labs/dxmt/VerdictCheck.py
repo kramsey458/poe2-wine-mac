@@ -15,12 +15,15 @@ import passes
 import verdict
 from FightCheck import scene
 from PassCheck import MS, START, capture, pack
+from StallCheck import Session
 
 
-def launch(spans=((30, 90), (92, 110)), seconds=130, saves=.0, packed=0.0, slower=1.0, seed=3, layers=None):
-    """Fifty frames a second. Seconds within spans are a fight, in which effects cover the screen so many layers deep. Compression saves time only in the passes that write those targets."""
-    frames, rng, level = [], random.Random(seed), 0.0
+def launch(spans=((30, 90), (92, 110)), seconds=130, saves=.0, packed=0.0, slower=1.0, seed=3, layers=None, late=None):
+    """Fifty frames a second. Seconds within spans are a fight, in which effects cover the screen so many layers deep. Compression saves time only in the passes that write those targets.
+    late: {ticket: ms} by which this frame and all after it come later."""
+    frames, rng, level, at = [], random.Random(seed), 0.0, START - 20 * MS
     for i in range(seconds * 50):
+        at += (20 + (late or {}).get(i + 1, 0)) * MS
         level = .97 * level + rng.gauss(0, .1)
         busy, on = any(a <= i / 50 < b for a, b in spans), fight.turn(i)
         rows = scene(effect=(6 + level) * (1 - saves * on) if busy else 1.0, slower=slower)
@@ -28,7 +31,7 @@ def launch(spans=((30, 90), (92, 110)), seconds=130, saves=.0, packed=0.0, slowe
         for r in rows:
             if r["shader"] in (11, 12):  # Two of the three filters write a packed target.
                 r["color"], r["ms"] = passes.PACKED, r["ms"] * (1 - packed)
-        frames.append(pack(i + 1, rows, START + i * 20 * MS, START + (i * 20 + 15) * MS, passes.KEPT if (i + 1) % 7 == 0 else 0, busy=sum(r["ms"] for r in rows),
+        frames.append(pack(i + 1, rows, at, at + 15 * MS, passes.KEPT if (i + 1) % 7 == 0 else 0, busy=sum(r["ms"] for r in rows),
                            covered=[2_000_000 * (layers if busy and r["shader"] == 5 else 1) for r in rows] if layers else None))
     return capture(frames, every=7)
 
@@ -111,7 +114,8 @@ class VerdictCheck(unittest.TestCase):
         shown = lambda t: START + 5000 * MS + t * 20 * MS + (60 * MS if t >= 2000 else 0)
         frames = [mock.Mock(ticket=t, request=START + 5000 * MS + t * 20 * MS, shown=shown(t)) for t in range(1, 6500)]
         recording = mock.Mock(frames=frames, by_ticket={f.ticket: f for f in frames}, clock=lambda ns: "12:00:00")
-        gap = mock.Mock(ns=80 * MS, place="fight", share=[(mock.Mock(cause="pipeline"), 45 * MS)], left=15 * MS, cause="pipeline", side="inside DXMT")
+        gap = mock.Mock(ns=80 * MS, place="fight", share=[(mock.Mock(cause="pipeline"), 45 * MS)], left=15 * MS, cause="pipeline", side="inside DXMT",
+                        cur=mock.Mock(request=START + 5000 * MS + 60_000 * MS))
         away = mock.Mock(ns=300 * MS, place="quiet", share=[], left=0, cause="game_working", side="outside DXMT")
         seen = []
         def analyse(r, spans):
@@ -119,10 +123,42 @@ class VerdictCheck(unittest.TestCase):
             return dict(gaps=[gap, away], not_recorded=[], rates=dict(fight=dict(minutes=1.3, frames=4000)))
         with mock.patch.object(verdict.freezes, "Recording", return_value=recording), mock.patch.object(verdict.freezes, "analyse", analyse):
             lines = verdict.freeze_lines(other, c, [(30, 110)])
-        self.assertEqual([[round(x, 3) for x in s] for s in seen[0]], [[30, 110]])
+        self.assertEqual([[round(x, 3) for x in s] for s in seen[0]], [[25, 115]])  # With the moments around it.
         self.assertRegex(lines[0], "1 came more than 25 ms.*1 more than 50 ms, 0 more than 100 ms")
         self.assertIn("shader conversion and pipeline creation 75%, not explained 25%", lines[1])
         self.assertEqual(lines[2], "  80 ms at 12:00:00: shader conversion and pipeline creation (inside DXMT)")
+        self.assertIn("Far from the fight, 1 more came over 50 ms after the one before, the longest 300 ms", lines[3])
+
+    def frozen(self, late, **k):
+        """The report on a launch and its gap log, in which the same frames are late."""
+        Session(count=130 * 50, step=20, late=late).write(self.path.with_name("Stalls-one-20270101-000000.bin"))
+        return self.say(launch(late=late, **k))
+
+    def test_a_freeze_that_ends_a_part_of_the_fight_is_still_reported(self):
+        # After the death of the character the effects are gone, so the second of the freeze is as light as a quiet one.
+        text = self.frozen({61 * 50: 160}, spans=((30, 60), (68, 100)))
+        self.assertRegex(text, "THE FIGHT: .*:.* to .*:.*, .*:.* to .*:.*, 62 seconds")
+        self.assertIn("1 came more than 25 ms after the one before, 1 more than 50 ms, 1 more than 100 ms", text)
+        self.assertRegex(text, r"180 ms at .*, in a calmer moment beside the fight")
+        self.assertNotIn("No freeze", text)
+        # The same for one just after the last part, and for one inside a part, which needs no remark.
+        self.assertIn("in a calmer moment beside the fight", self.frozen({103 * 50: 160}, spans=((30, 100),)))
+        text = self.frozen({70 * 50: 160}, spans=((30, 100),))
+        self.assertIn("1 more than 100 ms", text)
+        self.assertNotIn("beside the fight", text)
+        # Far away it does not count, but nobody has to guess that it was there.
+        text = self.frozen({120 * 50: 160}, spans=((30, 100),))
+        self.assertIn("No freeze in this range.", text)
+        self.assertIn("Far from the fight, 1 more came over 50 ms after the one before, the longest 180 ms", text)
+
+    def test_seconds_without_frames_do_not_cut_the_fight(self):
+        late = {60 * 50: 5500}
+        self.path.write_bytes(launch(spans=((30, 90),), late=late))
+        self.assertEqual(verdict.find(fight.longest(self.path))[2], [(30, 96)])
+        self.assertIn("1 more than 100 ms", self.frozen(late, spans=((30, 90),)))
+        # Calmer play of the same length does.
+        self.path.write_bytes(launch(spans=((30, 60), (66, 90))))
+        self.assertEqual(verdict.find(fight.longest(self.path))[2], [(30, 60), (66, 90)])
 
     def test_the_command_refuses_other_files(self):
         self.path.write_bytes(b"nothing")

@@ -155,6 +155,10 @@ class FightCheck(unittest.TestCase):
         fight.show(r, 9, lambda *a: print(*a, file=out))
         self.assertRegex(out.getvalue(), r"1\.00   3\.00   3\.00   3\.00 \|       0\.50   1\.00 \|")
         self.assertRegex(out.getvalue(), r"2000     6000     6000     6000 \| 00000005")
+        # Two more passes on the same targets add their layers. They do not dilute them.
+        again = lambda **k: scene(**k) + 2 * [scene(**k)[2]]
+        c, quiet, fights = recording(lambda i: again(), lambda i: again(effect=6), covered=covered)
+        self.assertEqual([round(fight.layers(w), 9) for w in find(fight.analyse(c, quiet, fights), LARGE)["work"]], [3, 9, 9, 9])
         # A few frames without counts are left out. They must neither hide the others nor count as empty.
         c, quiet, fights = recording(lambda i: scene(), lambda i: scene(effect=6), covered=lambda i, rows: covered(i, rows) if i % 9 else None)
         r = fight.analyse(c, quiet, fights)

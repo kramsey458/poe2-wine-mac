@@ -88,7 +88,7 @@ RECORDER = dict(DXMT_LAB_HITCHES="all", DXMT_LAB_PASSES="{logs}/Passes-{run}.bin
 OVERLAY = "overlay"
 # Extra settings for one launch, by name only. {logs}/…{run} is a new file for
 # this launch, {home}/… a folder inside the copy. A build without the setting is refused.
-# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73. The zero alpha needs patch 75.
+# The shader store needs patch 59, stalls patch 61 and pauses patch 65. The reads need patches 53 and 57, the colors patch 56, the pixels patch 68. The effect tiles need patches 68 and 73. The zero alpha needs patch 75, the narrow outputs patch 79.
 # The first two also need DXMT_LAB_BUFFER_GROUPS, which the launcher always sets. With read-log the translator reports the reads it changed.
 VERIFY, REUSE = "stage-store-verify", "stage-store-reuse"
 RECORDS, NEAR = "record-reads", "near-zero-reads"
@@ -117,6 +117,7 @@ OPTIONS = {
     "wait-log": dict(DXMT_LAB_LEAD_LOG="1"),
     "color-log": dict(DXMT_LAB_COLOR_LOG="1"),
     **{name: dict(DXMT_LAB_FRESH_PACING=value) for name, value in zip(PACED, ("1", "abba"))},
+    "narrow-outputs": dict(DXMT_LAB_NARROW_OUTPUTS="1"),
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.
@@ -911,6 +912,11 @@ def remarks(log, name):
         copies = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABCOLOR .* copies (\d+) exact (\d+) ", data, re.M)]
         out.append("Packed HDR targets: " + ("{} raw copies, {} of them kept the raw words. The first one for each target adds a "
                    "second texture of its size.".format(*max(copies)) if copies else "copies unknown. Add --option color-log to count them."))
+    if b"DXMT_LAB_NARROW_OUTPUTS=1" in data.partition(b"\n")[0].split():
+        # The renderer writes a line at 1, 2, 4, 8 pipelines and so on, and for each one that Metal refused.
+        made = [(int(a), int(b)) for a, b in re.findall(rb"^(?:info:  )?LABOUTPUTS (\d+) (\d+)\r?$", data, re.M)]
+        out.append("Narrow outputs: " + ("at least {} pipelines, {} of them refused by Metal and made as usual.".format(*max(made)) if made else
+                   "no pipeline used them. Check that the renderer has patch 79."))
     if not told and b" DXMT_LAB_STAGE_STORE=" in data.partition(b"\n")[0]:
         out.append("Shader store: the log has no result, so assume that every shader was converted as usual.")
     return out
