@@ -512,7 +512,7 @@ class Setup:
 
     def first(self):
         self.total = 7
-        self.say("Setting up Path of Exile 2. This happens once and needs no answers from you.\n"
+        self.say("Setting up Path of Exile 2. This happens only once. On a new Mac, Apple asks about Rosetta in the first minute.\n"
                  "You can close this window at any time. The next double-click continues where it stopped.")
         if not self.find_game():
             self.say("\nThe Windows game is not on this Mac yet. Everything else is prepared meanwhile.\n"

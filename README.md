@@ -18,20 +18,20 @@ Wine lets the Windows game run on macOS. DXMT turns the game’s graphics comman
 **One file does all of it.** You need an Apple silicon Mac with macOS 26 or newer, about 20 GB of free space besides the game and the **installed Windows version** of the game.
 
 1. **Copy the installed game folder from a Windows PC to your home folder** and keep its name, `Path of Exile 2`. On the PC it’s usually in `C:\Program Files (x86)\Grinding Gear Games`. It holds `PathOfExile.exe` and `Content.ggpk`. The standalone version from [pathofexile2.com](https://pathofexile2.com/) works. The installer alone, Steam and the native Mac version don’t. If the game already runs on this Mac through this project’s Apple launcher or CrossOver, skip this step.
-2. **Open Terminal, paste this line and press Return.** If macOS offers to install its Command Line Tools, accept, wait until they’re installed and paste the line again.
+2. **Open Terminal, paste this line and press Return.** If macOS offers to install its Command Line Tools, accept, wait until they’re installed and paste the line again. If it says that the folder already exists, double-click the file in that folder instead.
 
    ```sh
    git clone https://github.com/kramsey458/poe2-wine-mac.git ~/poe2-wine-mac && open ~/poe2-wine-mac/"Play PoE 2.command"
    ```
 
-3. **Wait until the game starts.** The first setup took about 11 minutes on an M5 Pro with a fast connection. Other Macs and slow downloads take longer. A window shows each step and asks nothing, unless it can’t find your game. Sign in only inside the game.
+3. **Wait until the game starts.** The first setup took about 11 minutes on an M5 Pro with a fast connection. Other Macs and slow downloads take longer. A window shows each step. **Stay for the first minute:** on a new Mac, Apple asks whether to install Rosetta. After that it only needs you if it can’t find your game or another screen is in the way. Sign in only inside the game.
 
 **From then on, double-click `Play PoE 2.command` in the `poe2-wine-mac` folder.** It starts the game right away.
 
 - **You can close the window at any time.** The next double-click continues where it stopped.
 - **To update,** paste `git -C ~/poe2-wine-mac pull` into Terminal and double-click the file again. Your profile and sign-in stay. If the new renderer can’t be built, the one that worked before starts and the window says so. That needs one start of the old version with this file. If you’ve only used `DXMT.command` so far, keep your old folder until the update has worked.
 - **Your own game folder is never changed.** The launcher plays its own copy, which shares disk space with the original until either is patched.
-- **Best settings on their own:** a built-in 1512 × 982 point display without a second screen gets [grid 76](#picture-quality-and-frame-timing) and the [settings for smoother fights](#experimental-smoother-fights). All other screens get normal Retina without them. On a 14-inch MacBook Pro, unplug other screens for the first setup. If you’d rather play on another screen, [set it up by hand](#set-up-by-hand) and press **Return** for Retina.
+- **Best settings on their own:** a built-in 1512 × 982 point display without a second screen gets [grid 76](#picture-quality-and-frame-timing) and the [settings for smoother fights](#experimental-smoother-fights). All other screens get normal Retina without them. On a 14-inch MacBook Pro, unplug other screens for the setup and whenever you play. If you’d rather play on another screen, [set it up by hand](#set-up-by-hand) and press **Return** for Retina.
 - **What to expect:** we’ve tested on one Mac. Heavy fights still run below 90 FPS.
 
 Prefer a ZIP? Choose **Code → Download ZIP** on this page, unpack it in your home folder and double-click `Play PoE 2.command` inside. macOS may block it because it came from a browser. If it does, open **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**. We haven’t tested this way. The line above avoids it.
