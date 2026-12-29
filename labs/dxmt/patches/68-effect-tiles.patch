@@ -1,0 +1,178 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -213,6 +213,35 @@ struct TileEdges {
+   }
+ };
+ 
++// Blended sprites in many layers on a small part of the screen shade faster
++// with 16 x 16 tiles. DXMT_LAB_EFFECT_TILES=1 uses them for passes made of
++// such draws. abba compares both within one launch, and dry does the same
++// without changing a tile. The pixels stay the same.
++struct EffectTiles {
++  static bool enabled() {
++    static const bool on = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_EFFECT_TILES");
++      return v == "1" || v == "abba" || v == "dry";
++    }();
++    return on;
++  }
++  // One half of every 24 presents. A fight changes within a second, so the
++  // halves are short, and the order of the two looks random, so that nothing
++  // in the game keeps step with it. fight.py repeats this rule.
++  static bool turn(uint64_t present) {
++    uint64_t h = (present / 24 + 1) * 0x9e3779b97f4a7c15ull;
++    h = (h ^ h >> 29) * 0xbf58476d1ce4e5b9ull;
++    return (present / 12 ^ h >> 63) & 1;
++  }
++  uint32_t blended = 0, opaque = 0; // draws
++  uint64_t instances = 0;           // of the blended draws
++  void draw(bool blends, uint32_t count) {
++    if (!enabled()) return;
++    ++(blends ? blended : opaque);
++    if (blends) instances += count;
++  }
++};
++
+ struct RenderEncoderData : EncoderData {
+   VertexAccesses vertex_access;
+   // Record each target once, including packed depth/stencil. The view
+@@ -246,6 +275,7 @@ struct RenderEncoderData : EncoderData {
+   std::array<uint32_t, 5> color_count{};
+   std::array<uint64_t, 5> color_pixels{};
+   TileEdges leading, trailing;
++  EffectTiles effects;
+   bool has_draws = false, outputs_only = true, placed = false;
+   bool textureOnly(bool check_heaps, bool check_pages = false) const {
+     // A resolve needs its own placement record before it can participate.
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -895,7 +895,7 @@ public:
+     if (status == DrawCallStatus::Invalid)
+       return;
+ 
+-    BumpVisibilityResultOffset(false);
++    BumpVisibilityResultOffset(false, InstanceCount);
+     if (status == DrawCallStatus::Geometry) {
+       auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+@@ -981,7 +981,7 @@ public:
+     if (status == DrawCallStatus::Invalid)
+       return;
+ 
+-    BumpVisibilityResultOffset(true);
++    BumpVisibilityResultOffset(true, InstanceCount);
+     if (status == DrawCallStatus::Geometry) {
+       auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
+       DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *draw_argument = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(Ptr);
+@@ -2180,10 +2180,11 @@ public:
+   };
+ 
+   void
+-  BumpVisibilityResultOffset(bool indexed) {
++  BumpVisibilityResultOffset(bool indexed, UINT instances = 0) {
+     assert(allocator_->encoder_current->type == EncoderType::Render);
+     auto encoder = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+     encoder->has_draws = true;
++    encoder->effects.draw(pso_graphics_->blends, instances);
+     if (TrackVertexTextures() && !pso_graphics_->vertex_buffers) {
+       auto *sig = rootsig_graphics_.ptr();
+       encoder->vertex_access.complete =
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -124,6 +124,22 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return cols > 1 && rows > 1 && cols * rows <= limit;
+   }
+ 
++  bool effect_tiles_ = false, effect_turns_ = false, effect_dry_ = false;
++
++  // Loading and storing more tiles has a fixed price that grows with the
++  // size of the pass. A large pass needs many sprites to be worth it.
++  bool crowded(const RenderEncoderData &pass) const {
++    if (!effect_tiles_ || (effect_turns_ && !EffectTiles::turn(presents_))) return false;
++    if (!pass.effects.blended || 4ull * pass.effects.opaque > pass.effects.blended || !pass.depth.attachment ||
++        !pass.render_target_count || !pass.single_sample || pass.default_raster_sample_count ||
++        pass.render_target_array_length > 1 || pass.use_visibility_result || !pass.outputs_only ||
++        pass.cmd_prepass_tail->type != WMTComputeCommandNop) return false;
++    for (const auto &color : pass.colors)
++      if (color.resolve_attachment) return false;
++    const unsigned cols = (pass.render_target_width + 31) / 32, rows = (pass.render_target_height + 31) / 32;
++    return cols > 1 && rows > 1 && (cols * rows <= 512 || pass.effects.instances >= 128);
++  }
++
+   bool parallel_compute() const {
+     return desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && ComputeEncoderData::group_dispatches() &&
+            (!compute_abba_ || ((presents_ / 240 + 1) & 2));
+@@ -182,6 +198,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     bool policy = false;
+     bool small_tiles = false;
+     unsigned distributed = 0;
++    unsigned effects = 0;
+     bool lead = false;
+     bool texture_lead = false;
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+@@ -611,12 +628,13 @@ public:
+     inflight_cmdbuf_wait_thread_.join();
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+-      unsigned parallel = 0, joined = 0, distributed = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
++      unsigned parallel = 0, joined = 0, distributed = 0, effects = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+       for (const auto &s : samples_) {
+         texture_inputs += s.texture_inputs;
+         empty_inputs += s.empty_inputs;
+         buffer_inputs += s.buffer_inputs;
+         distributed += s.distributed;
++        effects += s.effects;
+         parallel += s.parallel;
+         joined += s.joined;
+         Logger::info(str::format("LABGPU ", ++n, " ", s.kind, " ", s.render, " ", s.compute, " ",
+@@ -632,6 +650,8 @@ public:
+       if (PackedColor::counted()) ReportColor();
+       if (distribute_)
+         Logger::info(str::format("LABGRID ", distributed));
++      if (effect_tiles_)
++        Logger::info(str::format("LABEFFECTS ", effects));
+       if (TrackVertexTextures())
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
+       if (buffer_fence_)
+@@ -652,6 +672,11 @@ public:
+     distribute_abba_ = grid == "abba" || grid == "wide-abba";
+     distribute_ = (wider_grid_ || distribute_abba_ || grid == "1") && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                   metal_device.supportsFamily(WMTGPUFamilyApple9);
++    const auto effects = env::getEnvVar("DXMT_LAB_EFFECT_TILES");
++    effect_dry_ = effects == "dry";
++    effect_turns_ = effect_dry_ || effects == "abba";
++    effect_tiles_ = EffectTiles::enabled() && desc_.Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
++                    metal_device.supportsFamily(WMTGPUFamilyApple9);
+     queue_ = metal_device.newCommandQueue(kCommandQueueSize);
+     if (!queue_)
+       return E_FAIL;
+@@ -875,6 +900,9 @@ public:
+             if (unsigned limit = gridLimit(); limit && underfilled(*data, limit)) {
+               render_pass_info.tile_width = render_pass_info.tile_height = 16;
+               if (timing_) ++scope.inflight.stats.distributed;
++            } else if (crowded(*data)) {
++              if (!effect_dry_) render_pass_info.tile_width = render_pass_info.tile_height = 16;
++              if (timing_) ++scope.inflight.stats.effects;
+             }
+             if (data->use_visibility_result)
+               render_pass_info.visibility_buffer = visibility_buffer;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -208,6 +208,7 @@ public:
+   SM50_SHADER_VERTEX_READS_DATA vertex_reads{};
+   bool outputs_only = false;
+   bool vertex_buffers = false, vertex_empty = false;
++  bool blends = false; // blends any color it writes
+   uint32_t slot_mask = 0;
+   enum WMTTriangleFillMode fill_mode;
+   enum WMTCullMode cull_mode;
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -363,6 +363,7 @@ public:
+         rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
+         rt.rgb_blend_operation = kBlendOpMap[renderTarget.BlendOp];
+         rt.blending_enabled = renderTarget.BlendEnable;
++        blends |= rt.write_mask != 0;
+         rt.src_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.SrcBlendAlpha];
+         rt.src_rgb_blend_factor = kBlendFactorMap[renderTarget.SrcBlend];
+         rt.dst_alpha_blend_factor = kBlendAlphaFactorMap[renderTarget.DestBlendAlpha];

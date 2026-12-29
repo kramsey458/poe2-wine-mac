@@ -1,0 +1,191 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2937,6 +2937,120 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++// Metal can keep a texture compressed in blocks of 16 x 16 pixels. Say that one copy fills some blocks and covers others
++// only in part. On the M5 Pro with macOS 27, the next pass can then read NaN or magenta from a filled block, even when
++// Metal tracks the hazard itself. A block that the edge of the texture cuts counts as filled when the copy covers all of
++// its pixels. So a copy is cut at its first and last block line in both directions. That makes up to nine parts, and in
++// each of them the copy covers every block in the same way. A copy of a whole mip level keeps no old pixels and stays in
++// one piece. tests/check71.py shows the fault and the cut. DXMT_LAB_COPY_BLOCKS=off never cuts.
++struct copy_part {
++  uint32_t x, y, width, height;
++};
++
++static unsigned
++copy_texel_bytes(MTLPixelFormat format, enum WMTBlitOption options) {
++  switch (format) {
++  case MTLPixelFormatDepth32Float_Stencil8: // One plane at a time.
++    return options & WMTBlitOptionStencilFromDepthStencil ? 1 : 4;
++  case MTLPixelFormatStencil8:
++  case MTLPixelFormatA8Unorm:
++  case MTLPixelFormatR8Unorm:
++  case MTLPixelFormatR8Unorm_sRGB:
++  case MTLPixelFormatR8Snorm:
++  case MTLPixelFormatR8Uint:
++  case MTLPixelFormatR8Sint:
++    return 1;
++  case MTLPixelFormatDepth16Unorm:
++  case MTLPixelFormatR16Unorm:
++  case MTLPixelFormatR16Snorm:
++  case MTLPixelFormatR16Uint:
++  case MTLPixelFormatR16Sint:
++  case MTLPixelFormatR16Float:
++  case MTLPixelFormatRG8Unorm:
++  case MTLPixelFormatRG8Unorm_sRGB:
++  case MTLPixelFormatRG8Snorm:
++  case MTLPixelFormatRG8Uint:
++  case MTLPixelFormatRG8Sint:
++  case MTLPixelFormatB5G6R5Unorm:
++  case MTLPixelFormatA1BGR5Unorm:
++  case MTLPixelFormatABGR4Unorm:
++  case MTLPixelFormatBGR5A1Unorm:
++    return 2;
++  case MTLPixelFormatDepth32Float:
++  case MTLPixelFormatR32Uint:
++  case MTLPixelFormatR32Sint:
++  case MTLPixelFormatR32Float:
++  case MTLPixelFormatRG16Unorm:
++  case MTLPixelFormatRG16Snorm:
++  case MTLPixelFormatRG16Uint:
++  case MTLPixelFormatRG16Sint:
++  case MTLPixelFormatRG16Float:
++  case MTLPixelFormatRGBA8Unorm:
++  case MTLPixelFormatRGBA8Unorm_sRGB:
++  case MTLPixelFormatRGBA8Snorm:
++  case MTLPixelFormatRGBA8Uint:
++  case MTLPixelFormatRGBA8Sint:
++  case MTLPixelFormatBGRA8Unorm:
++  case MTLPixelFormatBGRA8Unorm_sRGB:
++  case MTLPixelFormatRGB10A2Unorm:
++  case MTLPixelFormatRGB10A2Uint:
++  case MTLPixelFormatBGR10A2Unorm:
++  case MTLPixelFormatRG11B10Float:
++  case MTLPixelFormatRGB9E5Float:
++    return 4;
++  case MTLPixelFormatRG32Uint:
++  case MTLPixelFormatRG32Sint:
++  case MTLPixelFormatRG32Float:
++  case MTLPixelFormatRGBA16Unorm:
++  case MTLPixelFormatRGBA16Snorm:
++  case MTLPixelFormatRGBA16Uint:
++  case MTLPixelFormatRGBA16Sint:
++  case MTLPixelFormatRGBA16Float:
++    return 8;
++  case MTLPixelFormatRGBA32Uint:
++  case MTLPixelFormatRGBA32Sint:
++  case MTLPixelFormatRGBA32Float:
++    return 16;
++  default: // Formats with blocks of their own stay in one piece.
++    return 0;
++  }
++}
++
++// The parts of a copy, or 0 if it can stay in one piece. The caller needs the bytes of a pixel to find each part in a buffer.
++static unsigned
++split_copy(id<MTLTexture> dst, NSUInteger level, struct WMTOrigin at, struct WMTSize size, enum WMTBlitOption options, unsigned *bytes,
++           struct copy_part parts[9]) {
++  static dispatch_once_t once;
++  static bool off;
++  dispatch_once(&once, ^{
++    const char *value = getenv("DXMT_LAB_COPY_BLOCKS");
++    off = value && !strcmp(value, "off");
++  });
++  const uint64_t block = 16, x = at.x, y = at.y, right = x + size.width, bottom = y + size.height;
++  if (off || !((x | y | right | bottom) % block) || !size.width || !size.height)
++    return 0;
++  const MTLPixelFormat format = [dst pixelFormat];
++  if (!(*bytes = copy_texel_bytes(format, options)))
++    return 0;
++  // A color texture with this usage keeps a layout that other formats can read, without compression. Depth ignores it.
++  const bool depth = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth16Unorm ||
++                     format == MTLPixelFormatDepth32Float_Stencil8 || format == MTLPixelFormatStencil8;
++  if (!depth && ([dst usage] & MTLTextureUsagePixelFormatView))
++    return 0;
++  if (!x && !y && right >= MAX([dst width] >> level, 1) && bottom >= MAX([dst height] >> level, 1))
++    return 0;
++  uint64_t xs[4] = {x, MIN((x + block - 1) / block * block, right), 0, right};
++  uint64_t ys[4] = {y, MIN((y + block - 1) / block * block, bottom), 0, bottom};
++  xs[2] = MAX(right / block * block, xs[1]);
++  ys[2] = MAX(bottom / block * block, ys[1]);
++  unsigned n = 0;
++  for (unsigned j = 0; j < 3; ++j)
++    for (unsigned i = 0; i < 3; ++i)
++      if (xs[i + 1] > xs[i] && ys[j + 1] > ys[j])
++        parts[n++] = (struct copy_part){xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]};
++  return n;
++}
++
+ static NTSTATUS
+ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
+@@ -2958,6 +3072,21 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTBlitCommandCopyFromBufferToTexture: {
+       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
++      struct copy_part parts[9];
++      unsigned bytes = 0, count = split_copy((id<MTLTexture>)body->dst, body->level, body->origin, body->size, WMTBlitOptionNone, &bytes, parts);
++      for (unsigned i = 0; i < count; ++i)
++        [encoder copyFromBuffer:(id<MTLBuffer>)body->src
++                   sourceOffset:body->src_offset + (uint64_t)(parts[i].y - body->origin.y) * body->bytes_per_row +
++                                (uint64_t)(parts[i].x - body->origin.x) * bytes
++              sourceBytesPerRow:body->bytes_per_row
++            sourceBytesPerImage:body->bytes_per_image
++                     sourceSize:MTLSizeMake(parts[i].width, parts[i].height, body->size.depth)
++                      toTexture:(id<MTLTexture>)body->dst
++               destinationSlice:body->slice
++               destinationLevel:body->level
++              destinationOrigin:MTLOriginMake(parts[i].x, parts[i].y, body->origin.z)];
++      if (count)
++        break;
+       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
+                  sourceOffset:body->src_offset
+             sourceBytesPerRow:body->bytes_per_row
+@@ -2972,6 +3101,22 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+     case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
+       struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *body =
+           (struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *)next;
++      struct copy_part parts[9];
++      unsigned bytes = 0, count = split_copy((id<MTLTexture>)body->dst, body->level, body->origin, body->size, body->options, &bytes, parts);
++      for (unsigned i = 0; i < count; ++i)
++        [encoder copyFromBuffer:(id<MTLBuffer>)body->src
++                   sourceOffset:body->src_offset + (uint64_t)(parts[i].y - body->origin.y) * body->bytes_per_row +
++                                (uint64_t)(parts[i].x - body->origin.x) * bytes
++              sourceBytesPerRow:body->bytes_per_row
++            sourceBytesPerImage:body->bytes_per_image
++                     sourceSize:MTLSizeMake(parts[i].width, parts[i].height, body->size.depth)
++                      toTexture:(id<MTLTexture>)body->dst
++               destinationSlice:body->slice
++               destinationLevel:body->level
++              destinationOrigin:MTLOriginMake(parts[i].x, parts[i].y, body->origin.z)
++                        options:(MTLBlitOption)body->options];
++      if (count)
++        break;
+       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
+                  sourceOffset:body->src_offset
+             sourceBytesPerRow:body->bytes_per_row
+@@ -3014,6 +3159,22 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTBlitCommandCopyFromTextureToTexture: {
+       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
++      struct copy_part parts[9];
++      unsigned bytes = 0, count = split_copy((id<MTLTexture>)body->dst, body->dst_level, body->dst_origin, body->src_size, WMTBlitOptionNone, &bytes,
++                                             parts);
++      for (unsigned i = 0; i < count; ++i)
++        [encoder copyFromTexture:(id<MTLTexture>)body->src
++                     sourceSlice:body->src_slice
++                     sourceLevel:body->src_level
++                    sourceOrigin:MTLOriginMake(body->src_origin.x + parts[i].x - body->dst_origin.x,
++                                               body->src_origin.y + parts[i].y - body->dst_origin.y, body->src_origin.z)
++                      sourceSize:MTLSizeMake(parts[i].width, parts[i].height, body->src_size.depth)
++                       toTexture:(id<MTLTexture>)body->dst
++                destinationSlice:body->dst_slice
++                destinationLevel:body->dst_level
++               destinationOrigin:MTLOriginMake(parts[i].x, parts[i].y, body->dst_origin.z)];
++      if (count)
++        break;
+       [encoder copyFromTexture:(id<MTLTexture>)body->src
+                    sourceSlice:body->src_slice
+                    sourceLevel:body->src_level

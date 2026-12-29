@@ -80,6 +80,41 @@ class Desk(unittest.TestCase):
         self.action("start")
         self.assertNotIn("--filter", self.run.call_args[0][0])
 
+    def test_capture_starts_once_and_is_not_remembered(self):
+        self.use(self.one, A)
+        self.action("timing", mode="responsive")
+        self.action("capture", early_handoff=False)
+        args = self.run.call_args[0][0]
+        self.assertEqual((args[3], args[-3:]), ("play", ["--timing", "responsive", "--passes"]))
+        self.action("capture", early_handoff=True)
+        self.assertEqual(self.run.call_args[0][0][-2:], ["--passes", "--early-handoff"])
+        self.action("start")
+        self.assertEqual(self.run.call_args[0][0][3], "play")
+        for name in ("start", "check"):
+            self.action(name)
+            self.assertNotIn("--passes", self.run.call_args[0][0])
+            self.assertNotIn("--early-handoff", self.run.call_args[0][0])
+
+    def test_compare_reads_the_latest_recordings_of_this_profile(self):
+        self.use(self.one, A)
+        logs = self.one / "Logs"
+        logs.mkdir()
+        self.run.reset_mock()
+        names = [logs / f"Passes-20261227-{n}.bin" for n in ("210000", "211000", "212000")]
+        for path in (*names[:1], logs / "Game.log", logs / "Passes-notes.txt"):
+            path.touch()
+        with self.assertRaisesRegex(ValueError, "Found 1 of the 2"):
+            self.action("compare", last=2)
+        for path in names:
+            path.touch()
+        for last in (0, 1, 4):
+            with self.assertRaises(ValueError):
+                self.action("compare", last=last)
+        self.run.assert_not_called()
+        for last in (2, 3):
+            self.action("compare", last=last)
+            self.run.assert_called_with([sys.executable, "-IB", HERE / "passes.py", *names[-last:]], check=True)
+
     def test_shader_menu_and_rollback(self):
         self.use(self.one, A)
         first = desk.entry(str(self.one), A)

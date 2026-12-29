@@ -19,6 +19,7 @@ struct FakeTimer {
     assert(!held && ++pads == 1);
     time += 1250;
   }
+  static void rest(int64_t) { assert(!"Only the second mode rests"); }
   struct Mutex {
     void lock() { assert(!held); held = true; }
     bool try_lock() { if (busy) return false; lock(); return true; }

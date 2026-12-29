@@ -138,7 +138,7 @@ class GraphicsShaderCache {
 
     bool verify(const Bitcode &out, const Reads &actual) const {
       if (!out.Data || out.Size != size - key_size || std::memcmp(bytes.get() + key_size, out.Data, out.Size) ||
-          reads.type != actual.type || reads.count != actual.count)
+          reads.type != actual.type || reads.count != actual.count || reads.quads != actual.quads)
         return false;
       for (unsigned i = 0; i < 16; ++i) {
         const auto &a = reads.slots[i], &b = actual.slots[i];

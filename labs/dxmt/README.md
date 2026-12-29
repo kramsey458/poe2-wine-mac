@@ -43,6 +43,232 @@ A direct draw that stays on the same Metal buffer can now update just the offset
 
 A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-payloads.patch) avoids initializing a full CPU record for each empty slot. This helps programs that reserve large tables before they fill them. See the [offscreen timings and tradeoffs](../../docs/Performance.md#allocating-large-descriptor-heaps).
 
+## Converted shaders across launches
+
+Every DX12 shader is first converted to Apple's intermediate form, then compiled for the GPU. macOS keeps the second result on disk. DXMT used to repeat the first step in every process, for every shader, on the thread that asked for the pipeline. [Patch 59](patches/59-stage-store.patch) and the [store header](stage_store.h) can keep converted vertex, pixel, compute and geometry stages in a private folder. It’s experimental and off by default. [Turn it on](Play.md#stages-kept-between-launches) or [run the checks](RUN.md#stage-store).
+
+This shortens pipeline creation for shaders this Mac has already converted with the same build. It does nothing for a shader seen for the first time, and it does not shorten Apple's own compile when that cache is empty. It never delays or skips a draw.
+
+Each lookup reads and checks one file on the thread that asked for the pipeline. In a simulation with 12,000 entries of 10 KB, a lookup took 0.05 ms on average and at most 0.8 ms on one thread. With eight threads reading at once the average was 0.08 ms and the longest 5.7 ms. A file that is no longer in memory takes about 1 ms. Writing, eviction and timestamps run in the background.
+
+A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. If verification ever finds a wrong entry, it removes the entry and leaves a marker that keeps the store off for that bridge build until you delete the folder. The folder is limited to 512 MiB and drops the least recently used entries first.
+
+### Entries that outlive a renderer build
+
+That identifier covers the whole bridge, so any change of the renderer empties the store, even one that never touches the converter. [Patch 90](patches/90-lasting-store.patch) adds a second kind of key. Set `DXMT_LAB_STAGE_STORE_KEY=converter` beside the store. It is off by default.
+
+The build names the converter by its own code. After the converter was compiled and before the bridge is, [a small step](converter_id.py) hashes every object in the two converter libraries, every object in the LLVM libraries of the link, the store header, the two headers of the converter's interface and the bridge functions between a request and the converter. No list of files and no number has to be kept up to date. Another source, header, patch, compiler flag, compiler, LLVM or architecture that changes the code changes the name. A comment does not.
+
+| What else can reach the output | Where it is covered |
+| --- | --- |
+| Shader bytes, stage, entry name and every compile argument, with the shader options and the Metal version | In each key, as before. An unknown argument is never stored |
+| Environment variables that the converter or LLVM can read | The build finds their names in the objects. Names and values are in the key |
+| Rounding, small numbers taken as zero, and x87 precision of the calling thread | In each key |
+| macOS with its C++ library and Rosetta, and the Mac model | In every key, as before |
+
+The step runs on every build, so a library that was exchanged without a newer date is noticed too. When the bridge is finished, `build.py` computes the name again from the files that the link used and refuses a bridge that carries another one. If the name cannot be made, for example with a shared LLVM, the build warns and goes on. That bridge does not know the setting and keeps the key of the whole build.
+
+Entries of the two kinds can share a folder. Their keys start with different text, so neither can answer for the other. A wrong entry found under either kind also shuts the lasting one, for every build with that converter, until you delete the folder.
+
+The [in-memory cache](Desk.md#shader-reuse) of patch 40 is separate. It keeps Metal functions for vertex and pixel stages within one run. Both can be on.
+
+## Finding what slows a fight down
+
+[Patch 58](patches/58-pass-capture.patch) adds an optional recorder for the GPU passes of a session. The reader matches passes between a quiet scene and a fight and shows whether the extra time comes from more passes, more pixels, more draws or a higher cost per draw. It stores numbers only and is off by default. [Record a session](Capture.md) from a throwaway copy of the installed DXMT Preview.
+
+[Patch 61](patches/61-stall-causes.patch) adds the cause of every long gap to the same recording: a renderer call, a wait, the game itself, the GPU or the display. [Name the cause of a freeze](Capture.md#name-the-cause-of-a-freeze).
+
+[Patch 65](patches/65-pause-owner.patch) divides the time a frame spent outside the renderer: running code, the kernel, the disk, waiting, or no free processor. It is off by default and only works while a frame is late. [See who used the time of a freeze](Capture.md#see-who-used-the-time-of-a-freeze).
+
+[Patch 68](patches/68-pass-pixels.patch) can also count the pixels that each shader puts on screen. That separates more layers of effects from a costlier shader, which draw counts cannot do. `DXMT_LAB_PASSES_PIXELS=1` turns it on for a recording. [Read the slowest fight frames](Capture.md#find-what-makes-the-worst-fight-frames-slow).
+
+## Effects in many layers
+
+A fight stacks blended sprites on a small part of the screen. The GPU divides a pass into tiles, and with its default size a few tiles then hold most of the work. [Patch 68](patches/68-effect-tiles.patch) can split such passes into 16 × 16 tiles, so that more cores share it. The shaders, samples, blending order and pixels stay the same.
+
+Set `DXMT_LAB_EFFECT_TILES=1`. `abba` takes turns between both tile sizes in halves of 12 presents, and `dry` does the same without changing a tile. [Compare them in one fight](Capture.md#compare-two-tile-sizes-in-one-fight). The option is off by default and needs Apple GPU family 9 or newer. A pass qualifies if it has a depth target, one sample and one layer, at most one opaque draw for every four blended ones, and no resolve, query or shader that writes memory. A target with more than 512 default tiles also needs 128 blended instances, because small tiles add a fixed price to large passes. By default, a pass that [stores its depth target or draws into a compressible one](#wrong-blocks-in-compressed-targets) keeps the default tiles. `DXMT_LAB_TILE_LAYOUTS=tested` allows those that only test depth. The [small filters](#small-filters-in-050) below cover passes without depth.
+
+In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster by about a sixth and passes at reduced size by a tenth to a third. A large pass with little to shade got slower, by up to a tenth of a millisecond. The effect in a real fight has not been measured.
+
+## Effects that have faded out
+
+*Pending review. Not in a released build.*
+
+The edge of a sprite is transparent. Many effect shaders compute alpha, discard the pixel if alpha is below a limit, and then compute light. With a limit of zero, a pixel without any alpha passes. It gets all the light, and blending then multiplies the result by zero.
+
+Set `DXMT_LAB_ZERO_ALPHA=1` in a source build with [patch 75](patches/75-zero-alpha.patch). The existing test then also catches an alpha of exactly zero, and Metal stops the pixel there. There is no new branch. The option is off by default and applies to a pipeline only if such a pixel cannot change anything:
+
+- Every written target blends with source alpha times color, added to the target or covering it by that alpha.
+- Depth and stencil are not written, and there is one sample per pixel.
+- The DXIL shader has a discard after its alpha is known, and no other result depends on that branch, because a neighbor may still need this pixel for a gradient. The shader writes no memory, does not force early tests and compares no other pixels except for gradients. It may compute its own depth.
+
+[The fixtures](RUN.md#effects-that-have-faded-out) found no different color word in normal or strict math. If no pixel had faded, the time changed by less than half a percent. With about a quarter of the pixels faded, large sprites took 13 % less time, and with two thirds 42 %. How many pixels of a real fight have faded out is not known.
+
+The number of pipelines stays the same. A pixel shader gets a second version only if pipelines with and without such blending share it, which is rare. The first launch with the option converts and compiles the affected shaders once more, so warm up before you compare.
+
+Results can differ in three cases. An occlusion query around such draws counts fewer samples, and the log warns about that once. A color of infinity or NaN times an alpha of zero is a NaN, which the target no longer receives. The usual packed and UNORM targets keep every bit under a pixel without alpha, but SNORM, RGB9E5 and float targets can hold values that blending rewrites with other bits, such as denormals. There the option keeps the old bits.
+
+## What becomes of effect pixels
+
+*Pending review. Not in a released build.*
+
+Some effect shaders compute their own depth. Metal then knows the depth of a pixel only once its shader has ended, so every pixel is shaded, even behind a wall. `DXMT_LAB_PASSES_PIXELS=1` counts only the pixels that arrive on screen. [Patch 83](patches/83-depth-count.patch) and its [converter pass](count_pixels.hpp) count the others too:
+
+| Number | Meaning |
+| --- | --- |
+| **entered** | Pixels that the shader ran for |
+| **scene** | Dropped by the shader's own comparison with the depth of the scene |
+| **alpha** | Dropped by a test of alpha, including the tests that patches 75 and 77 add |
+| **other** | Dropped by any other test in the shader |
+| **depth** | Dropped by the depth test after the shader |
+| **landed** | Arrived on screen |
+
+Each pixel counts once, for the first test that drops it. Patch 77 puts a test of alpha in front of the comparison with the scene, so with both reasons a pixel then counts under **alpha**.
+
+`DXMT_LAB_DEPTH_COUNT=1` counts eight shaders whose pixels cost the most in recorded fights. A list of names such as `29e999e1,5b16b57f` counts those instead. It also needs `DXMT_LAB_PASSES` and `DXMT_LAB_PASSES_PIXELS=1`. It is off by default, and then every converted shader stays the same byte for byte.
+
+**The counter must not change what it counts.** A shader that writes to memory loses Metal's early depth test. So only two kinds of shader get a counter:
+
+- **A shader that computes its own depth.** It never had the early test, so its pixels take the same path with and without the counter.
+- **Any other shader, if its pipeline writes neither depth nor stencil.** Its counting version demands the early test by name. Metal tests early there anyway, because the order makes no difference to the picture. A pixel behind the scene never enters, so **depth** stays empty for it.
+
+Everything else is refused, also a shader that writes to memory itself or promises Metal a limit for its depth. The log counts the refusals, and the reader says how many pixels on screen that leaves out.
+
+Each pipeline on the list gets a second, counting version. Both are made together when the game creates the pipeline, so none is made later, when a frame wants to count. One frame in 101 uses the counting versions. [Every pixel stays the same](RUN.md#counted-pixels), but counting takes GPU time. The reader therefore leaves these frames out of all comparisons of time. [Read the numbers](Capture.md#what-becomes-of-effect-pixels).
+
+## Vertices behind a clear
+
+*Pending review. Not in a released build.*
+
+With [vertex overlap](#overlap-vertex-and-fragment-work-in-060), vertices can start while earlier passes still shade pixels. Two rules stopped that in the frames of a real fight. A clear ended the overlap, so the next pass waited for every pixel in front of it. And a vertex shader that reads any texture written since then waited for every pass, not only for the one that wrote it. The second wait hides behind the first, so removing one alone gains nothing.
+
+[Patch 76](patches/76-vertex-waits.patch) removes both. Set `DXMT_LAB_VERTEX_WAITS=1` together with `DXMT_LAB_LEAD=1`, `DXMT_LAB_HEAP_LEAD=1` and `DXMT_LAB_TEXTURE_LEAD=1`. It is off by default, and `abba` takes turns in halves of 12 presents. [Compare them in one recording](Capture.md#compare-early-vertices-in-one-recording).
+
+- A clear takes part in the overlap like a draw into the same target. It still ends it next to an aliasing, UAV or split barrier, inside a query, on a heap page that has held a buffer, and at the end of a submission.
+- Each pass has its own fence. A vertex stage waits for the last pass that wrote one of its textures, or for the last possible buffer writer if there is none. Every pass still waits for the pixels of the pass in front of it, so one fence covers all passes up to its own.
+- Placed textures conflict only if they share a 4 KiB page. Before, all textures on one heap conflicted with each other.
+- An empty descriptor or a buffer in place of a texture causes no wait. A descriptor that was never written still waits for everything.
+
+A shader can declare a texture that it never reads. The driver cannot tell, so it treats the texture as read. This only costs time if one of the latest passes wrote that texture.
+
+Pixels wait exactly as before. In [the fixture](RUN.md#vertices-behind-a-clear), removing the first wait alone changed nothing. Removing both made a frame full of small triangles faster by about a fifth, and one with costly vertex shaders by a twenty-fifth: vertices can only use what the pixels leave free. The effect in a real fight has not been measured.
+
+## Even starts
+
+*Pending review. Not in a released build.*
+
+Metal has a stop that no driver asks for. **At every 80th render pass of a command queue, no new vertex work starts until the pixels of the pass eight places back are done.** [A small Metal program](RUN.md#even-starts) without DXMT shows the same, whatever the passes draw. We only know this for an M5 Pro with macOS 27. The count goes on from frame to frame, so in a frame of 208 passes the stop moves by 32 or 48 places each time.
+
+Usually it costs nothing, because the vertices are not that far ahead. But if they run further ahead at the end of a frame, and the stop falls about 50 passes before the end, the next Present returns some 2 ms late. The frame after it starts late, and the picture stutters every fifth, seventh or twelfth frame.
+
+[Patch 81](patches/81-even-starts.patch) keeps the vertices at most eight passes ahead in that part of every frame. The stop then has nothing to hold, and all frames start alike. Set `DXMT_LAB_EVEN_STARTS=1` together with `DXMT_LAB_LEAD=1`. It is off by default and works with and without [patch 76](#vertices-behind-a-clear).
+
+- The rule starts at a pass that clears its only color and tests against the depth that the pass in front drew, with nothing but that depth as its target. The game draws its half-size effects this way. It holds until Present. Without such a pass in a frame, nothing changes.
+- From there on, vertices that could start early also wait for the pixels of the pass eight places in front. Each pass gets a fence for that. Vertices that wait for all pixels anyway do not change.
+- It adds no passes, pipelines or shaders, and no frame waits in a queue for longer.
+
+| `DXMT_LAB_EVEN_STARTS` | Use |
+| --- | --- |
+| `1` | The rule above |
+| `abba` | Off, on, on, off in blocks of 240 presents, for [a comparison within one launch](Capture.md#compare-on-and-off-within-one-launch) |
+| `full` | The vertices of that one pass wait for all pixels instead. Simpler, but it costs more in heavy frames |
+| `tail` | Starts 50 passes before the end that the last frame suggests, whatever the passes do. This also covers fights without such a pass |
+
+## Only the numbers a pixel shader reads
+
+A vertex shader hands numbers to the pixel shader in groups of four. Metal drops a group that the pixel shader never reads. If it reads one number of the four, Metal keeps them all, and the GPU stores each of them for every vertex. Game shaders often read only one or two.
+
+[Patch 79](patches/79-narrow-outputs.patch) and its [converter pass](narrow_varyings.hpp) let a vertex shader offer each group in every selection of its numbers. The pixel shader takes the selection it needs, and Metal drops the others. `DXMT_LAB_NARROW_OUTPUTS=1` turns it on. It is off by default. Positions, clip distances, 16-bit numbers, the kind of interpolation and the order of the inputs stay the same. There is one such form of each shader, whatever it is combined with, so the option adds no shaders or pipelines. The first launch with it converts and compiles each shader again. If Metal refuses a pipeline in this form, the renderer creates it in the usual one. Pipelines with geometry or tessellation shaders keep the usual form.
+
+In [the fixture](RUN.md#outputs-in-selections), every pixel stays the same. The gain depends on how many numbers a shader leaves unread. The effect in a real fight has not been measured.
+
+Shaders allow fast math, and Metal may round a vertex output differently once its neighbors are gone. So the vertex shader keeps every unread number in use, through a condition that never comes true. Metal still computes such a number, but it no longer hands it over. **This is tested, not guaranteed.** Compare the vertex shaders of a game bit by bit before you rely on the option.
+
+**One case can change a pixel.** A pixel shader can read a number that its vertex shader never writes. D3D12 leaves that number undefined, with or without the option, and the two forms can give different values for it. Other numbers of the same group stay the same.
+
+## The depth before the effect
+
+The GPU usually tests the depth of a pixel before it runs the pixel shader, so an effect behind a wall costs little. A shader that writes its own depth loses this: the GPU learns the depth only at the end, runs the shader for every hidden pixel and then drops the result.
+
+[Patch 78](patches/78-depth-first.patch) and its [converter pass](depth_first.hpp) put a short block in front of such a shader. It computes only the depth, reads the depth buffer at the same place and discards the pixel if it is clearly behind. `DXMT_LAB_DEPTH_FIRST=1` or `--option depth-first` turns it on. It is off by default.
+
+**Which shaders:** one, by the first eight digits of its SHA-1. It costs the most of all shaders with their own depth in recorded fights, and nearly all of that goes to pixels that never land. The list decides only what gets faster. If a game changes the shader, the option does nothing. Each pipeline with it is made in both forms at the same time, and each draw picks one, so nothing is compiled at a first draw. `DXMT_LAB_DEPTH_FIRST_SHADERS` replaces the list for tests.
+
+**When it reads the depth buffer:** only in a pass that loads it and in which no draw writes depth. Then the depth buffer is the same from the first draw to the last, and the shader can read it without a copy. D3D12 allows the same through a read-only view. In any other pass the block does nothing. Indirect draws, other depth ranges, several samples, 16-bit depth and stencils that count hidden pixels keep the usual form.
+
+Apple does not promise that a shader can read the depth buffer it is tested against. On an M5 Pro with macOS 27, 53 setups gave no wrong pixel, also with tiles stored and loaded in the middle of a pass. Run `tests/check78_wine.py` again after an update of macOS.
+
+**Why the pixels stay the same:** the depth test would have dropped each of these pixels anyway. Metal may round the depth in the new block differently from the shader itself, because shaders allow fast math. So the block only discards what is behind by more than 0.2% of the depth and leaves the rest to the depth test. A NaN is left to it too. **This is tested, not guaranteed:** a shader that loses more than 0.2% to rounding would need a wider margin.
+
+**What it costs:** Metal makes a shader with this block a little slower, even where the block does nothing. On an M5 Pro, with made-up data, a hidden full-screen layer of the game's shader went from 10.3 to 0.17 ms and a visible one got 1 to 7% slower. So it pays once about one pixel in fifteen is hidden. Two shorter shaders lost up to 20% on visible pixels and are not on the list. The effect in a real fight has not been measured.
+
+## Two versions of a shader in one launch
+
+*Pending review. Not in a released build.*
+
+Two fights are never the same, so two launches cannot show a gain of a few percent. [Patch 82](patches/82-shader-abba.patch) switches one shader patch on and off within a launch: 11 frames without it, 22 with it, 11 without. Set `DXMT_LAB_SHADER_ABBA` to `zero-alpha`, `early-discard`, `narrow-outputs` or `depth-first`. It is a measuring tool, off by default, and makes nothing faster. [Compare a shader patch within one launch](Capture.md#compare-a-shader-patch-within-one-launch).
+
+- A pipeline that the patch changes gets a second version. The renderer makes both before the game receives the pipeline, never at a first draw, so creation takes longer. Each one also takes memory, between 0.05 and 0.2 MB in a fixture. If the converted code is the same, there is no second pipeline. The log counts them and the time in `LABVERSIONS` lines.
+- Command lists hold both versions. The queue picks one when a list arrives, and only a present can change the choice. So a frame never mixes them, even if a list was recorded frames ago or runs again.
+- Indirect draws take the pipeline of their pass, so they use the same version. D3D12 bundles are not implemented here. Pipelines with geometry or tessellation shaders have one version.
+- A pipeline that the comparison leaves out follows the patch's own option, such as `DXMT_LAB_ZERO_ALPHA`. If macOS refuses the second version, which the log counts as `refused`, the pipeline stays without the patch in every frame.
+- `DXMT_LAB_SHADER_ABBA_ONLY` limits the comparison to pixel shaders, by the 8 digits that a recording shows, with commas between them. Use it for `narrow-outputs`, which changes most pipelines.
+- `depth-first` also needs `DXMT_LAB_DEPTH_FIRST=1`. [Patch 78](#the-depth-before-the-effect) makes both forms of its pipelines anyway, so nothing is added. Only the draws that can use the second form take turns.
+
+Without the setting, no pipeline, command or shader changes.
+
+## Quads without indices
+
+*Pending review. Not in a released build.*
+
+A game can draw quads from the vertex number alone, with six corners for each. Two of the six are the same places as two others, but Metal cannot know that and runs the vertex shader for all six. Trails and ribbons can have tens of thousands of such corners.
+
+[Patch 84](patches/84-quad-reuse.patch) and its [proof](quad_corners.hpp) find vertex shaders in which corner 4 always gives the same as corner 2, and corner 5 the same as corner 1. Their draws then share one index buffer, `0 1 2 3 2 1` and so on, and Metal uses the finished corners again. `DXMT_LAB_QUAD_REUSE=1` turns it on. It is off by default. `abba` takes turns for whole frames: 11 presents without, 22 with it and 11 without.
+
+- **What counts as proof:** the shader uses the vertex number only minus the first one, and that only divided by 6 or as the remainder. The pass follows the code once for each of the two corners. Every number that depends on the corner must come out the same, from whole numbers and choices alone. It never works out a fraction itself, so rounding on the GPU cannot make it wrong. A shader that writes to memory or that the pass does not understand keeps its usual draw.
+- **Which draws:** triangle lists without indices, from 6 to 65,532 corners for each instance. The first vertex, the first instance, the vertex and triangle numbers and flat values stay the same. Indexed, indirect and mesh shader draws do not change, and neither does anything with geometry, tessellation or stream output.
+- **What it costs:** one buffer of 128 KiB, made when the game starts. The first launch with it converts the vertex shaders again. It adds no pipelines and no Metal shaders.
+
+In [the fixture](RUN.md#quads-that-repeat-corners), every pixel stays the same. The gain depends on how costly the vertex shader is. The effect in a real fight has not been measured. A game that brings its own indices gains nothing. The launch report says how many draws took part.
+
+## Compressed HDR targets
+
+*Pending review. Not in a released build.*
+
+Metal can compress a render target on the GPU, unless the app asks to read its raw bits through another format. DXMT asks for that on every packed HDR target. Set `DXMT_LAB_PACKED_COLOR=1` in a source build with [patch 56](patches/56-packed-color.patch) to stop asking for committed `R11G11B10_FLOAT` targets, including those with unordered access. The option defaults to off and works independently of `DXMT_LAB_COLOR`.
+
+Drawing, sampling and unordered access give the same bits either way. The exception is a raw copy. On the M5 Pro, Metal then replaces the payload of any NaN. The driver keeps a second texture with the raw words for a target once a copy could have brought in such a payload. It decides while submitting work, when the order of earlier writes is known. If a queue waits for a signal that nobody has issued yet, later submissions can run first. From then on every raw copy of these targets keeps the words.
+
+- A clear with integer values becomes the same clear with exact float values. If it contains a NaN, the driver also clears the raw words.
+- DX12 [never allows](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) a cast between float and other formats, even for a fully typed resource. The driver refuses such a view on these targets and logs an error.
+- Placed, shared, multisampled, array and mipmapped targets keep the original layout. So does every other format.
+
+The driver compiles the one shader this needs while it creates the device, so no submission waits for it. If that fails, it logs one error and every target keeps the original layout.
+
+Compression reduces memory traffic, not memory use. On the M5 Pro, Metal allocates about 2 % more for a compressible target of 2432 × 1368 pixels, and relatively more for small ones.
+
+## Wrong blocks in compressed targets
+
+*Pending review. Not in a released build.*
+
+Metal compresses a target in blocks of 16 × 16 pixels. On an M5 Pro with macOS 27, some copies and draws leave a block unready. The next pass then reads NaN or magenta from it, although the same block is correct a moment later. A Metal program without DXMT shows the same fault with fences, with events and with Metal's own hazard tracking. It affects every format that `DXMT_LAB_COLOR=1` or `DXMT_LAB_PACKED_COLOR=1` makes compressible, and copies into depth targets with any setting. Three patches avoid the cases we found, except [one](#several-partial-copies):
+
+- [Patch 71](patches/71-copy-blocks.patch) cuts a copy that fills some blocks and covers others only in part, so that each part treats all of its blocks alike. Copies of a whole mip level, copies at multiples of 16 pixels and targets that Metal does not compress keep their single copy. `DXMT_LAB_COPY_BLOCKS=off` turns it off.
+- [Patch 72](patches/72-tile-layouts.patch) keeps the default tiles for a pass with a compressible color target. Tiles of 16 × 16 and of 32 × 16 pixels showed the fault and the default of 32 × 32 did not, so the rule covers every smaller size. It limits the [small filters](#small-filters-in-050) and [effect tiles](#effects-in-many-layers). `DXMT_LAB_TILE_LAYOUTS=off` turns it off.
+- [Patch 73](patches/73-effect-depth.patch) does the same for effect passes that store a depth target. No test has seen a wrong depth value after a draw, but Metal documents no guarantee. `DXMT_LAB_TILE_LAYOUTS=tested` allows small tiles when the pass cannot change depth or stencil.
+
+Blending alone does not make a pass safe. If the shader always returns an alpha of 1, Metal treats the draw as opaque. [Run the tests](RUN.md#wrong-blocks-in-compressed-targets).
+
+### Several partial copies
+
+Patch 71 looks at one copy at a time. When several partial copies go into the same compressed target before a pass reads it, a wrong block is still possible, even though each copy is cut. A review counted 3 to 6 wrong reads in 64,000 after 12 thin lines, and 1 in 8,000 after two ordinary copies into a slice of a `D32_FLOAT` array. Copies in encoders of their own fail as well. Targets with `PixelFormatView` do not. It looks as if a later copy touches a block that an earlier one wrote, but this is not confirmed.
+
+Our recordings of the game show no such copies, so this is not fixed. One idea is to remember for each target that it had a partial copy since a pass last read it, and to send the next one down a path that is always safe.
+
+A copy that keeps raw words costs an extra copy and, when reading, one compute pass. It also needs a second allocation of the same size. A game that repeats such copies every frame may lose more than it gains.
+
+`DXMT_LAB_COLOR_LOG=1` reports once per 60 presents how often render passes attached each kind of target. A `LABCOLOR` line starts with the number of presents, then gives a count and an area in pixels for `native` (compressible), `placed`, `typeless`, `castable` (may legally be viewed as integers) and `other`. The remaining values are running totals: raw copies of packed targets (`copies`), those that needed the raw words (`exact`), integer views of castable targets (`casts`), discarded resources (`discards`) and whether a queue ever waited ahead (`ahead`). Use this to check what a game allocates before choosing a layout. See the [offline checks](RUN.md#compressed-hdr-targets).
+
 ## Long frames and render setup in 0.23.0
 
 [Patch 47](patches/47-empty-attachments.patch) skips setup for empty Metal attachments when the new descriptor has matching defaults. The change is automatic. [See the CPU measurements](../../docs/Performance.md#render-pass-setup).
@@ -112,6 +338,40 @@ The comparison used 2,460 submissions at 2432 × 1368 reconstructed to 3008 × 1
 
 The optional path requires DX12 grid 76, an unsynchronized two-drawable Metal layer, an ordinary full-frame present with zero sync interval, and no waitable swap chain. A missing bridge or ineligible layer leaves ordinary input pacing in place. Only an accepted timed submission can use the adaptive wait. The first success logs `LABDIRECT active` once per swap chain. Neither option changes render quality.
 
+## Early frame handoff
+
+macOS handles frames from Rosetta programs differently. Unless the window has the display to itself, Core Animation waits for each frame's GPU work to end before giving it to the window compositor. The compositor also needs the GPU, so it can wait behind the game's next frame. Finished frames then arrive late and in clumps. Arm programs hand the frame over early and let the compositor wait on the GPU instead.
+
+`play.py --early-handoff` sets `CA_DISABLE_PRESENT_ON_FINISH=1` for the game only. It changes no pixels, adds no frames and does not touch the renderer. The setting is off by default. Core Animation reads it while AppKit starts, before DXMT loads, so changing it needs a relaunch. The variable is undocumented. A macOS release that drops it gives the original behavior.
+
+[The standalone check](tests/handoff.mm) shows the difference without Wine. It opens a small panel for about seven seconds and needs an awake, unlocked display.
+
+```sh
+/usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -fobjc-arc labs/dxmt/tests/handoff.mm \
+  -framework AppKit -framework Metal -framework QuartzCore -o handoff
+./handoff
+CA_DISABLE_PRESENT_ON_FINISH=1 ./handoff
+```
+
+On one M5 Pro, that check recorded **56 of 1,080 intervals over 20 ms without the setting and 6 with it**. An Arm build recorded 0 of 540. No GPU interval exceeded 20 ms in any of them, so the delay came from the handoff.
+
+We repeated it through Wine and DXMT with a DX12 motion scene, a two-drawable queue and Responsive timing. Each mode ran twice in a mirrored order.
+
+| Scene | Mode | Intervals over 20 ms | Over 25 ms | Mean state age, each run |
+| --- | --- | --- | --- | --- |
+| About 10 ms of GPU work with stalls | Responsive | 54 of 1,060 | 17 | 30.0 and 24.4 ms |
+| | Smooth | 11 of 1,060 | 0 | 33.5 and 32.8 ms |
+| | Responsive with early handoff | **8 of 1,060** | **0** | **23.3 and 22.7 ms** |
+| About 15 ms of GPU work | Responsive | 103 of 1,060 | 39 | 38.0 and 35.2 ms |
+| | Smooth | 4 of 1,060 | 0 | 42.5 and 40.4 ms |
+| | Responsive with early handoff | **5 of 1,060** | **0** | 39.2 and 38.5 ms |
+
+Late frames used to hold the CPU back by accident. Removing them can add state age when GPU work exceeds the range Responsive covers, about 2 ms in the heavier scene. With Standard timing it added about 2.5 ms in the lighter scene. Smooth was older in both.
+
+These scenes ran in a small window. We also ran a Rosetta test program without Wine in a window covering the display. With nothing above it, macOS showed frames directly and recorded no late intervals in 528, with or without the setting. A small overlay on top brought back 7 late intervals in 528 without the setting and none with it. We have no gameplay result.
+
+The setting helps only when the presented image depends on that frame's own rendering, as DXMT's does. An early version of the check broke that link and got worse, because the GPU finished frames out of order.
+
 ## Update graphics in place in 0.18.0
 
 Already have a DXMT lab profile? Open **DXMT.command**, choose **R** and select **DXMTInputs**. The [refresh command](Desk.md#refresh-without-importing-the-game-again) rebuilds and checks the graphics driver while keeping the game and settings in place. **V** restores the previous driver. **X** recovers an interrupted update. Use **B** only for a fresh profile.
@@ -145,13 +405,93 @@ On one M5 Pro in a stationary Clearfell scene, an earlier prototype alternated m
 
 The longer gaps with the map closed are why this stays optional. The prototype allowed up to two milliseconds of extra padding. The source here limits that to one. These measurements do not establish a hardware input-to-display gain or performance in combat.
 
+## Fresh pacing
+
+*Pending review. Not in a released build.*
+
+In a heavy fight the GPU always has a finished frame waiting. That frame gains no speed from waiting, but the controls it read get old. [Patch 80](patches/80-fresh-pacing.patch) starts the game's next frame later, so that it arrives just before the GPU runs dry. It replaces the pacing above, which starts over whenever a frame takes the GPU more than 14.8 ms.
+
+Set `DXMT_LAB_FRESH_PACING=1`. `abba` turns it off, on, on, off in blocks of 240 frames. It is off by default. The launcher has no switch for it. It needs the pixel grid and exactly two drawables (**Shorter Metal Queue**), and switches itself off without them. The log says `LABFRESH on` with the reserve, or `LABFRESH off` with the reason. **Smooth Frame Timing** has no effect while it is on.
+
+After `Present` it waits, for 15 ms at most, until the GPU has only this much work left:
+
+- the CPU time the game needs for a frame. A longer frame raises the estimate at once, and it falls by 0.11 ms a frame,
+- 1.5 ms, and up to 3 ms more after a wait that ended too late,
+- a reserve of 5 ms that hides a sudden long CPU frame. Set `DXMT_LAB_FRESH_RESERVE` to a whole number of milliseconds from 0 to 20. More hides longer stalls, and the controls get older by as much.
+
+The work left comes from the GPU time of the last five frames, and the shortest of them counts. There is no wait if those five differ by more than 5 ms, if the CPU is the limit, or if a frame is missing. Near 90 FPS the queue is short and there is nothing to gain. So the waits start when all five frames take the GPU at least 12.5 ms, and end when one takes less than 11.5 ms. It adds no frame to the queue, caps nothing and does not change a pixel.
+
+A wait that ends too late leaves the GPU idle. The driver sees that gap and adds up what it has cost. Beyond 9 ms in about four seconds, or 0.23 %, it stops for 300 frames, and for up to 1,200 if that happens again soon. A CPU frame longer than the margin and the reserve can hide ends the waits at once. After either, the waits come back over 400 frames, so a map load keeps the full queue. The log has a `LABFRESH` line every 1,200 frames with these counts.
+
+macOS ends a wait up to a quarter late, and 2 ms at most. So the wait takes several steps that each cover four fifths of the rest.
+
+**Simulated with invented loads.** `tests/fresh_pacing.cpp` runs the driver's own header with two drawables (**Shorter Metal Queue**) and the late timers above. Every number here comes from it, and [you can repeat it](RUN.md). The age runs from the moment the game can start a frame until that frame is on the screen. With 14 ms of GPU time and 6.5 ms of CPU time a frame, the median is:
+
+| | Off | Reserve 0 | Reserve 5 | Reserve 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Age | 34.8 ms | 23.2 ms | 28.2 ms | 31.2 ms |
+
+At 90 FPS, with 11.1 ms of GPU time, not one frame changed.
+
+**One long CPU frame can make a visible gap that the full queue hides.** This is the worst that a single one did, for any length from 8 to 80 ms and with a reserve of 5 ms:
+
+| GPU time per frame | 14 ms | 17 ms | 20 ms | 25 ms | 30 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Longest addition to one gap | 6.7 ms | 10.8 ms | 15.0 ms | 15.1 ms | 15.0 ms |
+
+The 15 ms limit on a wait is there to bound this.
+
+Motion gets less even when the GPU time varies strongly from frame to frame. With 14 ms, a standard deviation of 2 ms and no reserve, the p95 motion error rose from 4.8 to 7.7 ms.
+
+We also replayed private recordings of the game. We publish no figures from them.
+
+**Measured on a real GPU, also with invented loads.** `tests/check80_wine.py` ran them in a DX12 window with two drawables, on one M5 Pro on mains power. Every frame took the GPU 20 ms, and the reserve was 5 ms. First, pacing took turns with the full queue within one process, in blocks of 240 frames. Two runs, each with 780 frames off and 800 on:
+
+| | Off | On |
+| --- | ---: | ---: |
+| From the start of a frame to the end of its GPU work, median | 39.2 and 39.3 ms | 34.1 and 34.0 ms |
+| The same, p95 | 39.6 and 39.6 ms | 34.5 and 34.6 ms |
+| Time per frame | 20.01 and 20.01 ms | 20.04 and 20.01 ms |
+
+Then one long CPU frame at a time, two runs of each. This is the longest step between two finished frames around it:
+
+| CPU frame | Off | On |
+| --- | ---: | ---: |
+| 12 ms | 20.0 and 20.1 ms | 20.1 and 20.2 ms |
+| 26 ms | 27.9 and 27.9 ms | 33.9 and 33.7 ms |
+| 47 ms | 48.9 and 48.8 ms | 54.1 and 54.4 ms |
+
+The simulation expected 6.3 ms younger frames and 7 ms longer gaps for these loads. The window showed 5 and 5 to 6 ms.
+
+**It has not run in the game yet.** The test window gets its drawables back later than the game, so its queue is shorter. With 14 ms of GPU time there was nothing to gain in it, and nothing changed. At 90 FPS it did not wait once in two runs of 1,199 frames. Pacing does not raise the frame rate.
+
+## Steady brightness
+
+*Pending review. Not in a released build.*
+
+macOS keeps some brightness above white in reserve for HDR, its headroom. On the MacBook Pro we tested, it holds the reserve at 1.2 times white while the Dock, a banner or another system window is visible. It lowers it to 1.0 exactly 15 seconds after the last one left. **Each change takes two seconds, and in that time macOS draws the screen anew instead of showing the game's picture itself.** Pictures then arrive about 14 ms later, and unevenly. Every launch has three such changes in its first 45 seconds, and each banner adds two.
+
+[Patch 85](patches/85-steady-headroom.patch) lets the game's own layer ask for 1.2 all the time, so that nothing is left to change. Set `DXMT_LAB_STEADY_HEADROOM=1`. It is off by default and needs macOS 26 or later. The log says `LABHEADROOM 1.2` once it asks.
+
+- The picture's format, color space and values stay as they are. macOS may not tone map it.
+- It takes part only in plain SDR: 8 or 10 bits a channel in sRGB or BT.2020. If the game chooses HDR or a floating-point format, the layer goes back to the values that macOS sets by itself.
+- The driver still sees HDR as off, because it reads another property.
+- It adds no pipelines, passes or shaders, and no frame waits for longer.
+- Changes from the brightness keys, the light sensor or real HDR content remain.
+
+In a full-screen test window, not in the game itself, each of the two runs without the option had three changes, at 15, 21 and 41 seconds. In them, 38% of the pictures took more than 6 ms from the end of the GPU's work to the screen. The two runs with the option had no change and 0.2% such pictures around the same seconds. Outside the changes, pictures took 1.9 ms in all four.
+
+For the same still picture, the backlight drew about 0.01 W more at 1.2 than at 1.0, of 2.4 W. Whether the picture looks equally bright is for your eyes to judge. `show` in the checks is made for that.
+
+[The checks](RUN.md#steady-brightness) cover the layer without a window, and the brightness and the pictures' way to the screen with one.
+
 ## Reproduce the source build
 
 Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.
 
 1. Build Wine with `python3 -I engine/build.py wine-build` or reuse a verified build with its matching `target` directory. The lab needs the Wine build tools as well as the engine.
 2. Obtain [llvm-project-15.0.7.src.tar.xz](https://github.com/llvm/llvm-project/releases/tag/llvmorg-15.0.7) and optionally [dxc_2026_11_26.zip](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Keep the original archives. The tools verify the expected SHA-256 digests.
-3. Run the following commands. The 34 LLVM libraries target x86_64 to match the Wine process. LLVM-MinGW from the Wine build compiles the Windows DLLs.
+3. Run the following commands. The 34 LLVM libraries target x86_64 to match the Wine process. LLVM-MinGW from the Wine build compiles the Windows DLLs. `llvm.py` leaves out LLVM's internal assertions, see [below](#convert-shaders-without-llvms-assertions).
 
 ```sh
 git clone --no-checkout https://github.com/3Shain/dxmt.git dxmt-upstream
@@ -165,6 +505,18 @@ python3 -I labs/dxmt/build.py --upstream dxmt-upstream --llvm llvm-local/prefix 
 ```
 
 The builder verifies both Git revisions and the contents of each source file before applying patches to a fresh copy. It compiles the internal Metal helper library from upstream source at runtime. It signs the local bridge ad hoc and prints its digest. Retain that digest for [the offline suite](RUN.md). The hash identifies the exact local build. It is not a publisher signature.
+
+## Convert shaders without LLVM's assertions
+
+The converter runs on the game's loading threads whenever the stage store has no answer. Until now `llvm.py` built LLVM with its internal assertions, and every conversion paid for them. It now builds without them.
+
+* On 22 fixture shaders with two sets of options each, under Rosetta on one thread, a conversion takes 4.4 instead of 5.4 ms of CPU time, 18 % less in each of three rounds of ABBA. This is a fixture result. It says nothing about frame rate.
+* The output stayed the same byte for byte: 240 DXIL fixture shaders (vertex, pixel and compute) with the option sets of a launch, and 59 shaders in the older DXBC form. All are synthetic or from Wine's tests.
+* One LLVM pass names some values differently without assertions, and names are part of the bitcode. `llvm.py` keeps the names of a build with them. No fixture shader reaches this case. A small function that reads single parts of a variable does, and it needs the change.
+* The converter itself was always compiled without its own assertions. It still checks each module twice with LLVM's verifier and refuses one that fails.
+* Do not mix prefixes. The headers of one build and the libraries of the other do not link.
+
+A new LLVM gives the converter a new identity, so the stage store starts empty once. A prefix built earlier, with assertions, still works and gives the same output, only slower. Keep one for tests: its checks catch wrong LLVM calls in a changed converter pass that the verifier may miss.
 
 ## Test the shader translator directly on Apple silicon
 
@@ -191,6 +543,95 @@ The pass targets single-sample color draws on Apple GPU family 9 and newer. It s
 The native `edges` case cycles through all 4,096 combinations of three four-bit masks. It compares 320,936 pixels including small triangles and odd scissor edges and checks surviving horizontal and vertical gradients against a CPU calculation. The `wave`, `early` and `depth` cases require identical compiled bytes with the switch on and off. The same check covers a regular shader when grouped reads are off.
 
 On one M5 Pro with grouped reads in both variants, `quad-records` saved a median 0.73 ms at full coverage and 0.28 ms at medium coverage. It cost 0.11 ms with heavy discard. The simpler `quad` material saved 0.25 ms at full coverage. The numbers cover individual synthetic draws. A scene can contain many different materials and coverage patterns.
+
+Leave the exit off for a game until its own shaders have been measured. On the lit effect in `overlap` it cost 2–4% when most pixels survived and saved nothing measurable when few did. Under normal math it also changed 1–36 of 6.65 million color words there, by one or two steps of the packed format. The new branch lets Metal combine the final color arithmetic differently. Marking only that arithmetic `precise` in the fixture removed every difference, and strict math showed none. The translator cannot promise identical pixels while a shader allows fast math. `DXMT_LAB_PIXEL_LOOPS` changed no word in any fixture.
+
+## Discard faded pixels early
+
+Set `DXMT_LAB_EARLY_DISCARD=1` in a lab process with a build that includes [patch 77](patches/77-early-discard.patch), or use `--option early-discard` for [one launch](Capture.md#extra-settings-for-one-launch). It defaults to off.
+
+An effect shader often discards a pixel when its alpha is below a limit, and alpha is a product. One factor, for example a fade at the edge of an area, can be known after a small part of the code. The rest of alpha takes most of the shader. If no other factor can exceed 1, the pixel is lost as soon as that one factor is below the limit. The translator then moves the code of the factor to the start and adds a discard there. Metal stops shading a group of four pixels when all of them are discarded, so no vote is needed. The shader's own discard stays and decides all other pixels.
+
+The new test uses the factor times 1.001 plus a small margin, with strict arithmetic, so rounding cannot discard a pixel that the shader would keep. If the factor is NaN or infinite, the original discard decides, because infinity times a factor of 0 is a NaN, and the shader keeps such a pixel. If the shader also discards for `alpha == 0`, a factor of exactly 0 ends the pixel too. The translator changes a shader only if all of this holds:
+
+- It is a DXIL shader (shader model 6). Its only outputs are colors and depth, it writes no memory, does not ask for early depth tests and does not look at neighboring pixels. Gradients are allowed.
+- The other factors are certain to lie between 0 and 1, because they are saturated or built from such values.
+- Every pixel runs the code of the factor exactly once. It is not part of a branch or a loop.
+- The factor reads a texture, costs at most a third of what runs before the discard, and saves at least 256 instructions. A texture read counts as 32.
+
+Each discard uses one factor, the cheapest. In one real shader, a second and more expensive factor cost 6% when no pixel was lost and changed some color values by one step.
+
+The native `factor` fixtures compare 7.3 million pixels each, with factors just below, at and above the limit, zero, negative, infinite and NaN, also where another factor is exactly 0. Small triangles add groups that are only partly covered, and the gradients of every surviving pixel must match. Seven variants that break one of the rules above must keep their compiled bytes. As with [the group exit](#stop-shading-discarded-pixel-groups-in-0100), nobody can promise identical pixels for every shader that allows fast math, because Metal may combine its arithmetic differently after any change.
+
+The gain depends on how many pixels the early factor discards. With none, a shader can become up to 3% slower. Measure a scene before you leave it on.
+
+## Check a long record once
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_RECORDS=1` in a lab process with a matching source-built bridge. The switch defaults to off, and the Finder launcher does not set it. Grouped reads check a structured record once per 32 bytes, because an invalid index has to land inside a 32-byte zero row. With this switch each shader-visible resource heap ends in 2,048 zero bytes, the longest stride D3D12 allows. Every field of a record longer than 32 bytes can then share one check and one base address. Shorter records keep the same compiled bytes. The flag is part of the shader cache key.
+
+It applies where grouped reads apply: structured SRVs in descriptor tables with constant field offsets, in DXIL graphics shaders. Compute shaders are unchanged.
+
+The native `overlap` and `overlap-strict` fixtures blend 1, 4 or 16 layers of an original effect shader with a loop over 64-byte light records. They draw full-screen layers, sprites and small triangles, and check derivatives and discarded pixels. Both variants use grouped reads and the quad exit. Every one of 159,694,848 words matched in each math mode. `rows` compares 36, 64, 140 and 2,048-byte strides with a CPU reference, including invalid indices and null views. `short` requires identical compiled bytes for short records.
+
+On one M5 Pro, six runs of 20 paired blocks gave these median GPU savings per submission:
+
+| Fixture, 3% cutoff | Layers | Normal math | Strict math |
+| --- | ---: | ---: | ---: |
+| Full screen | 1 | 0.015 of 0.535 ms | 0.020 of 0.593 ms |
+| Full screen | 4 | 0.058 of 1.993 ms | 0.081 of 2.225 ms |
+| Full screen | 16 | 0.223 of 7.582 ms | 0.299 of 8.505 ms |
+| Sprites | 16 | 0.247 of 11.072 ms | 0.399 of 12.268 ms |
+| Small triangles | 16 | 0.085 of 3.433 ms | 0.106 of 3.762 ms |
+
+Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material saved 0.12 of 5.13 ms at full coverage. These are synthetic GPU timings. They do not predict a frame rate.
+
+## Read zeros by index instead of by pointer
+
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off, and the Finder launcher does not set it. It takes the place of `DXMT_LAB_RECORDS`.
+
+D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
+
+The zeros are outside the resource. A committed buffer gets a longer allocation, with the zeros in its last 2,048 bytes. A 256-byte buffer then takes 2,304 bytes, one of 16 KiB takes 32 KiB and one of 64 KiB takes 80 KiB. A heap that accepts buffers gets one extra 16 KiB page, which no resource can be placed on. `GetDesc`, views, copies and clears keep the requested size. Creation fails with a message in the log if the zeros cannot be allocated, or if a buffer or heap reaches 16 GiB, the range of the 32-bit index. A view that is empty or misaligned, or that starts past the zeros, becomes a null view. The last two are logged.
+
+The driver sends every store that misses its view to the null address, so a read there can return what another queue has just dropped. With the switch, reads start from the third word of the view instead of the first. A live view has its own pointer there too. A null view has the address of 2,048 zero bytes at the end of its descriptor heap, which nothing writes to. The driver sets that address again when it copies the view to another heap. No writable view may hold it, null or not, because a shader changes the counter of a writable view through the third word. The first word of a null view stays null, as it does without the switch, so nothing changes for null textures and raw loads. Other stages, byte-address buffers and raw loads still read null views at the null address, with and without the switch. So do pixel shaders without the switch if the offset of the field is known only at run time.
+
+With the switch on, a slot of a visible heap holds these four words. *Left over* means what the slot held before.
+
+| Slot | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| Structured or raw buffer, readable | address | bytes | address | distance to the zeros |
+| The same, empty or misaligned or past the zeros | 0 | 0 | zeros of the heap | 0 |
+| Null view for reading, of any dimension | 0 | 0 | zeros of the heap | 0 |
+| Structured or raw buffer, writable | address | bytes | address of the counter, or 0 | left over |
+| Texture or typed buffer, writable | handle | size | 0 | left over |
+| Null view for writing, of any dimension | 0 | 0 | 0 | 0 |
+| Texture or typed buffer, readable | handle | size | left over | left over |
+| Constant buffer, null or not | address or 0 | bytes or 0 | left over | left over |
+| Copy of a slot that was never written | as in the source | as in the source | zeros of the heap | as in the source |
+
+Acceleration structures arrive as null views for reading. Samplers have a heap of their own, without zeros. D3D12 does not allow a shader to use a slot that was never written. Its copy still gets the zeros, so that a stray read returns zero as it does without the switch.
+
+The switch also adds bounds checks. D3D12 drops a write or an atomic past the end of a view in a descriptor table. The original translator checks shader model 5 stores, but not atomics of either shader format or the raw stores that shader model 6.2 and later uses for structured buffers too. Without a check, a valid program could overwrite the zeros. With the switch on, atomics and raw stores are checked in pixel, vertex, geometry and compute shaders, and their byte offsets of 2 GiB or more no longer count as negative. Reads change only in pixel shaders.
+
+Shader model 6.2 and later reads records with raw loads. The original translator does not check those, so there is nothing for the switch to save, and a read past the end of a view returns whatever lies there. The switch leaves these loads as they are, because a read cannot harm the zeros. A check would return zero, but even one check per record cost 2.1% to 2.8% in `overlap`, and one per component 75% to 97%. A null view returned zero in every stage tested.
+
+An invalid program can still reach the zeros through a root descriptor, which has no bounds, or through a mapped pointer that runs far past the end of a buffer. Out-of-range reads of that buffer would then return its data instead of zero. On Windows a small overrun is harmless because buffers occupy whole 64 KiB blocks. Here the gap that rounding leaves in front of the zeros absorbs it. Two kinds of buffer have no gap: up to 14 KiB, a size that is a multiple of 256 bytes, and above that, a size 2,048 bytes short of a multiple of 16 KiB.
+
+`rows` compares the reads with a CPU reference. One variant puts the row more than 8 GiB away and marks it, to show that the index is not sign-extended. The `forward` fixtures shade a larger material with 144-byte and 160-byte records, and `forward-dynamic` adds offsets that vary. The five `overlap` and `forward` fixtures of shader model 6.0 each matched all 319,389,696 words. The two of 6.2, `overlap-raw` and `forward-raw`, compile to the same bytes with the switch on and off. The [D3D12 cases](RUN.md) try to dirty the zeros through aliasing, stores, atomics, clears and other queues. The driver compiles no tessellation shaders, so the checks in those stages have not run.
+
+On one M5 Pro, three runs of 20 paired blocks gave these median GPU savings per submission over grouped reads. All rows use the 3% cutoff.
+
+| Fixture | Layers | Normal math | Strict math |
+| --- | ---: | ---: | ---: |
+| `overlap`, full screen | 16 | 0.612 of 7.464 ms | 0.698 of 8.346 ms |
+| `overlap`, sprites | 16 | 0.803 of 10.665 ms | 0.941 of 11.877 ms |
+| `overlap`, small triangles | 16 | 0.239 of 3.393 ms | 0.273 of 3.738 ms |
+| `forward`, full screen | 4 | 0.223 of 4.181 ms | 0.222 of 6.220 ms |
+| `forward`, sprites | 4 | 0.298 of 5.668 ms | 0.290 of 8.511 ms |
+| `forward-dynamic`, full screen | 4 | 0.311 of 4.354 ms | not measured |
+| `forward-dynamic`, sprites | 4 | 0.418 of 5.933 ms | not measured |
+
+`overlap` sprites at a 60% cutoff saved under 1%. The material with 48-byte records saved 0.177 of 5.139 ms at full coverage. The materials with shorter records (`near-short`, `near-loop`) did not change measurably. These are synthetic GPU timings and do not predict a frame rate.
 
 ## Share structured record addresses in 0.9.0
 
@@ -276,7 +717,7 @@ Set `DXMT_LAB_TILES=1` with the matching source-built bridge to let consecutive 
 
 The shader compiler positively identifies vertex and pixel shaders that declare no writable resources. Unknown shader metadata, generated draws, occlusion queries, aliases and intervening operations block sharing. `LABTILES` reports the number of joins when timing is on. Frame summaries also report their total target area in pixels, counted once per join regardless of attachment count.
 
-An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. The [fully typed casting rules](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) allow integer views of normalized R8 and RGBA8 textures, so those formats retain [Metal pixel format views](https://developer.apple.com/documentation/metal/mtltextureusage/pixelformatview). Packed `R11G11B10_FLOAT` also keeps those flags. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. Both experiments default to off.
+An independent `DXMT_LAB_COLOR=1` experiment allows Metal to use its native color layout for selected committed render targets. Formats that need arbitrary view reinterpretation and targets with unordered access keep their original usage flags. The [fully typed casting rules](https://microsoft.github.io/DirectX-Specs/d3d/RelaxedCasting.html) allow integer views of normalized R8 and RGBA8 textures, so those formats retain [Metal pixel format views](https://developer.apple.com/documentation/metal/mtltextureusage/pixelformatview). Packed `R11G11B10_FLOAT` also keeps those flags here. Removing pixel format views changed NaN payloads during a raw copy on the M5 Pro, even without a shader write. A [separate option](#compressed-hdr-targets) handles that case. Both experiments default to off.
 
 ## Concurrent dispatch in 0.3.0
 

@@ -42,6 +42,8 @@ LAB="$HOME/DXMTInputs"
 /usr/bin/python3 -IB labs/dxmt/check_inputs.py "$LAB" --ready
 ```
 
+An LLVM prefix from an older `llvm.py` still works, and the local check accepts it. It contains LLVM's internal assertions, so shaders [convert more slowly](README.md#convert-shaders-without-llvms-assertions).
+
 Both builders need new output directories. After an interruption, keep successful outputs and move just the failed output aside before retrying that command. Preserve the entire `grid-wine` folder, including `target` and `llvm/bin`. The local check inspects the Wine receipt, build tools, LLVM version and library presence, and the architecture of LLVMCore. The builders perform the full source and linking checks.
 
 New Wine builds include the [faster query for unused space in growing files](../../docs/FileViews.md#querying-the-unused-address-range). If you already have a working profile, you can keep it. Refreshing the renderer keeps the original Wine files. To try the new Wine code, build a fresh grid engine and use a separate profile. Keep the original folder and its verification hash together.

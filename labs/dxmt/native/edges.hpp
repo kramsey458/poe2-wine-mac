@@ -1,8 +1,7 @@
 // Use a triangle that covers every quad first, then rasterize a grid of
 // slanted triangles clipped to an odd scissor. Check all surviving gradients
 // independently of the reference shader, including the outermost pixels.
-static int verifyEdges(NSString *name) {
-  constexpr unsigned width = 521, height = 77;
+static id<MTLFunction> slanted() {
   NSError *err = nil;
   auto lib = [gpu newLibraryWithSource:
       @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -14,8 +13,13 @@ static int verifyEdges(NSString *name) {
        "return float4(p/args.xy*float2(2,-2)+float2(-1,1),.5,1);}"
       options:nil error:&err];
   check(lib != nil, "edge shader", err);
-  vertex = [lib newFunctionWithName:@"raster"];
-  check(vertex != nil, "edge vertex");
+  auto fn = [lib newFunctionWithName:@"raster"];
+  check(fn != nil, "edge vertex");
+  return fn;
+}
+static int verifyEdges(NSString *name) {
+  constexpr unsigned width = 521, height = 77;
+  vertex = slanted();
   NSData *orig = nil, *trial = nil;
   id<MTLRenderPipelineState> p[] = {pipeline(name, true, true, false, &orig),
                                     pipeline(name, true, true, false, &trial, true)};
@@ -42,10 +46,10 @@ static int verifyEdges(NSString *name) {
   unsigned checked = 0;
   for (unsigned mode : {0, 1}) {
     for (unsigned phase : {0, 5, 10, 15}) {
-      Root root{{}, {}, srvs.gpuAddress, samps.gpuAddress, params.gpuAddress};
+      Root root{{}, {}, srvs[0].gpuAddress, samps.gpuAddress, params.gpuAddress};
       memcpy(root.grid, &phase, sizeof(phase));
       float args[4] = {width, height, float(mode), 0};
-      id<MTLResource> inputs[] = {srvs, samps, params, samples[0]};
+      id<MTLResource> inputs[] = {srvs[0], samps, params, samples[0]};
       for (int k : {0, 1}) {
         auto cb = [q commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:pass];

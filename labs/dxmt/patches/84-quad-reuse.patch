@@ -1,0 +1,249 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -280,2 +280,4 @@
+   SM50_SHADER_FLAG_NARROW_VARYINGS = 1 << 12,
++  // Vertex stages only. The code stays the same, and VERTEX_READS says what was found.
++  SM50_SHADER_FLAG_QUAD_CORNERS = 1 << 15,
+ };
+@@ -366,2 +368,5 @@
+   } slots[16];
++  // With SM50_SHADER_FLAG_QUAD_CORNERS: 1 if corners 4 and 5 of every six
++  // vertices repeat corners 2 and 1, see quad_corners.hpp.
++  uint32_t quads;
+ };
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -28,2 +28,3 @@
+ #include "transforms/narrow_varyings.hpp"
++#include "transforms/quad_corners.hpp"
+ 
+@@ -1358,2 +1359,9 @@
+   runOptimizationPasses(*pModule, pixel && (common->flags & SM50_SHADER_FLAG_PIXEL_LOOPS));
++  // Before a pass gives the vertex number another use.
++  SM50_SHADER_COMMON_DATA *asked = nullptr;
++  SM50_SHADER_VERTEX_READS_DATA *found = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &asked) &&
++      (asked->flags & SM50_SHADER_FLAG_QUAD_CORNERS) &&
++      args_get_data<SM50_SHADER_VERTEX_READS, SM50_SHADER_VERTEX_READS_DATA>(pArgs, &found))
++    found->quads = llvm::air::repeatsCorners(*pModule);
+   if (pixel && (common->flags & SM50_SHADER_FLAG_ZERO_ALPHA))
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -290,2 +290,46 @@
+ 
++// A quad drawn without indices has six corners in four places. Where the
++// converter has shown that corners 4 and 5 repeat 2 and 1, one shared index
++// buffer lets Metal use the finished vertices again. The pixels stay the same.
++// DXMT_LAB_QUAD_REUSE=1 does so for every such draw. With abba the queue picks
++// for a whole frame: 11 presents without, 22 with and 11 without, as in patch 82.
++struct QuadReuse {
++  enum Mode { Off, On, Turns };
++  static Mode mode() {
++    static const Mode chosen = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_QUAD_REUSE");
++      return v == "1" ? On : v == "abba" ? Turns : Off;
++    }();
++    return chosen;
++  }
++  static inline std::atomic<uint64_t> presents{0};
++  static bool turn() { return (presents.load(std::memory_order_relaxed) / 11 + 1) & 2; }
++
++  // The last whole quad below 65536 corners.
++  static constexpr uint32_t most = 65532;
++  static WMT::Reference<WMT::Buffer> NewIndices(WMT::Device device) {
++    WMTBufferInfo info{};
++    info.length = most * sizeof(uint16_t);
++    info.options = WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked;
++    auto buffer = device.newBuffer(info);
++    auto *out = buffer ? static_cast<uint16_t *>(info.memory.get()) : nullptr;
++    if (!out) return {};
++    static constexpr uint16_t corners[] = {0, 1, 2, 3, 2, 1};
++    for (uint32_t i = 0; i < most; ++i) out[i] = i / 6 * 6 + corners[i % 6];
++    return buffer;
++  }
++
++  static void draw(uint64_t vertices) {
++    static std::atomic<uint64_t> draws{0}, total{0};
++    const uint64_t sum = total.fetch_add(vertices, std::memory_order_relaxed) + vertices;
++    const uint64_t n = draws.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (!(n & (n - 1))) Logger::info(str::format("LABQUADS draws=", n, " vertices=", sum));
++  }
++  static void stage(bool repeats) {
++    static std::atomic<uint32_t> all{0}, good{0};
++    const uint32_t found = good += repeats, n = ++all;
++    if (!(n & (n - 1)) || n % 1024 == 0) Logger::info(str::format("LABQUADS pipelines=", n, " repeat=", found));
++  }
++};
++
+ // Blended sprites in many layers on a small part of the screen shade faster
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -965,2 +965,16 @@
+ 
++    if (pso_graphics_->repeats_corners && topology_ == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
++        VertexCountPerInstance >= 6 && VertexCountPerInstance <= QuadReuse::most && StartVertexLocation <= INT32_MAX) {
++      auto &cmd_quads = allocator_->EncodeRenderCommand<wmtcmd_render_draw_quads>();
++      cmd_quads.type = WMTRenderCommandDrawQuads;
++      cmd_quads.indices = device_->quad_indices;
++      cmd_quads.vertex_start = StartVertexLocation;
++      cmd_quads.vertex_count = VertexCountPerInstance;
++      cmd_quads.instance_count = InstanceCount;
++      cmd_quads.base_instance = StartInstanceLocation;
++      cmd_quads.turns = QuadReuse::mode() == QuadReuse::Turns;
++      QuadReuse::draw(uint64_t(VertexCountPerInstance) * InstanceCount);
++      return;
++    }
++
+     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -836,2 +836,3 @@
+     const bool track = lead_textures();
++    const bool quads = QuadReuse::mode() == QuadReuse::Turns, reuse = quads && QuadReuse::turn();
+     TextureWrites written;
+@@ -1097,2 +1098,3 @@
+           // Two references to the same list can have identical stream pointers.
++          if (quads) first->cmd_head.reserved[1] = reuse;
+           for (auto *stream = first;;) {
+@@ -1106,2 +1108,3 @@
+             stream = static_cast<RenderEncoderData *>(following);
++            if (quads) stream->cmd_head.reserved[1] = reuse;
+           }
+@@ -1290,2 +1293,3 @@
+     }
++    if (QuadReuse::mode() == QuadReuse::Turns) QuadReuse::presents.fetch_add(1, std::memory_order_relaxed);
+     ++presents_;
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -251,2 +251,4 @@
+       packed_words = PackedColor::NewPipeline(GetMTLDevice());
++    if (QuadReuse::mode())
++      quad_indices = QuadReuse::NewIndices(GetMTLDevice());
+ 
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -223,2 +223,3 @@
+   uint8_t dsv_writes = 0; // planes that a draw can change, as in dsv_planar_flags
++  bool repeats_corners = false; // see QuadReuse
+   uint32_t slot_mask = 0;
+@@ -316,2 +317,3 @@
+   WMT::Reference<WMT::ComputePipelineState> packed_words;
++  WMT::Reference<WMT::Buffer> quad_indices; // The same. Without it, no draw gets indices.
+   std::atomic<uint64_t> integer_casts{0}, discards{0};
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -688,3 +688,6 @@
+ 
+-      if (TrackVertexTextures()) {
++      const bool quads = QuadReuse::mode() && device_->quad_indices;
++      if (quads)
++        common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_QUAD_CORNERS);
++      if (quads || TrackVertexTextures()) {
+         inputs.type = SM50_SHADER_VERTEX_READS;
+@@ -813,4 +816,6 @@
+       }
+       rootsig.next = &data_ps;
++      // A pixel shader has no corners. Its stored form serves with and without this.
++      pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags & ~SM50_SHADER_FLAG_QUAD_CORNERS);
+ 
+ #if UINTPTR_MAX == UINT64_MAX
+@@ -894,4 +899,8 @@
+       info.fragment_function = ps_func.handle;
+ #endif
++      if (common.flags & SM50_SHADER_FLAG_QUAD_CORNERS) {
++        repeats_corners = inputs.quads && ref_vs.VertexInputs.OutputsOnly == SM50_OUTPUTS_ONLY;
++        QuadReuse::stage(repeats_corners);
++      }
+ 
+       pso = metal.newRenderPipelineState(info, err);
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -622,2 +622,6 @@
+ enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
++// How the draws of a pipeline named their vertices, beside its blend state: not at all, with the game's indices, or with ours for quads.
++enum { P_NUMBERED = 1 << 10, P_INDEXED = 1 << 11, P_QUADS = 1 << 12 };
++enum { P_QUADS_OFF = 4096, P_QUADS_ON = 8192 }; // Frame flags. Patch 82 uses the same two bits and takes the same turns, never both at once.
++static _Atomic(uint32_t) p_turns;                // the two flags since the last present
+ 
+@@ -692,3 +696,3 @@
+   uint32_t last_pso, last_copy, state;
+-  bool depth, counts;
++  bool depth, counts, turn;
+   obj_handle_t marked;
+@@ -997,2 +1001,3 @@
+     p_open->head.ticket = ticket;
++    p_open->head.flags |= atomic_exchange_explicit(&p_turns, 0, memory_order_relaxed);
+     p_open->head.request = now;
+@@ -1166,2 +1171,9 @@
+ }
++// Whether the draws behind this head use the indices for quads while they take turns.
++static bool quads_turn(const struct wmtcmd_base *head) {
++  return head && head->type == WMTRenderCommandNop && head->reserved[1] == 1;
++}
++static void p_kind(struct p_live *t, unsigned kind) {
++  if (t->pso) t->pso->state |= kind;
++}
+ static void p_draw(struct p_live *t, uint64_t vertices, uint64_t instances, unsigned indirect) {
+@@ -1195,6 +1207,12 @@
+       const struct p_tag *d = p_get(c->depth_stencil_state); t->depth = d && d->a; break; }
++    P_CASE(WMTRenderCommandNop, wmtcmd_render_nop) t->turn = c->reserved[1] == 1; break; }
+     P_CASE(WMTRenderCommandDraw, wmtcmd_render_draw)
++      p_kind(t, P_NUMBERED);
+       p_draw(t, c->vertex_count * c->instance_count, c->instance_count, 0); break; }
+     P_CASE(WMTRenderCommandDrawIndexed, wmtcmd_render_draw_indexed)
++      p_kind(t, P_INDEXED);
+       p_draw(t, c->index_count * c->instance_count, c->instance_count, 0); break; }
++    P_CASE(WMTRenderCommandDrawQuads, wmtcmd_render_draw_quads)
++      p_kind(t, !c->turns || t->turn ? P_QUADS : P_NUMBERED);
++      p_draw(t, (uint64_t)c->vertex_count * c->instance_count, c->instance_count, 0); break; }
+     P_CASE(WMTRenderCommandDXMTGeometryDraw, wmtcmd_render_dxmt_geometry_draw)
+@@ -3479,2 +3497,23 @@
+     }
++    case WMTRenderCommandDrawQuads: {
++      struct wmtcmd_render_draw_quads *body = (struct wmtcmd_render_draw_quads *)next;
++      const bool reuse = !body->turns || quads_turn(params->cmd_head.ptr);
++      if (body->turns) atomic_fetch_or_explicit(&p_turns, reuse ? P_QUADS_ON : P_QUADS_OFF, memory_order_relaxed);
++      if (reuse)
++        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
++                            indexCount:body->vertex_count
++                             indexType:MTLIndexTypeUInt16
++                           indexBuffer:(id<MTLBuffer>)body->indices
++                     indexBufferOffset:0
++                         instanceCount:body->instance_count
++                            baseVertex:body->vertex_start
++                          baseInstance:body->base_instance];
++      else
++        [encoder drawPrimitives:MTLPrimitiveTypeTriangle
++                    vertexStart:body->vertex_start
++                    vertexCount:body->vertex_count
++                  instanceCount:body->instance_count
++                   baseInstance:body->base_instance];
++      break;
++    }
+     case WMTRenderCommandDrawIndirect: {
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1531,3 +1531,3 @@
+   WMTRenderCommandMemoryBarrier,
+-  Unused0,
++  WMTRenderCommandDrawQuads,
+   Unused1,
+@@ -1708,2 +1708,18 @@
+ 
++// Triangles without indices whose corners 4 and 5 repeat corners 2 and 1 in
++// every six vertices. indices holds 0 1 2 3 2 1, 6 7 8 9 8 7 and so on, 16 bits
++// each. With turns, reserved[1] of the nop at the head of the commands says
++// whether to use them, 0 or 1. Without them this is an ordinary draw.
++struct wmtcmd_render_draw_quads {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t indices;
++  uint32_t vertex_start;
++  uint32_t vertex_count;
++  uint32_t instance_count;
++  uint32_t base_instance;
++  bool turns;
++};
++
+ struct wmtcmd_render_draw_indexed_indirect {

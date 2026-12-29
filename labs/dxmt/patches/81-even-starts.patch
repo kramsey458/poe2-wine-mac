@@ -1,0 +1,239 @@
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -318,6 +318,36 @@ struct EffectTiles {
+   }
+ };
+ 
++// At every 80th render pass of a queue, Metal holds all vertex work until the
++// pixels of the pass eight places back are done (tests/pass-beat.m, seen with
++// macOS 27 on an M5 Pro). If the vertices run further ahead near the end of a
++// frame, the next Present returns about 2 ms late, but only in the frames
++// where an 80th pass falls there. DXMT_LAB_EVEN_STARTS=1
++// keeps them at most eight passes ahead in that part of every frame. Then the
++// stop finds nothing to hold. abba turns this off, on, on, off, like the other
++// blocks of 240 presents. full waits once for all pixels instead. tail begins
++// at a fixed distance from the end that the last present suggests.
++struct EvenStarts {
++  enum Mode { Off, On, Turns, Full, Tail };
++  static constexpr unsigned Lead = 8, Ring = 2 * Lead;
++  static constexpr unsigned Distance = 50; // With the pass that presents. Fewer than 48 do nothing, 54 can reach the scene.
++  static Mode mode() {
++    static const Mode value = [] {
++      const auto v = env::getEnvVar("DXMT_LAB_EVEN_STARTS");
++      return v == "1" ? On : v == "abba" ? Turns : v == "full" ? Full : v == "tail" ? Tail : Off;
++    }();
++    return value;
++  }
++  static bool turn(uint64_t present) { return mode() != Turns || ((present / 240 + 1) & 2); }
++
++  // The depth target of a pass that drew into nothing else.
++  struct Depth {
++    uint32_t width = 0, height = 0;
++    WMTPixelFormat format{};
++    bool operator==(const Depth &) const = default;
++  };
++};
++
+ // The memory that the attachments of one pass can write.
+ struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+@@ -429,6 +459,23 @@ struct RenderEncoderData : EncoderData, TargetMemory {
+     cmd_prepass_head.next.set(nullptr);
+     cmd_prepass_tail = (wmtcmd_base *)&cmd_prepass_head;
+   }
++
++  unsigned colorCount() const {
++    unsigned count = 0;
++    for (const auto &color : colors) count += bool(color.attachment);
++    return count;
++  }
++  EvenStarts::Depth depthTarget() const {
++    if (!depth.attachment || !depth.attachment->allocation) return {};
++    return {render_target_width, render_target_height, depth.attachment->allocation->descriptor->pixelFormat()};
++  }
++  // Clears its only color and tests against the depth that the pass in front
++  // made. The game draws its half-size effects like this, on a small copy of
++  // the depth, shortly before the part of the frame that must stay even.
++  bool followsDepth(const EvenStarts::Depth &made) const {
++    return made.width && colorCount() == 1 && colors[0].attachment && colors[0].load_action == WMTLoadActionClear &&
++           depth.load_action == WMTLoadActionLoad && depthTarget() == made;
++  }
+ };
+ 
+ struct BlitEncoderData : EncoderData {
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -199,6 +199,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return steps_[0] && lead_textures() && (VertexWaits::mode() == VertexWaits::On || EffectTiles::turn(presents_));
+   }
+ 
++  // Even starts: one fence for each of the latest render passes of this
++  // present, and whether the pass that starts the rule has come by.
++  std::array<WMT::Reference<WMT::Fence>, EvenStarts::Ring> trail_;
++  uint32_t trailed_ = 0, last_trailed_ = 0;
++  bool holding_ = false;
++  EvenStarts::Depth made_depth_;
++
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+ 
+   // Submission lock only.
+@@ -244,6 +251,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     unsigned empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+     unsigned larger_tiles = 0;
+     unsigned kept_clears = 0, narrow_inputs = 0;
++    unsigned held = 0;
+     bool failed = false;
+   };
+   static constexpr unsigned sample_limit = 4096;
+@@ -684,8 +692,9 @@ public:
+     if (timing_ && !frames_) {
+       unsigned n = 0;
+       unsigned parallel = 0, joined = 0, distributed = 0, effects = 0, empty_inputs = 0, buffer_inputs = 0, texture_inputs = 0;
+-      unsigned kept_clears = 0, narrow_inputs = 0;
++      unsigned kept_clears = 0, narrow_inputs = 0, held = 0;
+       for (const auto &s : samples_) {
++        held += s.held;
+         kept_clears += s.kept_clears;
+         narrow_inputs += s.narrow_inputs;
+         texture_inputs += s.texture_inputs;
+@@ -714,6 +723,8 @@ public:
+         Logger::info(str::format("LABTEXTURES ", texture_inputs));
+       if (VertexWaits::mode())
+         Logger::info(str::format("LABNARROW ", kept_clears, " ", narrow_inputs));
++      if (EvenStarts::mode())
++        Logger::info(str::format("LABEVEN ", held));
+       if (buffer_fence_)
+         Logger::info(str::format("LABLEAD ", empty_inputs, " ", buffer_inputs));
+       unsigned larger = 0;
+@@ -754,6 +765,8 @@ public:
+       buffer_fence_ = metal_device.newFence();
+     if (buffer_fence_ && VertexWaits::mode() && TileEdges::trackHeapBuffers())
+       for (auto &fence : steps_) fence = metal_device.newFence();
++    if (buffer_fence_ && EvenStarts::mode())
++      for (auto &fence : trail_) fence = metal_device.newFence();
+ 
+     WMT::Reference<WMT::Error> err;
+     auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
+@@ -848,6 +861,14 @@ public:
+       }
+       fence_ = steps_[++step_ % kSteps];
+     };
++    // Every render pass of the present updates its own fence, so that a
++    // later vertex stage can wait for the pass eight places in front of it.
++    const bool even = trail_[0] && EvenStarts::turn(presents_);
++    auto trail = [&](auto &encoder, EvenStarts::Depth made) {
++      if (!even) return;
++      encoder.updateFence(trail_[trailed_++ % EvenStarts::Ring], WMTRenderStageFragment);
++      made_depth_ = made;
++    };
+     // Adjacent lists in this submission share a command buffer. Never
+     // carry the proof across submissions, empty lists or query batches.
+     bool seeded = false, frozen = false;
+@@ -931,6 +952,7 @@ public:
+               seeded = true;
+               if (timing_) scope.inflight.stats.kept_clears += keep;
+             }
++            trail(encoder, {});
+             encoder.updateFence(fence_, WMTRenderStageFragment);
+             encoder.endEncoding();
+           }
+@@ -1039,6 +1061,7 @@ public:
+           };
+           bool buffers = data->vertex_buffers;
+           bool early = simple && frozen && check(data);
++          bool drawn = data->has_draws, forced = false;
+           // A blocked incoming edge forbids advancing this vertex stage.
+           // It need not hold a *later* stage behind a read-only draw if
+           // the prior producer was sealed in this same command buffer.
+@@ -1058,6 +1081,7 @@ public:
+             buffers &= candidate->vertex_buffers;
+             empty &= candidate->vertex_empty;
+             early = early && check(candidate);
++            drawn |= candidate->has_draws;
+             keep = keep && producer(candidate);
+             if (across) ++i;
+             current = data = candidate;
+@@ -1068,7 +1092,25 @@ public:
+               s.repeated += data->repeated_bindings;
+             }
+           }
++          if (EvenStarts::mode() == EvenStarts::Tail) {
++            // The present adds one pass of its own, and trailed_ is the place of this one.
++            holding_ = last_trailed_ >= EvenStarts::Distance + EvenStarts::Lead &&
++                       trailed_ + EvenStarts::Distance > last_trailed_;
++          } else if (even && drawn && first->followsDepth(made_depth_)) {
++            holding_ = true;
++            if (EvenStarts::mode() == EvenStarts::Full) {
++              empty = early = false;
++              forced = true;
++              if (timing_) ++scope.inflight.stats.held;
++            }
++          }
+           if (empty || early) {
++            if (holding_ && even && EvenStarts::mode() != EvenStarts::Full && trailed_ >= EvenStarts::Lead) {
++              // No other wait names just these two stages. The recorder knows it by them.
++              encoder.waitForFence(trail_[(trailed_ - EvenStarts::Lead) % EvenStarts::Ring],
++                                   WMTRenderStageVertex | WMTRenderStageObject);
++              if (timing_) ++scope.inflight.stats.held;
++            }
+             if (!empty) encoder.waitForFence(need ? steps_[need % kSteps] : buffer_fence_, WMTRenderStageVertex);
+             encoder.waitForFence(fence_, WMTRenderStageFragment);
+             if (timing_) {
+@@ -1082,7 +1124,7 @@ public:
+           }
+           if (explain && first->has_draws && !first->vertex_buffers) {
+             const auto r = first->vertex_access.explain(last_writes_);
+-            const char *why = empty || early ? "none" : visibility_buffer || data->use_visibility_result ? "query" :
++            const char *why = empty || early ? "none" : forced ? "even" : visibility_buffer || data->use_visibility_result ? "query" :
+                               first->leading.blocked ? "edge" : !simple ? "shader" : !frozen ? "order" :
+                               !first->vertex_access.complete ? "inputs" : "unknown";
+             Logger::info(str::format("LABWAIT n=", presents_ + 1, " size=", first->render_target_width, "x",
+@@ -1111,6 +1153,7 @@ public:
+           if (!narrow && keep && !frozen) std::swap(fence_, buffer_fence_);
+           frozen = keep;
+           seeded = true;
++          trail(encoder, drawn && !first->colorCount() ? first->depthTarget() : EvenStarts::Depth{});
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+           encoder.endEncoding();
+           break;
+@@ -1154,6 +1197,7 @@ public:
+           auto encoder = cmdbuf.renderCommandEncoder(info);
+           encoder.waitForFence(fence_, WMTRenderStageFragment);
+           encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
++          trail(encoder, {});
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+           encoder.endEncoding();
+ 
+@@ -1289,6 +1333,10 @@ public:
+       scope.inflight.stats.texture_lead = lead_textures();
+     }
+     ++presents_;
++    last_trailed_ = trailed_;
++    trailed_ = 0;
++    holding_ = false;
++    made_depth_ = {};
+     if (PackedColor::counted() && ++color_cost_.frames == 60) ReportColor();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -618,7 +618,8 @@ enum { P_RENDER, P_COMPUTE, P_BLIT };
+ enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
+        P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048 };
+ enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16,
+-       P_ROW_EARLY = 32 }; // The vertex stage has its own fence and can run beside earlier passes.
++       P_ROW_EARLY = 32, // The vertex stage has its own fence and can run beside earlier passes.
++       P_ROW_HELD = 64 }; // Its vertices also wait for the pixels of the pass eight places in front (even starts).
+ enum { P_COPY_WHOLE = 1, P_COPY_SOURCE = 2, P_COPY_TARGET = 4, P_COPY_SOURCE_PLACED = 8, P_COPY_TARGET_PLACED = 16 };
+ 
+ // On-disk layout, little endian, no implicit padding. passes.py reads it.
+@@ -1188,7 +1189,8 @@ static void p_walk_render(obj_handle_t encoder, const struct wmtcmd_base *next)
+     default: break;
+     P_CASE(WMTRenderCommandSetPSO, wmtcmd_render_setpso) p_use(t, c->pso); break; }
+     P_CASE(WMTRenderCommandWaitForFence, wmtcmd_render_fence_op)
+-      if (c->stages == WMTRenderStageVertex) t->row->flags |= P_ROW_EARLY; break; }
++      if (c->stages == WMTRenderStageVertex) t->row->flags |= P_ROW_EARLY;
++      if (c->stages == (WMTRenderStageVertex | WMTRenderStageObject)) t->row->flags |= P_ROW_HELD; break; }
+     P_CASE(WMTRenderCommandSetDSSO, wmtcmd_render_setdsso)
+       const struct p_tag *d = p_get(c->dsso); t->depth = d && d->a; break; }
+     P_CASE(WMTRenderCommandSetDepthStencilState, wmtcmd_render_setdepthstencilstate)

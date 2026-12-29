@@ -1,0 +1,529 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -284,6 +284,10 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_DEPTH_LESS = 1 << 11,
+   // Both stages of a pipeline must agree on this one.
+   SM50_SHADER_FLAG_NARROW_VARYINGS = 1 << 12,
++  // Makes a second version of a pixel shader, which counts its pixels. Fails where a counter would change
++  // which pixels enter. With the second flag, the caller promises that depth and stencil stay as they are.
++  SM50_SHADER_FLAG_COUNT_PIXELS = 1 << 13,
++  SM50_SHADER_FLAG_COUNT_EARLY = 1 << 14,
+   // Vertex stages only. The code stays the same, and VERTEX_READS says what was found.
+   SM50_SHADER_FLAG_QUAD_CORNERS = 1 << 15,
+ };
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -28,6 +28,7 @@
+ #include "transforms/depth_first.hpp"
+ #include "transforms/narrow_varyings.hpp"
+ #include "transforms/quad_corners.hpp"
++#include "transforms/count_pixels.hpp"
+ 
+ #include "ftl.hpp"
+ 
+@@ -1380,6 +1381,10 @@ AIRCONV_API int SM50Compile(
+       (asked->flags & SM50_SHADER_FLAG_QUAD_CORNERS) &&
+       args_get_data<SM50_SHADER_VERTEX_READS, SM50_SHADER_VERTEX_READS_DATA>(pArgs, &found))
+     found->quads = llvm::air::repeatsCorners(*pModule);
++  llvm::SmallVector<llvm::Instruction *, 4> discards; // before other passes add theirs
++  if (pixel && (common->flags & SM50_SHADER_FLAG_COUNT_PIXELS))
++    if (auto *entry = pModule->getFunction(FunctionName))
++      discards = llvm::air::FindDiscards(*entry);
+   if (pixel && (common->flags & SM50_SHADER_FLAG_ZERO_ALPHA))
+     if (auto *entry = pModule->getFunction(FunctionName))
+       discardZeroAlpha(*entry);
+@@ -1393,14 +1398,25 @@ AIRCONV_API int SM50Compile(
+       discardEarlier(*entry);
+   // In front of everything else that a shader does, so after all passes that change it.
+   if (pixel && (common->flags & SM50_SHADER_FLAG_DEPTH_FIRST)) {
++    auto *entry = common->flags & SM50_SHADER_FLAG_COUNT_PIXELS ? pModule->getFunction(FunctionName) : nullptr;
++    const auto before = entry ? llvm::air::FindDiscards(*entry) : decltype(discards)();
+     const char *why = llvm::air::DepthFirst(*pModule, SM50_BINDING_INDEX_DEPTH_BEFORE, common->flags & SM50_SHADER_FLAG_DEPTH_LESS);
+     if (std::getenv("DXMT_LAB_GROUP_LOG"))
+       std::fprintf(stderr, "LABFIRST %s\n", why ? why : "yes");
++    if (entry) // Counted as a comparison with the scene, which it is.
++      for (auto *found : llvm::air::FindDiscards(*entry))
++        if (!llvm::is_contained(before, found))
++          discards.push_back(found);
+   }
+   SM50_SHADER_COMMON_DATA *options = nullptr;
+   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &options) &&
+       (options->flags & SM50_SHADER_FLAG_NARROW_VARYINGS))
+     llvm::air::NarrowVaryings(*pModule);
++  if (options && (options->flags & SM50_SHADER_FLAG_COUNT_PIXELS) &&
++      !(pixel && llvm::air::CountPixels(*pModule, discards, options->flags & SM50_SHADER_FLAG_COUNT_EARLY))) {
++    errorOut << "The pixels of this shader cannot be counted\0";
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
+   if (verifyModule(*pModule, &errorOut)) {
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -46,12 +46,8 @@ ShaderCachePtr MakeShaderCache() {
+ }
+ #endif
+ 
+-// True if a pixel whose alphas are all zero has no effect, so that a shader
+-// may discard it. The source of every target must be multiplied by its own
+-// alpha, the target must stay whole, and depth and stencil must not change.
+ static bool
+-labZeroAlpha(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
+-  const auto &ds = desc.DepthStencilState;
++labKeepsDepth(const D3D12_DEPTH_STENCIL_DESC &ds) {
+   if (ds.DepthEnable && ds.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO)
+     return false;
+   if (ds.StencilEnable && ds.StencilWriteMask)
+@@ -59,7 +55,29 @@ labZeroAlpha(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
+       if (face->StencilFailOp != D3D12_STENCIL_OP_KEEP || face->StencilDepthFailOp != D3D12_STENCIL_OP_KEEP ||
+           face->StencilPassOp != D3D12_STENCIL_OP_KEEP)
+         return false;
+-  if (desc.SampleDesc.Count != 1 || desc.BlendState.AlphaToCoverageEnable)
++  return true;
++}
++
++// The pixel shaders that also get a version which counts what becomes of their
++// pixels. The pass recorder uses it in a few frames. "1" stands for the shaders
++// whose pixels cost the most in recorded fights. Or name them: 29e999e1,5b16b57f
++static bool
++labCountsPixels(const D3D12_SHADER_BYTECODE &code) {
++  static const std::string list = [] {
++    auto names = env::getEnvVar("DXMT_LAB_DEPTH_COUNT");
++    if (names == "0" || env::getEnvVar("DXMT_LAB_PASSES").empty() || env::getEnvVar("DXMT_LAB_PASSES_PIXELS") != "1")
++      names.clear();
++    return names == "1" ? "012b66fc,96449b10,29e999e1,5b16b57f,149aec46,198c0b0e,ac626044,df5a1b28" : names;
++  }();
++  return !list.empty() && list.find(Sha1HashState::compute(code.pShaderBytecode, code.BytecodeLength).string().substr(0, 8)) != list.npos;
++}
++
++// True if a pixel whose alphas are all zero has no effect, so that a shader
++// may discard it. The source of every target must be multiplied by its own
++// alpha, the target must stay whole, and depth and stencil must not change.
++static bool
++labZeroAlpha(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) {
++  if (!labKeepsDepth(desc.DepthStencilState) || desc.SampleDesc.Count != 1 || desc.BlendState.AlphaToCoverageEnable)
+     return false;
+   auto whole = [](D3D12_BLEND f) { return f == D3D12_BLEND_ONE || f == D3D12_BLEND_INV_SRC_ALPHA; };
+   bool any = false;
+@@ -449,12 +467,86 @@ protected:
+     if (made) {
+       versions_->second = std::move(other->pso);
+       versions_->second_front = std::move(other->front);
++      std::move(other->counting_.begin(), other->counting_.end(), std::back_inserter(counting_));
+     } else {
+       versions_.reset();
+     }
+     ShaderAbba::count(made, hr == S_FALSE, duration_cast<microseconds>(steady_clock::now() - start).count());
+   }
+ 
++  // The versions that count pixels. They live as long as the pipelines, which the recorder knows them by.
++  std::vector<WMT::Reference<WMT::RenderPipelineState>> counting_;
++  struct Counting {
++    WMT::Reference<WMT::Function> shader;
++    bool wanted = false, early = false;
++    std::chrono::nanoseconds time{};
++  };
++
++  template <typename RenderPipelineInfo>
++  void
++  AddCounting(const Counting &version, RenderPipelineInfo info, const WMT::RenderPipelineState &pipeline) {
++    static std::atomic<uint32_t> all{0}, first{0}, refused{0};
++    static std::atomic<uint64_t> total{0};
++    if (!version.wanted || !pipeline)
++      return;
++    const auto start = std::chrono::steady_clock::now();
++    WMT::Reference<WMT::RenderPipelineState> made;
++    if (version.shader) {
++      info.fragment_function = version.shader.handle;
++      info.counts_for = pipeline.handle;
++      info.counts_early = version.early;
++      WMT::Reference<WMT::Error> error;
++      made = device_->GetMTLDevice().newRenderPipelineState(info, error);
++    }
++    const uint32_t bad = refused += !made, tested = first += made && version.early, n = ++all;
++    const uint64_t ns = total += (version.time + (std::chrono::steady_clock::now() - start)).count();
++    if (!made || !(n & (n - 1)))
++      Logger::info(str::format("LABFATES pipelines=", n, " early=", tested, " refused=", bad, " ms=", ns / 1000000));
++    if (made)
++      counting_.push_back(std::move(made));
++  }
++
++  Counting
++  CountingVersion(const D3D12_SHADER_BYTECODE &code, SM50_SHADER_ROOT_SIGNATURE_DATA &args, SM50_SHADER_COMMON_DATA &common, bool keeps_depth) {
++    const auto start = std::chrono::steady_clock::now();
++    Counting version;
++    version.wanted = true;
++    version.shader = CountingShader(code, args, common, keeps_depth, version.early);
++    version.time = std::chrono::steady_clock::now() - start;
++    return version;
++  }
++
++  WMT::Reference<WMT::Function>
++  CountingShader(const D3D12_SHADER_BYTECODE &code, SM50_SHADER_ROOT_SIGNATURE_DATA &args, SM50_SHADER_COMMON_DATA &common,
++                 bool keeps_depth, bool &early) {
++    // A shader that writes its own depth is tested late anyway. Any other one has to ask for the early test,
++    // and that changes nothing only if depth and stencil stay as they are.
++    microsoft::CSignatureParser parser;
++    const microsoft::D3D11_SIGNATURE_PARAMETER *outputs = nullptr;
++    if (FAILED(DXBCGetOutputSignature(code.pShaderBytecode, &parser)))
++      return {};
++    const auto count = parser.GetParameters(&outputs);
++    early = std::none_of(outputs, outputs + count, [](auto &o) { return strcasecmp(o.SemanticName, "SV_Depth") == 0; });
++    SM50Shader shader;
++    MTL_SHADER_REFLECTION unused{};
++    if ((early && !keeps_depth) || FAILED(InitializeShader(code, &shader, &unused, nullptr)))
++      return {};
++    const auto name = "ps_main" + Sha1HashState::compute(code.pShaderBytecode, code.BytecodeLength).string().substr(0, 8);
++    const auto flags = common.flags;
++    common.flags = SM50_SHADER_FLAG(flags | SM50_SHADER_FLAG_COUNT_PIXELS | (early ? SM50_SHADER_FLAG_COUNT_EARLY : 0));
++    SM50ShaderBitcode bitcode;
++    SM50Error error;
++    const int failed = SM50Compile(shader, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&args), name.c_str(), &bitcode, &error);
++    common.flags = flags;
++    if (failed || !bitcode)
++      return {};
++    SM50_COMPILED_BITCODE out{};
++    SM50GetCompiledBitcode(bitcode, &out);
++    WMT::Reference<WMT::Error> refused;
++    auto library = device_->GetMTLDevice().newLibrary(WMT::MakeDispatchData(out.Data, out.Size), refused);
++    return library ? library.newFunction(name.c_str()) : WMT::Reference<WMT::Function>();
++  }
++
+ public:
+   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
+@@ -767,6 +859,10 @@ public:
+     SM50_SHADER_VERTEX_READS_DATA inputs{};
+     bool need_vertex = false;
+     bool vs_dxil = false, ps_dxil = false;
++    const bool counts = pDesc->PS.pShaderBytecode && labCountsPixels(pDesc->PS);
++    Counting ps_counting;
++    Counting front_counting;
++    counting_.clear();
+     if (pDesc->VS.pShaderBytecode) {
+ #if UINTPTR_MAX == UINT64_MAX
+       bool vs_reflected = vs_cache.reflect(pDesc->VS, true, ref_vs);
+@@ -940,6 +1036,9 @@ public:
+       // A pixel shader has no corners. Its stored form serves with and without this.
+       pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags & ~SM50_SHADER_FLAG_QUAD_CORNERS);
+ 
++      if (counts)
++        ps_counting = CountingVersion(pDesc->PS, rootsig, pixel_common, labKeepsDepth(pDesc->DepthStencilState));
++
+ #if UINTPTR_MAX == UINT64_MAX
+       ps_hit = ps_cache.find(rootsig, pixel_common, nullptr, nullptr, &data_ps, ref_ps);
+       if (!ps_hit)
+@@ -1031,6 +1130,8 @@ public:
+         }
+         if (!front_handle)
+           CountFront(false);
++        else if (counts)
++          front_counting = CountingVersion(pDesc->PS, rootsig, pixel_common, labKeepsDepth(pDesc->DepthStencilState));
+       }
+ #endif
+     }
+@@ -1068,12 +1169,14 @@ public:
+         ERR("Failed to create PSO: ", err.description().getUTF8String());
+         return E_FAIL;
+       }
++      AddCounting(ps_counting, info, pso);
+ #if UINTPTR_MAX == UINT64_MAX
+       if (front_handle) {
+         info.fragment_function = front_handle;
+         WMT::Reference<WMT::Error> refused;
+         front = metal.newRenderPipelineState(info, refused);
+         CountFront(bool(front));
++        AddCounting(front_counting, info, front);
+       }
+ #endif
+     }
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1161,6 +1161,8 @@ InitializeRenderPipelineInfo(WMTRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.counts_early = false;
++  info.counts_for = NULL_OBJECT_HANDLE;
+ }
+ 
+ inline void
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -617,7 +617,8 @@ enum { P_FRAMES = 64, P_STORES = 16, P_ROWS = 1024, P_PSOS = 4096, P_BUFFERS = 1
+ enum { P_RENDER, P_COMPUTE, P_BLIT };
+ enum { P_KEPT = 1, P_SLOW = 2, P_PAUSED = 4, P_NO_STORE = 8, P_OVERFLOW = 16, P_LIMIT = 32, P_NO_DISPLAY = 64,
+        P_DROPPED = 128, P_UNFINISHED = 256, P_GPU_ERROR = 512, P_NO_BUFFER = 1024, P_COUNTED = 2048,
+-       P_FIRST = 4096, P_SECOND = 8192 }; // Pipelines in two versions: which of them this frame used.
++       P_FIRST = 4096, P_SECOND = 8192,  // Pipelines in two versions: which of them this frame used.
++       P_TESTED = 1 << 14 };
+ enum { P_ROW_VISIBILITY = 1, P_ROW_SMALL_TILES = 2, P_ROW_CONCURRENT = 4, P_ROW_RESOLVE = 8, P_ROW_DEPTH_PLACED = 16,
+        P_ROW_EARLY = 32, // The vertex stage has its own fence and can run beside earlier passes.
+        P_ROW_HELD = 64 }; // Its vertices also wait for the pixels of the pass eight places in front (even starts).
+@@ -661,9 +662,18 @@ struct p_copy { uint16_t row, width, height, source, target; uint8_t flags, leve
+ // pipeline puts on screen: past the depth and stencil test, not discarded.
+ // A frame with P_COUNTED ends with one 64-bit count for each p_pso. Passes in
+ // which the game counts samples itself keep its counters and stay at zero.
+-struct p_mark { uint32_t row, shader, pipeline; };
++struct p_mark { uint32_t row, shader, pipeline, tested; };
++// DXMT_LAB_DEPTH_COUNT also tells what became of the pixels of a few shaders, in
++// one frame of 101. A pipeline of such a shader has a second version that counts:
++// pixels that entered, and those dropped by the test against the scene, by a test
++// of alpha, or by another test. A frame with P_COUNTED and P_TESTED ends with one
++// p_fate for each p_pso. Entered - scene - alpha - other - landed is what the
++// depth test dropped after the shader. Its GPU times include the counting.
++enum { P_FATES = 4, P_FATE_SLOT = 30, P_FATE_EVERY = 101 }; // count_pixels.hpp knows the first two
++enum { P_FATE_COUNTED = 1, P_FATE_EARLY = 2 };              // early: the depth test ran first, so landed includes the dropped pixels
++struct p_fate { uint32_t entered, scene, alpha, other, landed, flags; };
+ _Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && sizeof(struct p_buffer) == 40 &&
+-               sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24, "Capture layout");
++               sizeof(struct p_row) == 112 && sizeof(struct p_pso) == 24 && sizeof(struct p_copy) == 24 && sizeof(struct p_fate) == 24, "Capture layout");
+ 
+ // The counts live here, not in the frame. A pass can stay open on another
+ // thread until its frame is given up and the slot serves a new one. It keeps
+@@ -671,6 +681,8 @@ _Static_assert(sizeof(struct p_file) == 72 && sizeof(struct p_head) == 176 && si
+ struct p_store {
+   id<MTLCounterSampleBuffer> samples;
+   id<MTLBuffer> covered; // one count for each mark, or nil
++  id<MTLBuffer> fates;   // P_FATES counts for each mark, or nil
++  bool testing;          // this frame uses the versions that count
+   _Atomic(uint32_t) row_count, pso_count, copy_count, mark_count;
+   // One more than the previous entry of the same pass, or 0. A pass is encoded
+   // by one thread, so that thread alone reads and writes its entries.
+@@ -697,14 +709,14 @@ struct p_live {
+   struct p_pso *pso;
+   uint32_t last_pso, last_copy, state;
+   bool depth, counts, turn;
+-  obj_handle_t marked;
++  obj_handle_t marked, used;
+ };
+ // Handle to numbers. Written at creation. A reused address is overwritten.
+ struct p_tag { _Atomic(uint64_t) key, a, b; };
+ 
+ static struct { uint32_t every, slow_us, limit_mb, block; } p_rule = {7, 20000, 1024, 0};
+ static const char *p_path;
+-static bool p_ready, p_pixels;
++static bool p_ready, p_pixels, p_fated;
+ static os_unfair_lock p_lock = OS_UNFAIR_LOCK_INIT, p_tag_lock = OS_UNFAIR_LOCK_INIT;
+ static struct p_frame *p_frames, *p_open;
+ static struct p_store *p_free[P_STORES];
+@@ -739,6 +751,8 @@ static bool p_on(void) {
+     p_path = path;
+     const char *pixels = getenv("DXMT_LAB_PASSES_PIXELS");
+     p_pixels = pixels && !strcmp(pixels, "1");
++    const char *fates = getenv("DXMT_LAB_DEPTH_COUNT");
++    p_fated = p_pixels && fates && *fates && strcmp(fates, "0");
+     enabled = true;
+   });
+   return enabled;
+@@ -842,6 +856,11 @@ static void p_pipeline(obj_handle_t pso, const struct WMTColorAttachmentBlendInf
+   const uint32_t tail[3] = {samples, depth, state};
+   h = p_hash(h, tail, sizeof(tail));
+   p_set(pso, (uint64_t)state << 32 | (uint32_t)(f ? f->a : 0), (uint32_t)h);
++  if (p_fated && p_get(pso | 1)) p_set(pso | 1, 0, 0); // left by an earlier pipeline at this address
++}
++// The version of a pipeline that counts. No handle is odd, so this entry has a key of its own.
++static void p_twin(obj_handle_t pso, obj_handle_t twin, bool early) {
++  if (p_fated && twin) p_set(pso | 1, twin, P_FATE_COUNTED | (early ? P_FATE_EARLY : 0));
+ }
+ 
+ static void p_setup(id<MTLDevice> device) {
+@@ -866,6 +885,9 @@ static void p_setup(id<MTLDevice> device) {
+         free(s);
+         break;
+       }
++      if (p_fated) // Without it, the frames of this store count nothing.
++        s->fates = [device newBufferWithLength:P_MARKS * P_FATES * sizeof(uint32_t)
++                                       options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+       p_free[p_free_count++] = s;
+     }
+     [d release];
+@@ -905,6 +927,7 @@ static void p_open_locked(void) {
+     atomic_store_explicit(&f->store->pso_count, 0, memory_order_relaxed);
+     atomic_store_explicit(&f->store->copy_count, 0, memory_order_relaxed);
+     atomic_store_explicit(&f->store->mark_count, 0, memory_order_relaxed);
++    if ((f->store->testing = f->store->fates && p_next % P_FATE_EVERY == 0)) f->head.flags |= P_TESTED;
+   }
+   ++p_next;
+   p_open = f;
+@@ -1160,18 +1183,31 @@ static void p_use(struct p_live *t, obj_handle_t handle) {
+ static struct p_live *p_counting(obj_handle_t encoder) {
+   return p_on() && p_now.row && p_now.counts && p_now.encoder == encoder ? &p_now : NULL;
+ }
+-static void p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t pipeline) {
+-  if (pipeline == t->marked) return;
+-  t->marked = pipeline;
++// Returns the pipeline to use: this one, or its version that counts.
++static obj_handle_t p_mark(struct p_live *t, id<MTLRenderCommandEncoder> encoder, obj_handle_t pipeline, bool test) {
++  if (pipeline == t->marked) return t->used;
++  t->marked = t->used = pipeline;
+   struct p_store *s = t->store;
+   const uint32_t i = atomic_fetch_add_explicit(&s->mark_count, 1, memory_order_relaxed);
+   if (i >= P_MARKS) {
+     [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+-    return;
++    return pipeline;
+   }
+-  const struct p_tag *tag = p_get(pipeline);
+-  s->marks[i] = (struct p_mark){t->row - s->rows, tag ? (uint32_t)tag->a : 0, tag ? (uint32_t)tag->b : 0};
++  const struct p_tag *tag = p_get(pipeline), *twin = test && s->testing ? p_get(pipeline | 1) : NULL;
++  s->marks[i] = (struct p_mark){t->row - s->rows, tag ? (uint32_t)tag->a : 0, tag ? (uint32_t)tag->b : 0, 0};
+   [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * sizeof(uint64_t)];
++  if (twin && twin->a) {
++    s->marks[i].tested = twin->b;
++    t->used = twin->a;
++    [encoder setFragmentBuffer:s->fates offset:i * P_FATES * sizeof(uint32_t) atIndex:P_FATE_SLOT];
++  }
++  return t->used;
++}
++// Prepared commands may bring buffers of their own, so they run without the counter.
++static void p_change(struct p_live *t, id<MTLRenderCommandEncoder> encoder, bool test) {
++  const obj_handle_t pipeline = t->marked;
++  t->marked = 0;
++  [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)p_mark(t, encoder, pipeline, test)];
+ }
+ // Whether the draws behind this head use the indices for quads while they take turns.
+ static bool quads_turn(const struct wmtcmd_base *head) {
+@@ -1372,7 +1408,7 @@ static bool p_append(const struct iovec *v, int count) {
+     }
+     p_written = sizeof(file);
+     fprintf(stderr, "\nLABPASSES on every=%u slowUs=%u limitMB=%u block=%u stores=%u%s\n",
+-            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count, p_pixels ? " pixels=1" : "");
++            p_rule.every, p_rule.slow_us, p_rule.limit_mb, p_rule.block, p_store_count, p_fated ? " pixels=1 depth-count=1" : p_pixels ? " pixels=1" : "");
+   }
+   size_t size = 0;
+   for (int i = 0; i < count; ++i) size += v[i].iov_len;
+@@ -1385,12 +1421,14 @@ static bool p_append(const struct iovec *v, int count) {
+   return true;
+ }
+ // Samples for each entry of s->psos. False if any counter is missing.
+-static bool p_cover(struct p_store *s, unsigned rows, unsigned psos, uint64_t *out) {
++static bool p_cover(struct p_store *s, unsigned rows, unsigned psos, uint64_t *out, struct p_fate *fates) {
+   static uint16_t first[P_ROWS], next[P_PSOS];
+   const uint32_t marks = atomic_load_explicit(&s->mark_count, memory_order_acquire);
+   const uint64_t *seen = s->covered.contents;
++  const uint32_t (*fate)[P_FATES] = s->fates.contents;
+   if (marks > P_MARKS) return false;
+   memset(first, 0, rows * sizeof(*first));
++  if (s->testing) memset(fates, 0, psos * sizeof(*fates));
+   for (unsigned i = 0; i < psos; ++i) {
+     out[i] = 0;
+     if (s->psos[i].row >= rows) continue;
+@@ -1403,11 +1441,20 @@ static bool p_cover(struct p_store *s, unsigned rows, unsigned psos, uint64_t *o
+     while (n && (s->psos[n - 1].pipeline != m->pipeline || s->psos[n - 1].shader != m->shader)) n = next[n - 1];
+     if (!n) return false;
+     out[n - 1] += seen[i];
++    if (!m->tested) continue;
++    struct p_fate *o = &fates[n - 1];
++    o->entered += fate[i][0];
++    o->scene += fate[i][1];
++    o->alpha += fate[i][2];
++    o->other += fate[i][3];
++    o->landed += (uint32_t)seen[i];
++    o->flags |= m->tested;
+   }
+   return true;
+ }
+ static bool p_write(struct p_frame *f, uint64_t lost) {
+   static uint64_t covered[P_PSOS];
++  static struct p_fate fates[P_PSOS];
+   static struct WMTTimeRange main_[P_BUFFERS], rest[P_BUFFERS];
+   struct p_head *h = &f->head;
+   struct p_store *s = f->store;
+@@ -1445,7 +1492,7 @@ static bool p_write(struct p_frame *f, uint64_t lost) {
+   p_prior_request = h->request;
+   if (h->shown) p_prior_shown = h->shown;
+   const uint64_t limit = (uint64_t)p_rule.limit_mb << 20;
+-  bool keep = rows && (h->flags & P_SLOW || h->ticket % p_rule.every == 0);
++  bool keep = rows && (h->flags & (P_SLOW | P_TESTED) || h->ticket % p_rule.every == 0);
+   if (keep && p_written >= limit) {
+     keep = false;
+     h->flags |= P_LIMIT;
+@@ -1475,17 +1522,18 @@ static bool p_write(struct p_frame *f, uint64_t lost) {
+     h->rows = rows;
+     h->psos = psos - h->missed_psos;
+     h->copies = copies - h->missed_copies;
+-    if (s->covered && !(h->flags & (P_UNFINISHED | P_OVERFLOW)) && p_cover(s, rows, h->psos, covered)) h->flags |= P_COUNTED;
++    if (s->covered && !(h->flags & (P_UNFINISHED | P_OVERFLOW)) && p_cover(s, rows, h->psos, covered, fates)) h->flags |= P_COUNTED;
+   }
+   h->magic = 0x46534150; // PASF
+   h->lost = lost;
+-  const struct iovec v[6] = {{h, sizeof(*h)}, {f->buffers, h->buffers * sizeof(struct p_buffer)},
++  const struct iovec v[7] = {{h, sizeof(*h)}, {f->buffers, h->buffers * sizeof(struct p_buffer)},
+                              {keep ? s->rows : NULL, h->rows * sizeof(struct p_row)},
+                              {keep ? s->psos : NULL, h->psos * sizeof(struct p_pso)},
+                              {keep ? s->copies : NULL, h->copies * sizeof(struct p_copy)},
+-                             {covered, h->flags & P_COUNTED ? h->psos * sizeof(*covered) : 0}};
+-  h->bytes = (uint32_t)(v[0].iov_len + v[1].iov_len + v[2].iov_len + v[3].iov_len + v[4].iov_len + v[5].iov_len);
+-  return p_append(v, h->flags & P_COUNTED ? 6 : keep ? 5 : 1);
++                             {covered, h->flags & P_COUNTED ? h->psos * sizeof(*covered) : 0},
++                             {fates, h->flags & P_COUNTED && h->flags & P_TESTED ? h->psos * sizeof(*fates) : 0}};
++  h->bytes = (uint32_t)(v[0].iov_len + v[1].iov_len + v[2].iov_len + v[3].iov_len + v[4].iov_len + v[5].iov_len + v[6].iov_len);
++  return p_append(v, h->flags & P_COUNTED ? 7 : keep ? 5 : 1);
+ }
+ static void p_drain(void *unused) {
+   (void)unused;
+@@ -1512,6 +1560,7 @@ static void p_drain(void *unused) {
+     if (f->store && f->store->covered && !stuck) { // The GPU skips a counter without draws. Leave none behind.
+       const uint32_t n = atomic_load_explicit(&f->store->mark_count, memory_order_relaxed);
+       memset(f->store->covered.contents, 0, (n < P_MARKS ? n : P_MARKS) * sizeof(uint64_t));
++      if (f->store->testing) memset(f->store->fates.contents, 0, (n < P_MARKS ? n : P_MARKS) * P_FATES * sizeof(uint32_t));
+     }
+     os_unfair_lock_lock(&p_lock);
+     p_lost += !written;
+@@ -2878,9 +2927,11 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+                                                                                               options:options
+                                                                                            reflection:nil
+                                                                                                 error:&err];
+-  if (p_tagging())
++  if (p_tagging()) {
+     p_pipeline(params->ret_pso, info->colors, info->alpha_to_coverage_enabled, info->raster_sample_count,
+                info->depth_pixel_format, info->vertex_function, info->fragment_function);
++    if (info->counts_for) p_twin(info->counts_for, params->ret_pso, info->counts_early);
++  }
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -3449,15 +3500,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTRenderCommandSetPSO: {
+       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
+-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+-      if (counting) p_mark(counting, encoder, body->pso);
++      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)(counting ? p_mark(counting, encoder, body->pso, true) : body->pso)];
+       break;
+     }
+     case WMTRenderCommandSetPSOPair: {
+       const unsigned version = pair_version(params->cmd_head.ptr);
+       const obj_handle_t pso = ((struct wmtcmd_render_setpso_pair *)next)->pso[version];
+-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)pso];
+-      if (counting) p_mark(counting, encoder, pso);
++      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)(counting ? p_mark(counting, encoder, pso, true) : pso)];
+       atomic_fetch_or_explicit(&p_versions, version ? P_SECOND : P_FIRST, memory_order_relaxed);
+       break;
+     }
+@@ -3731,8 +3780,11 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTRenderCommandExecuteCommandsInBuffer: {
+       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
++      const bool counts = counting && counting->used != counting->marked;
++      if (counts) p_change(counting, encoder, false);
+       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+                              withRange:NSMakeRange(body->location, body->length)];
++      if (counts) p_change(counting, encoder, true);
+       break;
+     }
+     }
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1148,7 +1148,9 @@ struct WMTRenderPipelineInfo {
+   uint8_t num_binary_archives_for_lookup;
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+-  uint8_t padding[5];
++  bool counts_early; // with counts_for: the depth test runs before this shader
++  uint8_t padding[4];
++  obj_handle_t counts_for; // the pipeline whose pixels this version counts, or 0
+ };
+ 
+ struct WMTMeshRenderPipelineInfo {

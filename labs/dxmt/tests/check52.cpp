@@ -25,7 +25,12 @@ using LONG = int32_t;
 enum { S_OK, E_INVALIDARG, E_OUTOFMEMORY, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE = 1 };
 struct D3D12_DESCRIPTOR_HEAP_DESC { UINT Type, NumDescriptors, Flags; };
 struct D3D12_UNORDERED_ACCESS_VIEW_DESC {};
-struct D3D12_SHADER_RESOURCE_VIEW_DESC {};
+enum { D3D12_SRV_DIMENSION_BUFFER = 1, D3D12_SRV_DIMENSION_TEXTURE2D = 4, DXGI_FORMAT_UNKNOWN = 0,
+       DXGI_FORMAT_R32_TYPELESS = 39, DXGI_FORMAT_R32_FLOAT = 41, D3D12_BUFFER_SRV_FLAG_RAW = 1 };
+struct D3D12_SHADER_RESOURCE_VIEW_DESC {
+    UINT Format = DXGI_FORMAT_R32_FLOAT, ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    struct { UINT Flags = 0; } Buffer;
+};
 struct D3D12_RECT { LONG left, top, right, bottom; };
 struct ID3D12DescriptorHeap { virtual ~ID3D12DescriptorHeap() = default; };
 struct ID3D12Resource {};
@@ -41,9 +46,14 @@ void *operator new[](size_t bytes, const std::nothrow_t &) noexcept {
     catch (const std::bad_alloc &) { return nullptr; }
 }
 
-static bool track, group, failMap;
+static bool track, group, records, nearby, failMap;
+static std::atomic<unsigned> reported;
+#define ERR(...) ++reported
 static bool TrackVertexTextures() { return track; }
 static bool UseGroupedBufferReads() { return group; }
+static bool UseWholeRecordReads() { return group && records; }
+static bool UseNearZeroReads() { return group && nearby; }
+#include "near.inc"
 enum class TextureAllocationFlag { AllocatedOnHeap };
 struct TextureAllocation {
     std::shared_ptr<int> heap_has_buffers;
@@ -63,17 +73,18 @@ struct Texture {
 enum class BufferAllocationFlag {};
 template<class T> struct Flags {};
 struct Buffer {
-    uint64_t address;
+    uint64_t address, zeros = 0;
     void *mapped = nullptr;
     struct View { uint64_t gpu_resource_id; } srv{};
     bool fail = false;
-    explicit Buffer(uint64_t va) : address(va), srv{va + 71} {}
+    explicit Buffer(uint64_t va) : address(va), zeros(va + 0x10000), srv{va + 71} {}
     Buffer(size_t bytes, int) : address(0x61000000), mapped(std::malloc(bytes)) { assert(mapped); }
     ~Buffer() { std::free(mapped); }
     int allocate(Flags<BufferAllocationFlag>) { return 0; }
     void rename(int) {}
     Buffer *current() { return this; }
     uint64_t gpuAddress() { return address; }
+    uint64_t zeroAddress() { return nearby ? zeros : 0; }
     void *mappedMemory(int) { return failMap ? nullptr : mapped; }
     View &view_(BufferViewKey key) { if (fail) throw std::bad_alloc(); return srv; }
 };
@@ -107,6 +118,10 @@ using Kind = ShaderVisibleDescriptorType;
 using Words = std::array<uint64_t, 4>;
 using D3D12_CPU_DESCRIPTOR_HANDLE = std::pair<MTLD3D12DescriptorHeap *, UINT>;
 static auto GetShaderVisibleDescriptorHeap(int, D3D12_CPU_DESCRIPTOR_HANDLE h) { return h; }
+// Patch 61 times each recorded call. Nothing here reads the time.
+struct StallScope { explicit StallScope(int) {} ~StallScope() {} };
+constexpr int WMT_STALL_API_RECORD = 0;
+
 struct Clear {
     void *resource = nullptr;
     uint64_t key = 0;
@@ -123,6 +138,8 @@ struct List {
     int device_ = 0;
     Sink *allocator_;
     void EndCommandListPass() {}
+    // Only patch 56 calls this, for a layout that packed-color.cpp covers.
+    bool ClearPackedColor(const UAVTextureCPUStorage &, const std::array<uint32_t, 4> &, UINT, const D3D12_RECT *) { return false; }
 #include "clear.inc"
 };
 
@@ -132,9 +149,11 @@ static void init(Heap &h, bool visible) {
     assert(h.Initialize(&desc) == S_OK);
     assert(bool(h.vertex_mirror) == (track && visible));
     assert(h.zero_address_ == (visible && group ? 0x61000000ull + Slots * sizeof(Words) : 0));
-    if (h.zero_address_) assert(h.mapped_argument_buffer_[Slots].ZeroFilled == Words{});
+    // One descriptor of zeros, or enough for the longest structured record.
+    for (UINT i = 0; h.zero_address_ && i < (records || nearby ? 2048 / sizeof(Words) : 1); ++i)
+        assert(h.mapped_argument_buffer_[Slots + i].ZeroFilled == Words{});
     for (UINT i = 0; i < Slots; ++i) {
-        assert(h.GetUAV(i).type == Kind::Null);
+        assert(h.GetUAV(i).type == Kind::Unwritten);
         if (h.vertex_mirror) assert(!h.vertex_mirror->entries[i].load());
     }
 }
@@ -148,8 +167,11 @@ static Words bytes(const Heap &h, UINT i) {
     std::memcpy(r.data(), &h.mapped_argument_buffer_[i], sizeof(r));
     return r;
 }
+// What the calls made of a slot. It does not depend on how the heap names it.
+enum class View { None, Reads, Writes, Constants };
 struct Expected {
-    Kind kind = Kind::Null;
+    Kind kind = Kind::Unwritten;
+    View view = View::None;
     uintptr_t identity = 0;
     Words gpu{};
     void *resource = nullptr;
@@ -159,6 +181,8 @@ struct Expected {
     void verify(Heap &h, UINT i) const {
         auto [tag, payload] = h.GetUAV(i);
         assert(tag == kind && bytes(h, i) == gpu);
+        // A counter is changed through the third word. No UAV may find zeros there that others read.
+        if (view == View::Writes && h.zero_address_) assert(bytes(h, i)[2] != h.zero_address_);
         if (h.vertex_mirror) assert(h.vertex_mirror->entries[i].load() == identity);
         if (kind == Kind::SRVTexture && track) assert(h.textureIdentity(i) == identity);
         if (!resource) return;
@@ -176,13 +200,18 @@ struct Expected {
     }
     Expected copied(const Heap &dest) const {
         auto e = *this;
-        if (dest.zero_address_ && (kind == Kind::Null || kind == Kind::SRVBuffer))
+        if (!dest.zero_address_) return e;
+        if (UseNearZeroReads()) {
+            // Only a view that reads, and only one that has no buffer.
+            if (view == View::None || (view == View::Reads && !gpu[0])) e.gpu[2] = dest.zero_address_;
+        } else if (view == View::None || kind == Kind::NullSRV || kind == Kind::NullUAV || kind == Kind::SRVBuffer) {
             e.gpu[3] = dest.zero_address_;
+        }
         return e;
     }
 };
 
-constexpr unsigned Kinds = 12;
+constexpr unsigned Kinds = 16;
 static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
     const unsigned n = salt % 11 + 1;
     TextureViewKey tkey(n);
@@ -194,13 +223,20 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
     // reset() initialized otherwise-unused GPU words before the first write.
     e.gpu = bytes(h, i);
     auto &v = e.gpu;
+    const bool near = UseNearZeroReads();
+    const bool writes = op == 1 || op == 6 || op == 7 || op == 9 || op == 10;
+    e.view = writes ? View::Writes : op == 2 ? View::Constants : View::Reads;
+    // Near reads of a null view start at the third word.
+    const Words null = near ? Words{0, 0, h.zero_address_, 0} : Words{0, 0, 0, h.zero_address_};
     switch (op) {
     case 0:
         assert(h.AddShaderResourceView(i, &nullS) == S_OK);
-        v = {0, 0, 0, h.zero_address_};
+        e.kind = Kind::NullSRV;
+        v = null;
         break;
     case 1:
         assert(h.AddUnorderedAccessView(i, &nullU) == S_OK);
+        e.kind = Kind::NullUAV;
         v = {};
         break;
     case 2:
@@ -223,6 +259,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         e.resource = &o.tex[1]; e.key = n;
         e.width = n + 31; e.height = n + 19;
         v[0] = 200; v[1] = uint64_t(n + 2) << 32;
+        if (near) v[2] = 0;
         break;
     case 7: case 8:
         if (op == 7) {
@@ -230,6 +267,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             e.kind = Kind::UAVTexelBuffer;
             e.resource = &o.typed; e.key = n;
             e.x = n; e.width = n + 5;
+            if (near) v[2] = 0;
         } else {
             assert(h.AddShaderResourceView(i, &o.typed, key, slice) == S_OK);
             e.kind = Kind::SRVTexelBuffer;
@@ -242,6 +280,7 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
             assert(h.AddShaderResourceView(i, &o.raw, slice) == S_OK);
             e.kind = Kind::SRVBuffer;
             v[3] = h.zero_address_;
+            if (near) v[2] = o.raw.address + 4 * n, v[3] = (o.raw.zeros - o.raw.address) / 4 - n;
         } else {
             assert(h.AddUnorderedAccessView(i, &o.raw, slice, op == 10 ? &o.counter : nullptr, 16) == S_OK);
             e.kind = Kind::UAVBuffer;
@@ -251,6 +290,34 @@ static Expected write(Heap &h, Objects &o, UINT i, unsigned op, unsigned salt) {
         v[0] = o.raw.address + 4 * n;
         v[1] = (n + 5) * 4;
         break;
+    case 12: case 13:
+        // A null structured or raw view. Typed nulls stay texture handles.
+        nullS.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        nullS.Format = op == 12 ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+        nullS.Buffer.Flags = op == 12 ? 0 : D3D12_BUFFER_SRV_FLAG_RAW;
+        assert(h.AddShaderResourceView(i, &nullS) == S_OK);
+        e.kind = Kind::NullSRV;
+        v = null;
+        break;
+    case 14: {
+        nullS.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        assert(h.AddShaderResourceView(i, &nullS) == S_OK);
+        e.kind = Kind::NullSRV;
+        v = null;
+        break;
+    }
+    case 15: {
+        // Empty, misaligned, or past the zeros. Each must become a null view.
+        const BufferSlice odd[] = {{4 * n, 0, n, 0}, {4 * n + 2, 64, n, 16}, {0x10004, 64, 0x4001, 16}};
+        const auto &s = odd[salt % 3];
+        const unsigned before = reported;
+        assert(h.AddShaderResourceView(i, &o.raw, s) == S_OK);
+        assert(!near || !s.byteLength || reported > before);
+        e.kind = Kind::SRVBuffer;
+        if (near) v = null;
+        else v[0] = o.raw.address + s.byteOffset, v[1] = s.byteLength, v[3] = h.zero_address_;
+        break;
+    }
     default: std::abort();
     }
     e.verify(h, i);
@@ -261,6 +328,8 @@ static void reset(Heap &h) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     for (unsigned i = 0; i < Slots; ++i) assert(h.AddShaderResourceView(i, &d) == S_OK);
 }
+static unsigned pairs;
+static std::atomic<unsigned> chains;
 static void exercise(MTLD3D12Device &dev) {
     Objects o;
     Heap gpu(&dev);
@@ -275,6 +344,7 @@ static void exercise(MTLD3D12Device &dev) {
         for (unsigned before = 0; before < Kinds; ++before) {
             for (unsigned after = 0; after < Kinds; ++after) {
                 unsigned i = (before * 97 + after * 7) % Slots, j = Slots - 1 - i;
+                ++pairs;
                 write(a, o, i, before, i);
                 write(b, o, j, before, i);
                 write(gpu, o, i, before, i);
@@ -301,6 +371,7 @@ static void exercise(MTLD3D12Device &dev) {
                         b.CopyDescriptors(i, &gpu, i, 1);
                         model.copied(gpu).verify(gpu, i);
                         expected[i] = model.copied(gpu);
+                        ++chains;
                     }
                 }
             });
@@ -340,8 +411,8 @@ static bool unwinds(MTLD3D12Device &dev, bool typed) {
 }
 int main() {
     MTLD3D12Device dev;
-    for (bool identity : {false, true}) for (bool guards : {false, true}) {
-        track = identity; group = guards;
+    for (bool identity : {false, true}) for (bool guards : {false, true}) for (bool whole : {false, true}) for (bool tail : {false, true}) {
+        track = identity; group = guards; records = whole; nearby = tail;
         for (UINT visible = 0; visible <= 1; ++visible) {
             for (unsigned column = 1; column <= 2u + unsigned(track && !visible); ++column) {
                 Heap h(&dev);
@@ -353,6 +424,14 @@ int main() {
         exercise(dev);
         assert(!dev.live);
     }
+    nearby = false;
+    // A 32-bit word index reaches just short of 16 GiB, forward only.
+    constexpr uint64_t va = 0x10000000000;
+    assert(NearZeroWords(va, va) == 0u && NearZeroWords(va, va + 2048) == 512u);
+    assert(NearZeroWords(va, va + kNearZeroReach - 4) == UINT32_MAX);
+    for (uint64_t zeros : {va + kNearZeroReach, va - 4, va + 1, va + 2, va + 7, uint64_t(0)})
+        assert(!NearZeroWords(va, zeros));
+    assert(!NearZeroWords(0, 64) && kNearZeroBytes == 2048);
     std::weak_ptr<int> weak;
     std::shared_ptr<VertexMirror> retained;
     uintptr_t identity = 0;
@@ -383,7 +462,7 @@ int main() {
     }
     assert(!dev.live);
     const bool tex = unwinds(dev, false), typed = unwinds(dev, true);
-    std::printf("576 overwrite pairs, 24672 adjacent copy chains, mirrors, lifetime and mapping passed. "
-                "Cold failure preserved slot texture=%u texel=%u\n", unsigned(tex), unsigned(typed));
+    std::printf("%u overwrite pairs, %u adjacent copy chains, mirrors, lifetime and mapping passed. "
+                "Cold failure preserved slot texture=%u texel=%u\n", pairs, chains.load(), unsigned(tex), unsigned(typed));
     return !tex || !typed;
 }

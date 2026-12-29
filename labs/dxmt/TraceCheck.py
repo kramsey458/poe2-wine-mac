@@ -292,6 +292,43 @@ class Synthetic(unittest.TestCase):
         path.write_text(raw.replace("7 1 5","7 0 5"))
         with self.assertRaises(ValueError): run.evaluate("groups",path,report)
 
+    def test_record_coverage(self):
+        path = self.path
+        expected = "PASS records draws=48 pixels=1925616 lanes=7702464 guards=475392"
+        raw = (expected + "\nLABREAD 0 2 3\nLABRECORD 27\n"
+               "LABGPU 1 execute 0 1 0 0 10 20 0\nLABGPU 2 signal 0 0 0 0 21 22 0\nLABEND 2 2\n")
+        path.write_text(raw)
+        self.assertEqual(run.evaluate("records",path,report),expected)
+        for bad in (raw.replace("LABRECORD 27\n",""), raw.replace("PASS records","PASS groups")):
+            path.write_text(bad)
+            with self.assertRaises(ValueError): run.evaluate("records",path,report)
+
+    def test_near_coverage(self):
+        path = self.path
+        expected = "PASS near draws=96 pixels=3851232 lanes=15404928 guards=950784"
+        raw = expected + "\nLABNEAR 27 2\n"
+        for case in run.NEAR_CASES:
+            path.write_text(raw)
+            self.assertEqual(run.evaluate(case,path,report),expected)
+            for bad in (raw.replace("LABNEAR 27 2\n",""), raw.replace("27 2","27 0"), raw + "LABNEAR 27 2\n",
+                        raw + "LABRECORD 27\n", raw.replace("guards=950784","guards=950783")):
+                path.write_text(bad)
+                with self.assertRaises(ValueError): run.evaluate(case,path,report)
+
+    def test_stray_coverage(self):
+        path = self.path
+        expected = "PASS stray stages=11 writers=234 readers=22 overruns=2 besides=72 counts=8"
+        refusal = "err:   D3D12Buffer: no 32-bit reach across 17179869184 bytes\n"
+        counts = "LABCONVERT shaders ps 5.0=4 6.0=1 6.2=4 vs 5.0=6 6.2=7 gs 5.0=4 6.2=4 cs 5.0=1 6.2=2 raw loads=25\n"
+        raw = "LABNEAR 5 1\n" + refusal + expected + "\n" + counts
+        path.write_text(raw)
+        self.assertEqual(run.evaluate("stray",path,report),expected)
+        for bad in (raw.replace("LABNEAR 5 1\n",""), raw.replace(counts,""), raw.replace("loads=25","loads=0"),
+                    raw.replace("gs 5.0=4 6.2=4","gs 5.0=4"), raw.replace(refusal,""), raw.replace("writers=234","writers=233"),
+                    raw + expected + "\n"):
+            path.write_text(bad)
+            with self.assertRaises(ValueError): run.evaluate("stray",path,report)
+
 
 if __name__ == "__main__":
     unittest.main()

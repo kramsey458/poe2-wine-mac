@@ -45,6 +45,40 @@ FIXTURES = {
     "wave": ("native/edges.hlsl", "EDGE_RS", ["-DWAVE=1"]),
     "early": ("native/edges.hlsl", "EDGE_RS", ["-DEARLY=1"]),
     "depth": ("native/edges.hlsl", "EDGE_RS", ["-DDEPTH=1"]),
+    "whole": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "whole-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
+    "rows": ("tests/rows.hlsl", "ROWS_RS", []),
+    "short": ("native/layer.hlsl", "LAYER_RS", []),
+    "overlap": ("native/ember.hlsl", "EMBER_RS", []),
+    "overlap-strict": ("native/ember.hlsl", "EMBER_RS", ["-Gis"]),
+    "near": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1"]),
+    "near-strict": ("native/layer.hlsl", "LAYER_RS", ["-DRECORDS=1", "-Gis"]),
+    "near-short": ("native/layer.hlsl", "LAYER_RS", []),
+    "near-loop": ("native/stress.hlsl", "STRESS_RS", []),
+    "forward": ("native/forward.hlsl", "FORWARD_RS", []),
+    "forward-strict": ("native/forward.hlsl", "FORWARD_RS", ["-Gis"]),
+    "forward-dynamic": ("native/forward.hlsl", "FORWARD_RS", ["-DDYNAMIC=1"]),
+    "faded": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1"]),
+    "faded-strict": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-Gis"]),
+    "faded-depth": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DDEEP=1"]),
+    # Shaders that zero alpha must leave alone.
+    "faded-solid": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DSOLID=1"]),
+    "faded-late": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DLATE=1"]),
+    "faded-moves": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DMOVES=1"]),
+    "faded-skips": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DSKIPS=1"]),
+    "faded-early": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DEARLY=1"]),
+    "faded-wave": ("native/ember.hlsl", "EMBER_RS", ["-DFADED=1", "-DWAVE=1"]),
+    "faded-write": ("native/ember.hlsl", "EMBER_WRITE_RS", ["-DFADED=1", "-DWRITES=1"]),
+    "factor": ("native/factor.hlsl", "FACTOR_RS", []),
+    "factor-strict": ("native/factor.hlsl", "FACTOR_RS", ["-Gis"]),
+    "factor-either": ("native/factor.hlsl", "FACTOR_RS", ["-DEITHER=1"]),
+    "factor-zero": ("native/factor.hlsl", "FACTOR_RS", ["-DZERO=1"]),
+    "factor-depth": ("native/factor.hlsl", "FACTOR_RS", ["-DDEPTH=1"]),
+    **{f"factor-{n}": ("native/factor.hlsl", "FACTOR_RS", [f"-D{n.upper()}=1"])
+       for n in ("late", "flat", "wide", "write", "quad", "inverted", "early")},
+    # Shader model 6.2 reads records with raw loads, which no option may change.
+    "overlap-raw": ("native/ember.hlsl", "EMBER_RS", []),
+    "forward-raw": ("native/forward.hlsl", "FORWARD_RS", []),
 }
 
 
@@ -132,13 +166,14 @@ def main():
     DXMT["apply_series"](source, from_source=True)
     for name in names:
         file, root, flags = FIXTURES[name]
-        for target, entry, ext in (("ps_6_0", "ps", "bin"), ("rootsig_1_1", root, "sig")):
+        model = "ps_6_2" if name.endswith("-raw") else "ps_6_0"
+        for target, entry, ext in ((model, "ps", "bin"), ("rootsig_1_1", root, "sig")):
             subprocess.run([dxc, "-T", target, "-E", entry, "-O3", *flags, HERE / file,
                             "-Fo", f"{name}.{ext}"], cwd=output, env=env, check=True)
     exe = compile_metal(source, prefix, output, args.jobs, env, args.object_cache)
     for name in names:
         exclusion = name in ("wave", "early", "depth")
-        verify_only = exclusion or name in ("bounds", "sparse", "edges") or (
+        verify_only = exclusion or name in ("bounds", "sparse", "edges", "rows", "short") or (
             name.startswith("loop") and name not in ("loop", "loop-strict"))
         flags = ["--time"] if args.time and not verify_only else []
         run = subprocess.run([exe, name, *flags], env=dict(env, DXMT_LAB_GROUP_LOG="1"),
@@ -147,6 +182,37 @@ def main():
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         sites = re.findall(r"^LABQUAD (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        shared = [int(n) for n in re.findall(r"^LABRECORD (\d+)$", run.stdout, re.MULTILINE)]
+        scene, whole = name.startswith(("overlap", "forward")), name.startswith("whole")
+        near, raw = name.startswith("near"), name.endswith("-raw")
+        early = {"factor": "1", "factor-strict": "1", "factor-either": "1", "factor-zero": "2", "factor-depth": "1"}
+        require(re.findall(r"^LABEARLY (\d+) \d+$", run.stdout, re.MULTILINE) == ([early[name]] * 2 if name in early else []),
+                f"{name} unexpected early discards")
+        tests = re.findall(r"^LABZERO (\d+) (\d+)$", run.stdout, re.MULTILINE)
+        require(tests == ([("1", "1")] if name in ("faded", "faded-strict", "faded-depth") else []), f"{name} unexpected zero alpha")
+        if name.startswith("faded"):
+            require(sites[::2] == sites[1::2], f"{name} unexpected quad exits")
+            continue
+        made = re.findall(r"^LABCONVERT shaders ps 6\.(\d)=\d+ raw loads=(\d+)$", run.stdout, re.MULTILINE)
+        require(len(made) == 1 and made[0][0] == ("2" if raw else "0") and (made[0][1] != "0") == raw,
+                f"{name} unexpected conversion counts")
+        require(len(shared) == int(name == "rows" or (scene and not raw) or whole) and all(shared),
+                f"{name} unexpected record reads")
+        # Whole records, then loads that must check every word themselves.
+        zeros = [tuple(map(int, n)) for n in re.findall(r"^LABNEAR (\d+) (\d+)$", run.stdout, re.MULTILINE)]
+        require(len(zeros) == (2 if name == "rows" else int(scene and not raw or near)) and all(n[0] for n in zeros)
+                and all(bool(n[1]) == (name in ("rows", "forward-dynamic")) for n in zeros),
+                f"{name} unexpected near-zero reads")
+        if name.startswith("factor"):
+            continue
+        if name in ("rows", "short") or scene or whole or near:
+            votes = [("2", "1")] * 3 if scene else [("3", "3")] * 2 if whole or near else []
+            if name == "near-loop":
+                votes = [("3", "1")] * 2
+            elif name.startswith("forward"):
+                votes = []
+            require(sites == votes, f"{name} unexpected quad exits")
+            continue
         quads = name.startswith("quad") or name == "edges"
         eligible = "1" if name == "quad-loop" else "3"
         require(sites == ([("3", eligible)] if quads else []), f"{name} unexpected quad exits")

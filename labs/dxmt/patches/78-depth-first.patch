@@ -1,0 +1,306 @@
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -32,6 +32,9 @@ enum SM50_BINDING_INDEX: uint32_t {
+   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
+   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
+ 
++  // The depth buffer in front of the pass, or 0. Only for DEPTH_FIRST.
++  SM50_BINDING_INDEX_DEPTH_BEFORE = 24,
++
+   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
+   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
+ };
+@@ -276,6 +279,9 @@ enum SM50_SHADER_FLAG {
+   SM50_SHADER_FLAG_SRV_NEAR_ZERO = 1 << 6,
+   SM50_SHADER_FLAG_ZERO_ALPHA = 1 << 7,
+   SM50_SHADER_FLAG_EARLY_DISCARD = 1 << 9,
++  SM50_SHADER_FLAG_DEPTH_FIRST = 1 << 10,
++  // With DEPTH_FIRST: a smaller depth is in front.
++  SM50_SHADER_FLAG_DEPTH_LESS = 1 << 11,
+   // Both stages of a pipeline must agree on this one.
+   SM50_SHADER_FLAG_NARROW_VARYINGS = 1 << 12,
+   // Vertex stages only. The code stays the same, and VERTEX_READS says what was found.
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -25,6 +25,7 @@
+ #include "shader_common.hpp"
+ 
+ #include "airconv_context.hpp"
++#include "transforms/depth_first.hpp"
+ #include "transforms/narrow_varyings.hpp"
+ #include "transforms/quad_corners.hpp"
+ 
+@@ -373,6 +374,21 @@ llvm::Error convert_dxbc_pixel_shader(
+     });
+   }
+ 
++  if (shader_flags & SM50_SHADER_FLAG_DEPTH_FIRST) {
++    // Neither replaces an input that the shader already has.
++    func_signature.DefineInput(air::InputPosition{.interpolation = air::Interpolation::center_no_perspective});
++    func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_DEPTH_BEFORE,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = air::msl_ulong,
++      .arg_name = "depth_before",
++      .raster_order_group = {}
++    });
++  }
++
+   auto binding_map = rootsig ? setup_binding_rootsig(
+                                    shader_info, func_signature, module, D3D10_SB_PIXEL_SHADER, rootsig->bytecode,
+                                    rootsig->bytecode_length
+@@ -1375,6 +1391,12 @@ AIRCONV_API int SM50Compile(
+   if (pixel && (common->flags & SM50_SHADER_FLAG_EARLY_DISCARD))
+     if (auto *entry = pModule->getFunction(FunctionName))
+       discardEarlier(*entry);
++  // In front of everything else that a shader does, so after all passes that change it.
++  if (pixel && (common->flags & SM50_SHADER_FLAG_DEPTH_FIRST)) {
++    const char *why = llvm::air::DepthFirst(*pModule, SM50_BINDING_INDEX_DEPTH_BEFORE, common->flags & SM50_SHADER_FLAG_DEPTH_LESS);
++    if (std::getenv("DXMT_LAB_GROUP_LOG"))
++      std::fprintf(stderr, "LABFIRST %s\n", why ? why : "yes");
++  }
+   SM50_SHADER_COMMON_DATA *options = nullptr;
+   if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &options) &&
+       (options->flags & SM50_SHADER_FLAG_NARROW_VARYINGS))
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -392,6 +392,21 @@ struct EvenStarts {
+   };
+ };
+ 
++// A pixel shader that writes its own depth runs in full behind walls too. The pipelines of a few such shaders have a second
++// form that computes the depth first and leaves where the depth buffer is clearly in front. Each direct draw picks one of the
++// two forms. The queue then binds the depth buffer for the whole pass, or 0 if the pass must not read it.
++struct DepthFirst {
++  enum Use { Reads, Writes, Loads, Views, Uses };
++  static void count(Use use) {
++    static std::atomic<uint32_t> passes[Uses]{};
++    static std::atomic<uint32_t> all{0};
++    ++passes[use];
++    if (const uint32_t n = ++all; !(n & (n - 1)))
++      Logger::info(str::format("LABDEPTH passes ", n, " read ", passes[Reads].load(), " written ", passes[Writes].load(),
++                               " cleared ", passes[Loads].load(), " unreadable ", passes[Views].load()));
++  }
++};
++
+ // The memory that the attachments of one pass can write.
+ struct TargetMemory {
+   // Record each target once, including packed depth/stencil. The view
+@@ -491,6 +506,7 @@ struct RenderEncoderData : EncoderData, TargetMemory {
+   wmtcmd_base *cmd_prepass_tail;
+   uint8_t dsv_planar_flags = 0;
+   uint8_t dsv_readonly_flags = 0;
++  bool depth_first = false; // A draw uses the second form of its pipeline.
+   uint8_t render_target_count = 0;
+   bool use_visibility_result = 0;
+ 
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -346,6 +346,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   D3D12_PRIMITIVE_TOPOLOGY topology_;
+ 
+   UINT num_viewports;
++  bool front_ = false; // The last pipeline was set in its second form.
+   D3D12_VIEWPORT
+   viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
+ 
+@@ -771,10 +772,20 @@ public:
+       dirty_state_.clr(DirtyState::Topology);
+     }
+ 
++    // With another range of depths the written depth is not the tested one. An indirect draw keeps the usual form.
++    const bool front = pso_graphics_->front && source == DrawSource::Direct && num_viewports == 1 && viewports[0].MinDepth == 0 &&
++                       viewports[0].MaxDepth == 1;
++    if (front != front_) {
++      front_ = front;
++      dirty_state_.set(DirtyState::GraphicsPipelineState);
++    }
++    if (front)
++      static_cast<RenderEncoderData *>(allocator_->encoder_current)->depth_first = true;
++
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_setpso.type = WMTRenderCommandSetPSO;
+-      cmd_setpso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++      cmd_setpso.pso = front ? WMT::RenderPipelineState(pso_graphics_->front) : pso_graphics_->GetRenderPipelineVariant(topology_);
+ 
+       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -139,6 +139,24 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     return cols > 1 && rows > 1 && cols * rows <= limit;
+   }
+ 
++  // The depth buffer that the second forms of patch 78 may read, or 0. Without a draw that writes depth it stays as it was before
++  // the pass, attached or not. D3D12 allows such reads through a read-only view. A pass of our own, without draws, may write it.
++  static bool keepsDepth(const RenderEncoderData &pass) { return pass.has_draws && !(pass.effects.dsv_writes & 1); }
++  static uint64_t depthBefore(const RenderEncoderData &pass, bool kept) {
++    const auto &depth = pass.depth;
++    const auto *view = depth.attachment.ptr();
++    auto *texture = view && view->allocation ? view->allocation->descriptor : nullptr;
++    const auto format = texture ? texture->pixelFormat(view->key) : WMTPixelFormatInvalid;
++    const bool readable = texture && !depth.level && !depth.slice && pass.render_target_array_length <= 1 &&
++                          (texture->usage() & WMTTextureUsageShaderRead) && texture->sampleCount() == 1 &&
++                          (format == WMTPixelFormatDepth32Float || format == WMTPixelFormatDepth32Float_Stencil8) &&
++                          texture->textureType(view->key) == WMTTextureType2D && view->gpuResourceID;
++    const auto use = !readable ? DepthFirst::Views : !kept ? DepthFirst::Writes :
++                     depth.load_action != WMTLoadActionLoad ? DepthFirst::Loads : DepthFirst::Reads;
++    DepthFirst::count(use);
++    return use == DepthFirst::Reads ? view->gpuResourceID : 0;
++  }
++
+   bool effect_tiles_ = false, effect_turns_ = false, effect_dry_ = false;
+ 
+   // Loading and storing more tiles has a fixed price that grows with the
+@@ -1061,6 +1079,7 @@ public:
+             return stream->textureOnly(heap_lead, track);
+           };
+           bool buffers = data->vertex_buffers;
++          bool front = data->depth_first, kept = keepsDepth(*data);
+           bool early = simple && frozen && check(data);
+           bool drawn = data->has_draws, forced = false;
+           // A blocked incoming edge forbids advancing this vertex stage.
+@@ -1080,6 +1099,8 @@ public:
+             auto *candidate = static_cast<RenderEncoderData *>(neighbor);
+             if (!CanShareTile(*data, *candidate, across) || (small_effects && !settled(*candidate))) break;
+             buffers &= candidate->vertex_buffers;
++            front |= candidate->depth_first;
++            kept &= keepsDepth(*candidate);
+             empty &= candidate->vertex_empty;
+             early = early && check(candidate);
+             drawn |= candidate->has_draws;
+@@ -1137,6 +1158,16 @@ public:
+           keep &= !data->trailing.blocked;
+           if (narrow && keep) advance(!frozen);
+           else if (track && keep && !frozen) written = {};
++          if (front) {
++            uint64_t depth = depthBefore(*first, kept);
++            wmtcmd_render_setbytes cmd{};
++            cmd.type = WMTRenderCommandSetFragmentBytes;
++            cmd.next.set(nullptr);
++            cmd.bytes.set(&depth);
++            cmd.length = sizeof(depth);
++            cmd.index = SM50_BINDING_INDEX_DEPTH_BEFORE;
++            encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(&cmd));
++          }
+           // Two references to the same list can have identical stream pointers.
+           if (quads) first->cmd_head.reserved[1] = reuse;
+           for (auto *stream = first;;) {
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -234,6 +234,8 @@ public:
+   bool is_geometry = 0;
+   bool is_tess = 0;
+   uint32_t tess_threads_per_patch;
++  // The same pipeline, but its pixel shader looks at the depth buffer first. Only for the few in DepthFirst.
++  WMT::Reference<WMT::RenderPipelineState> front;
+ 
+   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
+ 
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -349,6 +349,39 @@ protected:
+     static const bool narrow = env::getEnvVar("DXMT_LAB_NARROW_OUTPUTS") == "1";
+     return narrow;
+   }
++  // The name of the pixel shader if the pipeline gets the second form of DepthFirst, else nothing. The list has the shader with
++  // its own depth that costs the most in recorded fights, by the first eight digits of its SHA-1. Others need a measurement first:
++  // where nothing is hidden, the second form cost 1 to 7 % more here and up to 20 % in shorter shaders. The pixels do not depend
++  // on the list. The rest does: the second form drops a pixel before the depth test can, so nothing else may happen to such a
++  // pixel. It must not count in the stencil or write to memory.
++  std::string DepthFirstShader(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc) const {
++    static const auto listed = [] {
++      const bool on = env::getEnvVar("DXMT_LAB_DEPTH_FIRST") == "1";
++      const auto list = env::getEnvVar("DXMT_LAB_DEPTH_FIRST_SHADERS");
++      return !on ? std::string() : list.empty() ? "012b66fc" : list; // Another list is for tests.
++    }();
++    const auto &ds = desc.DepthStencilState;
++    auto keeps = [](const D3D12_DEPTH_STENCILOP_DESC &face) {
++      return face.StencilFailOp == D3D12_STENCIL_OP_KEEP && face.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP &&
++             face.StencilPassOp == D3D12_STENCIL_OP_KEEP;
++    };
++    if (listed.empty() || !ds.DepthEnable ||
++        (ds.DepthFunc != D3D12_COMPARISON_FUNC_LESS && ds.DepthFunc != D3D12_COMPARISON_FUNC_LESS_EQUAL &&
++         ds.DepthFunc != D3D12_COMPARISON_FUNC_GREATER && ds.DepthFunc != D3D12_COMPARISON_FUNC_GREATER_EQUAL) ||
++        (ds.StencilEnable && ds.StencilWriteMask && !(keeps(ds.FrontFace) && keeps(ds.BackFace))) || desc.SampleDesc.Count != 1 ||
++        desc.RasterizerState.ForcedSampleCount || desc.BlendState.AlphaToCoverageEnable || desc.SampleMask != ~0u ||
++        ref_ps.PixelShader.OutputsOnly != SM50_OUTPUTS_ONLY)
++      return {};
++    const auto name = Sha1HashState::compute(desc.PS.pShaderBytecode, desc.PS.BytecodeLength).string().substr(0, 8);
++    return listed.find(name) == std::string::npos ? std::string() : name;
++  }
++  static void CountFront(bool made) {
++    static std::atomic<uint32_t> all{0}, refused{0};
++    const uint32_t bad = refused += !made, n = ++all;
++    if (!made || !(n & (n - 1)))
++      Logger::info(str::format("LABDEPTH pipelines ", n, " refused ", bad));
++  }
++
+   static void CountNarrow(bool fits) {
+     static std::atomic<uint32_t> all{0}, refused{0};
+     const uint32_t bad = refused += !fits, n = ++all;
+@@ -633,6 +666,10 @@ public:
+     // Keep both pins alive through synchronous Metal pipeline construction.
+     GraphicsShaderCache::Lookup vs_cache(device_->graphics_cache.get()), ps_cache(device_->graphics_cache.get());
+     bool vs_hit = false, ps_hit = false, ps_reflected = false;
++    GraphicsShaderCache::Lookup front_cache(device_->graphics_cache.get());
++    WMT::Reference<WMT::Function> front_func;
++    obj_handle_t front_handle = 0;
++    front = {};
+ #endif
+ 
+     SM50_SHADER_COMMON_DATA common;
+@@ -881,6 +918,34 @@ public:
+         ps_cache.compiled(out, {}, ps_func, ref_ps);
+ #endif
+       }
++#if UINTPTR_MAX == UINT64_MAX
++      if (const auto name = DepthFirstShader(*pDesc); !name.empty()) {
++        const auto func = pDesc->DepthStencilState.DepthFunc;
++        const bool less = func == D3D12_COMPARISON_FUNC_LESS || func == D3D12_COMPARISON_FUNC_LESS_EQUAL;
++        pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | SM50_SHADER_FLAG_DEPTH_FIRST | (less ? SM50_SHADER_FLAG_DEPTH_LESS : 0));
++        MTL_SHADER_REFLECTION same{};
++        front_cache.reflect(pDesc->PS, false, same);
++        if (front_cache.find(rootsig, pixel_common, nullptr, nullptr, &data_ps, ref_ps)) {
++          front_handle = front_cache.handle();
++        } else {
++          SM50Shader shader;
++          SM50ShaderBitcode code;
++          SM50Error error;
++          SM50_COMPILED_BITCODE out{};
++          if (SUCCEEDED(InitializeShader(pDesc->PS, &shader, &same)) &&
++              !SM50Compile(shader, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&rootsig), ("ps_main" + name).c_str(), &code, &error) && code)
++            SM50GetCompiledBitcode(code, &out);
++          if (out.Data && out.Size) {
++            WMT::Reference<WMT::Error> refused;
++            front_func = metal.newLibrary(WMT::MakeDispatchData(out.Data, out.Size), refused).newFunction(("ps_main" + name).c_str());
++            front_handle = front_func.handle;
++            front_cache.compiled(out, {}, front_func, same);
++          }
++        }
++        if (!front_handle)
++          CountFront(false);
++      }
++#endif
+     }
+ 
+     // A pixel cache hit can leave a cold vertex stage to finish.
+@@ -909,6 +974,14 @@ public:
+         ERR("Failed to create PSO: ", err.description().getUTF8String());
+         return E_FAIL;
+       }
++#if UINTPTR_MAX == UINT64_MAX
++      if (front_handle) {
++        info.fragment_function = front_handle;
++        WMT::Reference<WMT::Error> refused;
++        front = metal.newRenderPipelineState(info, refused);
++        CountFront(bool(front));
++      }
++#endif
+     }
+ 
+     // DSSO

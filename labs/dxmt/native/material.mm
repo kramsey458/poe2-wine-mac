@@ -15,21 +15,45 @@ static id<MTLDevice> gpu;
 static id<MTLCommandQueue> q;
 static id<MTLFunction> vertex;
 static id<MTLTexture> outRT[2], samples[3];
-static id<MTLBuffer> coeff, rows, params, srvs, samps;
+static id<MTLBuffer> coeff, rows, params, srvs[2], samps; // The second table is for near zeros.
 static id<MTLSamplerState> linearRepeat;
-static const MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
+static MTLPixelFormat formats[] = {MTLPixelFormatRG11B10Float, MTLPixelFormatRGBA8Unorm};
 struct Record {
-  uint64_t ptr, len, reserved, zero;
+  uint64_t ptr, len, third, fourth;
 };
-template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N]) {
-  auto buf = [gpu newBufferWithLength:sizeof(table) + 32 options:MTLResourceStorageModeShared];
+constexpr size_t zeroBytes = 2048, poisonBytes = 64;
+// Structured data as the driver allocates it, with zeros for one record of the
+// largest legal stride behind it. Poison follows them.
+static id<MTLBuffer> padded(const void *data, size_t length) {
+  auto b = [gpu newBufferWithLength:length + zeroBytes + poisonBytes options:MTLResourceStorageModeShared];
+  if (!b || !b.gpuAddress || length % 4)
+    return nil;
+  memcpy(b.contents, data, length);
+  memset((char *)b.contents + length, 0, zeroBytes);
+  memset((char *)b.contents + length + zeroBytes, 0xab, poisonBytes);
+  return b;
+}
+static Record structured(id<MTLBuffer> b, size_t offset, size_t length) {
+  return {b.gpuAddress + offset, length, 0, (b.length - zeroBytes - poisonBytes - offset) / 4};
+}
+// Zeros for one record of the largest legal stride follow the table. Poison
+// after them exposes a read that runs past the end. As in the driver, the
+// fourth word leads to them. For near zeros it is the distance to those behind
+// the buffer, from the start in the third word. That is the pointer again, or
+// for a null view the zeros after the table.
+template <unsigned long N> static id<MTLBuffer> makeTable(Record (&table)[N], bool near = false) {
+  auto buf = [gpu newBufferWithLength:sizeof(table) + zeroBytes + poisonBytes options:MTLResourceStorageModeShared];
   if (!buf || !buf.gpuAddress)
     return nil;
   auto *dest = (Record *)buf.contents;
   memcpy(dest, table, sizeof(table));
-  memset(dest + N, 0, 32);
+  memset(dest + N, 0, zeroBytes);
+  memset((char *)(dest + N) + zeroBytes, 0xab, poisonBytes);
   for (unsigned k = 0; k < N; k++)
-    dest[k].zero = buf.gpuAddress + sizeof(table);
+    if (near)
+      dest[k].third = table[k].fourth ? table[k].ptr : buf.gpuAddress + sizeof(table);
+    else
+      dest[k].fourth = buf.gpuAddress + sizeof(table);
   return buf;
 }
 struct Root {
@@ -59,8 +83,7 @@ static NSData *readShader(NSString *base, NSString *ext) {
   check(b.length >= 44 && b.length <= 1 << 20 && memcmp(b.bytes, "DXBC", 4) == 0, "shader file");
   return b;
 }
-static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
-                                           NSData **capture = nullptr, bool quads = false) {
+static id<MTLFunction> translate(NSString *base, uint32_t flags, bool words, NSData **capture = nullptr) {
   const char *name = "ps_material";
   auto bin = readShader(base, @"bin"), rs = readShader(base, @"sig");
   sm50_shader_t s = nullptr;
@@ -69,9 +92,7 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   int rc = SM50Initialize(bin.bytes, bin.length, &s, &ref, &err);
   converted(rc, err);
   SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, SM50_SHADER_METAL_310, {}};
-  common.flags = SM50_SHADER_FLAG((grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) |
-                                  (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
-                                  (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0));
+  common.flags = SM50_SHADER_FLAG(flags);
   SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common,
                                        SM50_SHADER_PSO_PIXEL_SHADER,
                                        ~0u,
@@ -93,22 +114,40 @@ static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool wo
   if (capture)
     *capture = [NSData dataWithBytes:bits.Data length:bits.Size];
   auto data = dispatch_data_create(bits.Data, bits.Size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  printf("strategy %s, %llu bytes\n", quads ? "quads" : loops ? "expanded" : grouped ? "groups" : "base",
+  printf("strategy %s, %llu bytes\n",
+         flags & SM50_SHADER_FLAG_ZERO_ALPHA       ? "zero alpha"
+         : flags & SM50_SHADER_FLAG_EARLY_DISCARD  ? "early"
+         : flags & SM50_SHADER_FLAG_SRV_NEAR_ZERO  ? "near"
+         : flags & SM50_SHADER_FLAG_SRV_RECORD_ROW ? "records"
+         : flags & SM50_SHADER_FLAG_QUAD_EXIT    ? "quads"
+         : flags & SM50_SHADER_FLAG_PIXEL_LOOPS  ? "expanded"
+         : flags & SM50_SHADER_FLAG_SRV_ZERO_ROW ? "groups"
+                                                 : "base",
          (unsigned long long)bits.Size);
   SM50DestroyBitcode(obj);
   SM50Destroy(s);
   NSError *e = nil;
   auto lib = [gpu newLibraryWithData:data error:&e];
   check(lib != nil, "AIR library", e);
+  auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+  check(fn != nil, "fragment");
+  return fn;
+}
+static id<MTLRenderPipelineState> pipeline(NSString *base, bool grouped, bool words = false, bool loops = false,
+                                           NSData **capture = nullptr, bool quads = false, bool records = false,
+                                           bool near = false, bool early = false) {
+  const uint32_t flags = (grouped ? SM50_SHADER_FLAG_SRV_ZERO_ROW : 0) | (loops ? SM50_SHADER_FLAG_PIXEL_LOOPS : 0) |
+                         (quads ? SM50_SHADER_FLAG_QUAD_EXIT : 0) | (records ? SM50_SHADER_FLAG_SRV_RECORD_ROW : 0) |
+                         (near ? SM50_SHADER_FLAG_SRV_NEAR_ZERO : 0) | (early ? SM50_SHADER_FLAG_EARLY_DISCARD : 0);
+  NSError *e = nil;
   auto d = [MTLRenderPipelineDescriptor new];
-  if ([base isEqualToString:@"depth"])
+  if ([base isEqualToString:@"depth"] || [base isEqualToString:@"factor-depth"])
     d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
   d.vertexFunction = vertex;
-  d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-  check(d.fragmentFunction != nil, "fragment");
+  d.fragmentFunction = translate(base, flags, words, capture);
   d.supportIndirectCommandBuffers = YES;
   for (int i = 0; i < 2; i++)
-    d.colorAttachments[i].pixelFormat = MTLPixelFormat(ps.pixel_formats[i]);
+    d.colorAttachments[i].pixelFormat = !words ? formats[i] : i ? MTLPixelFormatInvalid : MTLPixelFormatRGBA32Uint;
   auto p = [gpu newRenderPipelineStateWithDescriptor:d error:&e];
   check(p != nil, "PSO", e);
   return p;
@@ -124,10 +163,8 @@ static id<MTLBuffer> populate(unsigned count) {
   std::vector<float> values(count);
   for (auto &x : values)
     x = (next32() >> 8) * 0x1p-24f;
-  auto b = [gpu newBufferWithBytes:values.data()
-                            length:values.size() * 4
-                           options:MTLResourceStorageModeShared];
-  check(b && b.gpuAddress, "buffer");
+  auto b = padded(values.data(), values.size() * 4);
+  check(b != nil, "buffer");
   return b;
 }
 static void setup() {
@@ -183,12 +220,13 @@ static void setup() {
   coeff = populate(1024 * 4);
   rows = populate(1024 * 3);
   params = populate(128 * 4);
-  records[3] = {coeff.gpuAddress, coeff.length, 0, 0};
-  records[4] = {rows.gpuAddress, rows.length, 0, 0};
-  srvs = makeTable(records);
-  check(srvs && samps, "descriptor tables");
+  records[3] = structured(coeff, 0, 1024 * 4 * 4);
+  records[4] = structured(rows, 0, 1024 * 3 * 4);
+  for (int i = 0; i < 2; i++)
+    srvs[i] = makeTable(records, i);
+  check(srvs[0] && srvs[1] && samps, "descriptor tables");
 }
-static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3) {
+static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigned seed = 3, bool near = false) {
   @autoreleasepool {
     auto cb = [q commandBuffer];
     auto desc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -204,11 +242,11 @@ static double measure(id<MTLRenderPipelineState> p, int mode, int steps, unsigne
     float rate = mode == 2 ? .18f : 1.f;
     Root root{{rate / W, rate / H, th[0], .5f},
               {seed, 11u, 0, 0},
-              srvs.gpuAddress,
+              srvs[near].gpuAddress,
               samps.gpuAddress,
               params.gpuAddress};
     memcpy(root.mode + 2, th + 1, 8);
-    id<MTLResource> inputs[] = {srvs, samps, coeff, rows, params, samples[0], samples[1], samples[2]};
+    id<MTLResource> inputs[] = {srvs[near], samps, coeff, rows, params, samples[0], samples[1], samples[2]};
     for (int i = 0; i < steps; i++) {
       auto enc = [cb renderCommandEncoderWithDescriptor:desc];
       [enc setRenderPipelineState:p];
@@ -262,6 +300,10 @@ static double median(std::vector<double> &v) {
 }
 #include "views.hpp"
 #include "edges.hpp"
+#include "factor.hpp"
+#include "rows.hpp"
+#include "overlap.hpp"
+#include "faded.hpp"
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, nullptr);
@@ -273,19 +315,46 @@ int main(int argc, char **argv) {
       return verifyViews(name);
     if ([@[@"edges", @"wave", @"depth", @"early"] containsObject:name])
       return verifyEdges(name);
+    if ([name hasPrefix:@"factor"])
+      return verifyFactor(name, argc == 3);
+    if ([name isEqualToString:@"rows"])
+      return verifyRows(name);
+    if ([name hasPrefix:@"overlap"] || [name hasPrefix:@"forward"])
+      return verifyOverlap(name, argc == 3);
+    if ([name hasPrefix:@"faded"])
+      return verifyFaded(name, argc == 3);
+    if ([name isEqualToString:@"short"]) {
+      // No record here is longer than 32 bytes, so nothing may change. The
+      // new flag must also do nothing unless grouped reads are enabled.
+      NSData *out[4]{};
+      for (int i = 0; i < 4; i++) {
+        NSData *air = nil;
+        pipeline(name, i > 1, false, false, &air, false, i & 1);
+        out[i] = air;
+      }
+      check([out[0] isEqualToData:out[1]] && [out[2] isEqualToData:out[3]], "short records changed AIR");
+      check(![out[0] isEqualToData:out[2]], "grouped reads missing");
+      NSData *air = nil;
+      pipeline(name, false, false, false, &air, false, false, true);
+      check([out[0] isEqualToData:air], "near zeros need grouped reads");
+      return 0;
+    }
     check([@[ @"layer", @"strict", @"records", @"records-strict", @"stress", @"loop", @"loop-strict",
               @"loop-eight", @"loop-nine", @"loop-varying", @"loop-fixed", @"loop-even",
-              @"quad", @"quad-strict", @"quad-records", @"quad-loop" ]
+              @"quad", @"quad-strict", @"quad-records", @"quad-loop", @"whole", @"whole-strict",
+              @"near", @"near-strict", @"near-short", @"near-loop" ]
               containsObject:name], "unknown fixture");
     bool loops = [name hasPrefix:@"loop"];
     bool quads = [name hasPrefix:@"quad"];
+    bool whole = [name hasPrefix:@"whole"]; // Grouped reads and quad exits in both arms.
+    bool near = [name hasPrefix:@"near"]; // The same, with another way to read zeros.
     bool fixed = [name isEqualToString:@"loop-fixed"];
     bool even = [name isEqualToString:@"loop-even"];
     bool skipped = [name isEqualToString:@"loop-eight"] || fixed || even;
     unsigned start = [name isEqualToString:@"loop-eight"] ? 1 : [name isEqualToString:@"loop-nine"] ? 2 : 4;
     NSData *baseline = nil, *candidate = nil;
-    id<MTLRenderPipelineState> p[] = {pipeline(name, loops || quads, false, false, &baseline),
-                                      pipeline(name, true, false, loops, &candidate, quads)};
+    id<MTLRenderPipelineState> p[] = {pipeline(name, loops || quads || whole || near, false, false, &baseline, whole || near),
+                                      pipeline(name, true, false, loops, &candidate, quads || whole || near, whole, near)};
     if (skipped)
       check([baseline isEqualToData:candidate], "skipped loop changed AIR");
     unsigned errors = 0;
@@ -296,7 +365,7 @@ int main(int argc, char **argv) {
                [name isEqualToString:@"loop-varying"] ? i : fixed ? 12 : seed + start);
       for (int m = 0; m < 3; m++)
         for (int r : {0, 1}) {
-          measure(p[r], m, 1, seed);
+          measure(p[r], m, 1, seed, near && r);
           errors += compare(m, r);
         }
     }
@@ -311,7 +380,7 @@ int main(int argc, char **argv) {
         double interval = 0;
         for (int k : {0, 1, 1, 0}) {
           int v = k ^ (rep & 1);
-          auto us = measure(p[v], m, 3);
+          auto us = measure(p[v], m, 3, 3, near && v);
           if (rep >= 0)
             data[v].push_back(us);
           interval += (v ? -1 : 1) * us * .5;
