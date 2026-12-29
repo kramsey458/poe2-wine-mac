@@ -184,10 +184,11 @@ In the game, one or two such clears stand in most frames of a fight, right in fr
 
 [Patch 92](patches/92-drawn-clears.patch) adds a triangle that writes nothing. The clear then has a pixel stage, the wait stays there, and later vertices run beside the earlier pixels. Set `DXMT_LAB_DRAWN_CLEARS=1` together with [`DXMT_LAB_VERTEX_WAITS=1`](#vertices-behind-a-clear) and [`DXMT_LAB_EVEN_STARTS=1`](#even-starts). It is off by default.
 
+- It leaves a clear alone if its color has a -0 or a negative NaN, because a draw would change their bits.
 - It only acts on a clear of a whole `R16G16B16A16_FLOAT` target that Metal compresses, so with `DXMT_LAB_COLOR=1`. No other clear in our recordings stopped the vertices. A clear that a draw follows into the same target was never affected.
 - Without the stop, vertices could run far ahead, and frames would start late again. So the rule of even starts begins at this clear, and without that rule the patch does nothing.
 - The pass takes some 10 to 60 microseconds of pixel time instead of none, depending on the size of the target. If only few vertices follow, this can cost more than it gains.
-- It adds one small pipeline for the whole launch, made with the queue, and no shaders.
+- It adds one small pipeline for each direct queue, made with the queue, and no shaders.
 - `abba` takes turns of 11 presents, without, with, with, without, for [a comparison within one launch](Capture.md#compare-a-shader-patch-within-one-launch).
 
 How much it gains depends on the vertex shaders. Vertices beside pixels are not free. In a larger version of the Metal program, light vertices saved 70 to 80 % of their time this way. With vertex shaders built like those of the game's large effect meshes, it was 36 to 57 %, and with calculations alone only 8 to 17 %, because then they just take the cores away from the pixels. **The gain in a real fight has not been measured.**

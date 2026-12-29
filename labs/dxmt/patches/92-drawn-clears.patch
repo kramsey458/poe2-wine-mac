@@ -1,6 +1,14 @@
 --- a/src/d3d12/d3d12_command_encoder.hpp
 +++ b/src/d3d12/d3d12_command_encoder.hpp
-@@ -460,6 +460,29 @@ struct ShaderAbba {
+@@ -26,6 +26,7 @@
+ #include "util_svector.hpp"
+ #include "log/log.hpp"
+ #include <atomic>
++#include <cmath>
+ #include <cstdint>
+ #include <vector>
+ 
+@@ -460,6 +461,32 @@ struct ShaderAbba {
    }
  };
  
@@ -22,7 +30,10 @@
 +  }
 +  // One format and one sample, so that one pipeline from the start of the queue is enough.
 +  static constexpr WMTPixelFormat Format = WMTPixelFormatRGBA16Float;
-+  static bool stops(const Texture &target) {
++  static bool stops(const Texture &target, const WMTClearColor &color) {
++    // With a draw, Metal drops the sign of -0 and of NaN.
++    for (const double value : {color.r, color.g, color.b, color.a})
++      if (std::signbit(value) && !(value < 0)) return false;
 +    return target.pixelFormat() == Format && target.sampleCount() == 1 && !(target.usage() & WMTTextureUsagePixelFormatView);
 +  }
 +};
@@ -101,7 +112,7 @@
                seeded = true;
                if (timing_) scope.inflight.stats.kept_clears += keep;
              }
-+            if (draw_clears && !data->clear_dsv && DrawnClears::stops(*data->attachment->allocation->descriptor)) {
++            if (draw_clears && !data->clear_dsv && DrawnClears::stops(*data->attachment->allocation->descriptor, data->color)) {
 +              const bool turns = DrawnClears::mode() == DrawnClears::Turns;
 +              if (!turns) {
 +                encoder.setRenderPipelineState(drawn_clear_);

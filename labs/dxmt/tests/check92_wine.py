@@ -3,8 +3,9 @@
 
 It uses the folder that check81_wine.py setup made, with a build that has patch 92.
 check   offscreen: the same pixels with every value of the option, and how many clears got a draw. Only a clear of a
-        compressed target may get one, and only beside even starts, which must begin to hold vertices there. Two runs
-        have Metal's own validation on, which ends the program at the first call that breaks a rule.
+        compressed target may get one, not in a color that a draw would change, and only beside even starts, which must
+        begin to hold vertices there. Two runs have Metal's own validation on, which ends the program at the first call
+        that breaks a rule.
 window  with a Present after each frame, in a window that is never shown. The recording must show that without the draw
         the clear starts only after all earlier pixels, and with it long before. With abba, the frames must follow the
         order that shader_abba.py expects. "busy" also has many light vertices behind the clear. There, the frames with
@@ -25,7 +26,7 @@ import shader_abba
 COLOR = dict(DXMT_LAB_COLOR="1")  # Without it no target is compressed.
 BASE = {**even.LEAD, **even.WAITS, **COLOR}
 DRAWN = "DXMT_LAB_DRAWN_CLEARS"
-MODES = ("quick", "layer", "both", "placed", "viewed", "samples")
+MODES = ("quick", "layer", "both", "placed", "viewed", "samples", "signed")
 VALID = dict(MTL_DEBUG_LAYER="1", METAL_DEVICE_WRAPPER_TYPE="1")
 # Three frames without a Present, so the rule of even starts stays on after the first clear with a draw. Behind that one come 14
 # passes, or 16 with the marked pair of "both". Later frames also have the 9 in front of it. Without the draw, the marked pass of
@@ -52,6 +53,8 @@ def check(work, name):
             ("valid", "1", {DRAWN: "1", **VALID}, True), ("valid-abba", "1", {DRAWN: "abba", **VALID}, False)):
         text = even.launch(work, f"{name}-{arm}", starts, {**BASE, **extra})
         probe.require(("Metal API Validation Enabled" in text) == arm.startswith("valid"), f"{arm}: validation")
+        kept = re.findall(r"(?m)^EVEN12 signs of NaN kept (\d+) of (\d+)\r?$", text)
+        probe.require(len(kept) == 1 and (arm == "plain" or kept[0][0] == kept[0][1]), f"{arm}: signs of NaN {kept}")
         drawn, held = counts(text, "LABDRAWN"), counts(text, "LABEVEN")
         probe.require(set(MODES) <= set(drawn), f"{arm}: only {sorted(drawn)}")
         for mode in MODES:

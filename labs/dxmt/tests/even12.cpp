@@ -17,10 +17,12 @@
 #include <d3dcompiler.h>
 #include <dxgi1_5.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -65,7 +67,9 @@ uint4 next(V v) {
 }
 #endif
 #if defined(PS_LOOK)
-uint4 main(V v) : SV_Target0 { return uint4(light.Load(int3((int2)v.position.xy, 0)) * 4) + uint4(0, (uint2)v.position.xy, seed); }
+uint4 main(V v) : SV_Target0 {
+  return asuint(light.Load(int3((int2)v.position.xy, 0))) + uint4(0, (uint2)v.position.xy, seed);
+}
 #elif defined(PS_ONE)
 uint4 main(V v) : SV_Target0 { return next(v); }
 #elif defined(PS_TWO)
@@ -97,14 +101,15 @@ V main(uint id : SV_VertexID) {
 
 // The chain goes from A to B and back. Mark is what the marked pass draws into. A clear without a draw goes to one of the
 // last four, in memory of its own, on a heap, in memory of its own but open to unordered access, or with four samples, which
-// are then resolved into Quick. Seen gets its color.
+// are then resolved into Quick. Seen gets its color. "signed" compares the bytes of Quick itself, because a shader does not
+// see the sign of a NaN. Metal keeps that sign only if the target is compressed, so its count has a line of its own.
 enum { A, B, Mark, Extra, Seen, Quick, Placed, Viewed, Samples, Images };
 constexpr UINT Layer = Images + slots, Targets = Layer + 1;  // Behind the back buffers: Quick as an array of one image.
 enum { Small, Large, Depths };       // 64 and 128 pixels wide
 struct Step {
   enum Kind { Draw, Depth, Clear, Lone, Look } kind = Draw;
   int to = A, from = B;
-  bool clear = false, two = false, read = false, apart = false, layer = false, busy = false;
+  bool clear = false, two = false, read = false, apart = false, layer = false, busy = false, odd = false;
   int depth = -1;
   bool clearDepth = false, drawDepth = true;
   enum Cut { None, NewList, Submit } cut = None;
@@ -115,9 +120,10 @@ constexpr Mode modes[] = {
   {"kept", 9, 12}, {"two", 9, 12}, {"size", 9, 12}, {"colored", 9, 12}, {"cleared", 9, 12}, {"between", 9, 12},
   {"undrawn", 9, 12}, {"alone", 9, 12}, {"flat", 9, 12}, {"apart", 9, 12},
   {"quick", 9, 12}, {"layer", 9, 12}, {"both", 9, 12}, {"placed", 9, 12}, {"viewed", 9, 12}, {"samples", 9, 12},
+  {"signed", 9, 12},
 };
 constexpr Mode windowed = {"window", 30, 26}, clears = {"quick", 30, 26};
-static bool lone(const std::string &name) { return name == "quick" || name == "layer" || name == "both" || name == "placed" || name == "viewed" || name == "samples"; }
+static bool lone(const std::string &name) { return name == "quick" || name == "layer" || name == "both" || name == "placed" || name == "viewed" || name == "samples" || name == "signed"; }
 static bool marks(const std::string &name) { return !lone(name) || name == "both"; }
 static UINT compared(const std::string &name) { return 1 + UINT(marks(name)) + UINT(lone(name)); }  // The last image, Mark and Seen, if drawn.
 
@@ -166,6 +172,7 @@ static std::vector<Step> plan(const Mode &m) {
     c.kind = Step::Lone;
     c.to = name == "placed" ? Placed : name == "viewed" ? Viewed : name == "samples" ? Samples : Quick;
     c.layer = name == "layer";
+    c.odd = name == "signed";
     steps.push_back(c);
     chain();
     steps.back().busy = true;
@@ -196,6 +203,7 @@ struct Probe {
   std::vector<ComPtr<List>> lists;
   HANDLE event = nullptr;
   UINT64 ticket = 0, last[slots] = {};
+  UINT signs = 0;  // NaN that kept theirs
 
   static D3D12_CPU_DESCRIPTOR_HANDLE handle(ID3D12Device *d, ID3D12DescriptorHeap *h, UINT i) {
     auto at = h->GetCPUDescriptorHandleForHeapStart();
@@ -357,8 +365,19 @@ struct Probe {
   void finish() { OK(queue->Signal(fence.Get(), ++ticket)); wait(ticket); }
 
   static UINT seed(UINT frame, UINT step) { return 1000 * frame + 7 * step + 5; }
-  // The color of a clear without a draw. A half float holds it exactly, and so does the integer that "look" makes of it.
-  static std::array<FLOAT, 4> light(UINT frame, UINT step) { const UINT n = seed(frame, step) % 997; return {FLOAT(n) / 4, FLOAT(n % 61) / 2, .75f, FLOAT(n % 13)}; }
+  // The color of a clear without a draw. A half float holds it exactly. odd: a draw in the pass would lose one of the signs.
+  static std::array<FLOAT, 4> light(UINT frame, UINT step, bool odd) {
+    const UINT n = seed(frame, step) % 997;
+    if (!odd) return {FLOAT(n) / 4, FLOAT(n % 61) / 2, -.75f, FLOAT(n % 13)};
+    if (frame % 3 == 2) return {.5f, -std::numeric_limits<FLOAT>::quiet_NaN(), 1.f, -2.f};
+    return {frame % 3 ? 0.f : -0.f, -0.f, frame % 3 ? 0.f : -0.f, frame % 3 ? 0.f : -0.f};
+  }
+  static UINT bits(FLOAT v) { UINT n; std::memcpy(&n, &v, 4); return n; }
+  // For the values that light gives. Every NaN becomes one of two, with or without its sign.
+  static uint16_t half(FLOAT v) {
+    const UINT n = bits(v), sign = n >> 16 & 0x8000, rest = n & 0x7fffffff;
+    return uint16_t(sign | (rest > 0x7f800000 ? 0x7e00 : rest ? (rest >> 13) - (112 << 10) : 0));
+  }
   static Words tint(UINT frame, UINT step) { const UINT n = seed(frame, step); return {n, n + 1, 2 * n, 3 * n}; }
 
   void draw(List *cmd, const char *pso, int from, UINT frame, UINT step, UINT size, UINT width) {
@@ -394,7 +413,7 @@ struct Probe {
         continue;
       }
       if (s.kind == Step::Lone) {
-        cmd->ClearRenderTargetView(s.layer ? rtv(Layer) : to[0], light(f, i).data(), 0, nullptr);
+        cmd->ClearRenderTargetView(s.layer ? rtv(Layer) : to[0], light(f, i, s.odd).data(), 0, nullptr);
         if (s.to == Samples) {
           auto *quick = images[Quick].Get(), *samples = images[Samples].Get();
           transition(cmd, samples, target, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
@@ -451,14 +470,15 @@ struct Probe {
       transition(cmd, shows, target, D3D12_RESOURCE_STATE_PRESENT);
     }
     for (UINT n = 0; copy >= 0 && n < 3; ++n) {
-      ID3D12Resource *image = images[n == 2 ? int(Seen) : n ? int(Mark) : result].Get();
+      const bool odd = n == 2 && std::any_of(steps.begin(), steps.end(), [](const Step &s) { return s.odd; });
+      ID3D12Resource *image = images[odd ? int(Quick) : n == 2 ? int(Seen) : n ? int(Mark) : result].Get();
       transition(cmd, image, target, src);
       D3D12_TEXTURE_COPY_LOCATION from{}, to{};
       from.pResource = image;
       from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       to.pResource = readback.Get();
       to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-      to.PlacedFootprint = {UINT64(3 * copy + n) * imageBytes, {words, side, side, 1, pitch}};
+      to.PlacedFootprint = {UINT64(3 * copy + n) * imageBytes, {odd ? DXGI_FORMAT_R16G16B16A16_FLOAT : words, side, side, 1, pitch}};
       cmd->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
       transition(cmd, image, src, target);
     }
@@ -481,9 +501,10 @@ struct Probe {
         continue;  // Nothing reads what "colored" draws next to its depth.
       }
       if (s.kind == Step::Lone || s.kind == Step::Look) {
-        const auto c = light(f, i - 2);  // The clear is two steps in front of the pass that reads it.
+        const auto c = light(f, i - 2, s.odd);  // The clear is two steps in front of the pass that reads it.
         for (UINT y = 0; s.kind == Step::Look && y < side; ++y)
-          for (UINT x = 0; x < side; ++x) im[Seen][y * side + x] = {UINT(c[0] * 4), UINT(c[1] * 4) + x, UINT(c[2] * 4) + y, UINT(c[3] * 4) + n};
+          for (UINT x = 0; x < side; ++x) im[Seen][y * side + x] = {bits(c[0]), bits(c[1]) + x, bits(c[2]) + y, bits(c[3]) + n};
+        if (s.odd) im[Quick].assign(side * side, {half(c[0]), half(c[1]), half(c[2]), half(c[3])});
         continue;
       }
       if (s.kind == Step::Clear || s.clear) im[size_t(s.to)].assign(side * side, t);
@@ -507,10 +528,22 @@ struct Probe {
     UINT wrong = 0;
     for (UINT n = 0; n < 3; ++n) {
       if ((n == 1 && !marks(name)) || (n == 2 && !lone(name))) continue;
-      const Image &want = im[size_t(n == 2 ? int(Seen) : n ? int(Mark) : result)];
+      const bool odd = n == 2 && !std::strcmp(name, "signed");
+      const Image &want = im[size_t(odd ? int(Quick) : n == 2 ? int(Seen) : n ? int(Mark) : result)];
       for (UINT i = 0; i < side * side; ++i) {
         Words got;
-        std::memcpy(got.data(), p + (3 * copy + n) * imageBytes + 16 * i, 16);
+        const BYTE *image = p + (3 * copy + n) * imageBytes;
+        if (odd) {
+          uint16_t v[4];
+          std::memcpy(v, image + i / side * pitch + i % side * 8, 8);
+          for (UINT k = 0; k < 4; ++k) {
+            const bool nan = (v[k] & 0x7fff) > 0x7c00;
+            got[k] = nan ? 0xfe00 : v[k];
+            signs += nan && v[k] & 0x8000;
+          }
+        } else {
+          std::memcpy(got.data(), image + 16 * i, 16);
+        }
         if (got != want[i] && wrong++ < 3)
           std::printf("wrong %s frame %u image %u at %u,%u: %u %u %u %u instead of %u %u %u %u\n", name, f, n, i % side, i / side,
                       got[0], got[1], got[2], got[3], want[i][0], want[i][1], want[i][2], want[i][3]);
@@ -532,6 +565,7 @@ struct Probe {
       const int result = simulate(steps, f, im);
       wrong += compare(m.name, f, f, im, result);
     }
+    if (steps[m.before + 1].odd) std::printf("EVEN12 signs of NaN kept %u of %u\n", signs, side * side);
     std::printf("EVEN12 %s pixels %u wrong %u\n", m.name, frames * compared(m.name) * side * side, wrong);
     std::fflush(stdout);
     queue.Reset();  // The driver writes its counts now, after this line.
