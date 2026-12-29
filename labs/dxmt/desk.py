@@ -328,6 +328,10 @@ def unfinished(folder, engine):
         return None
     trial, play = Path(item["profile"]).parent, reviewed_play()
     need(trial.parent == folder and trial.name.startswith("trial-"), "Unexpected unfinished profile.")
+    saved = [path for path in folder.glob("*.json") if re.fullmatch("[0-9a-f]{64}", path.stem) or path.name in (CURRENT, PENDING)]
+    if any(entry["profile"] == item["profile"] for path in saved for entry in read(path)):
+        (folder / UNFINISHED).unlink()  # It was finished and saved, so it may hold a sign-in. Leave it alone.
+        return None
     try:
         data = play.verify_stamp(trial / "driver-build" / play.STAMP, item["sha256"])
         play.require(play.digests(play.outputs(trial / "driver-build")) == data["sha256"]
