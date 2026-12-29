@@ -2,6 +2,7 @@
 """Offline tests of "Play PoE 2.command". Invented home folders and tools. No download, build, Wine, window or game."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -90,11 +91,9 @@ class Case(unittest.TestCase):
     def command(self, name, cmd):
         """What the real script would leave behind. A cut leaves half of it."""
         s, text = self.s, " ".join(cmd)
-        what = next(w for key, w in (("venv", "venv"), ("pip", "pip"), ("download(", "file"), (" clone ", "clone"), (" checkout ", "checkout"),
+        what = next(w for key, w in (("venv", "venv"), ("pip", "pip"), ("oneclick.fetch", "files"), (" clone ", "clone"), (" checkout ", "checkout"),
                                      (" submodule ", "submodule"), ("engine/build.py", "wine"), ("llvm.py", "llvm"), ("desk.py bundle", "bundle"),
                                      ("desk.py check", "keep"), ("desk.py refresh", "refresh"), ("desk.py recover", "recover")) if key in text)
-        if what == "file":
-            what += " " + Path(cmd[-2]).name.split("-")[0]
         self.calls.append(what)
         if what in self.fail:
             return Job(1)
@@ -109,8 +108,10 @@ class Case(unittest.TestCase):
         elif what == "pip":
             self.assertIn("--require-hashes", cmd)
             put(s.inputs / "tools/ninja")
-        elif what.startswith("file"):
-            put(Path(cmd[-3]) if stop else Path(cmd[-2]))
+        elif what == "files":
+            for path, url, sha in json.loads(cmd[-2]):
+                path = Path(path)
+                put(path.with_name("." + path.name + ".part") if stop else path)
         elif what == "clone":
             self.assertFalse(os.path.lexists(s.inputs / "dxmt-upstream"))
             put(s.inputs / "dxmt-upstream/source", "cloned")
@@ -138,7 +139,7 @@ class Case(unittest.TestCase):
 
 
 class First(Case):
-    ALL = ["venv", "pip", "file dxc.zip", "file llvm", "clone", "checkout", "submodule", "wine", "llvm", "bundle", "keep"]
+    ALL = ["venv", "pip", "files", "clone", "checkout", "submodule", "wine", "llvm", "bundle", "keep"]
 
     def test_one_double_click_does_everything_and_the_next_one_only_starts(self):
         self.go()
@@ -165,14 +166,14 @@ class First(Case):
                 self.calls.clear()
                 self.go()
                 # A cut-off result is made again from its beginning. Finished ones before it stay.
-                first = {"pip": 0, "checkout": 4, "submodule": 4, "llvm": 7}.get(what, n)
+                first = {"pip": 0, "checkout": 3, "submodule": 3, "llvm": 6}.get(what, n)
                 self.assertEqual(self.calls, self.ALL[first:])
                 self.assertEqual(self.started, [(oneclick.REPO, A)])
                 self.assertFalse(list(self.home.glob("DXMTInputs/*-old-*")))
                 self.assertFalse(list(self.home.glob("DXMTInputs/.*.unfinished")))
 
     def test_a_failed_command_says_what_to_do_and_the_next_run_repeats_it(self):
-        for what, words in (("pip", "internet"), ("file dxc.zip", "internet"), ("submodule", "internet"), ("wine", "Wine could not"),
+        for what, words in (("pip", "internet"), ("files", "internet"), ("submodule", "internet"), ("wine", "Wine could not"),
                             ("llvm", "translator could not"), ("bundle", "could not be finished")):
             with self.subTest(what):
                 shutil.rmtree(self.home / "DXMTInputs", ignore_errors=True)
@@ -204,7 +205,7 @@ class First(Case):
             (inputs / name).parent.mkdir(parents=True, exist_ok=True)
             (inputs / name).write_text(text)
         self.go()
-        self.assertEqual(self.calls, ["wine", "bundle", "keep"])
+        self.assertEqual(self.calls, ["files", "wine", "bundle", "keep"])
         old, = inputs.glob("grid-wine-old-*")
         self.assertEqual((old / "engine").read_text(), "broken")
 
@@ -408,6 +409,35 @@ class Mac(Case):
         self.home.mkdir()
         with self.assertRaisesRegex(Stop, "special character"):
             self.check()
+
+
+class Download(unittest.TestCase):
+    def test_a_crawling_connection_is_replaced_and_every_file_is_checked(self):
+        for codes, patient in (([28, 56, 0], False), ([0], False), ([28] * 5, True), ([22], True), ([0, "bad"], True)):
+            with self.subTest(codes), tempfile.TemporaryDirectory() as tmp:
+                path, runs, calls = Path(tmp).resolve() / "file.zip", [], []
+                def run(cmd):
+                    part = cmd[cmd.index("-o") + 1]
+                    self.assertEqual((part.name, cmd[cmd.index("-C") + 1], cmd[-1]), (".file.zip.part", "-", "https://host/file.zip"))
+                    runs.append(part)
+                    code = codes[len(runs) - 1]
+                    part.write_text("half" if code or "bad" in codes else "good")
+                    return SimpleNamespace(returncode=code)
+                def slow(url, part, sha):
+                    calls.append(url)
+                    part.write_text("good")
+                assemble = SimpleNamespace(download=slow, digest=lambda part: part.read_text(), MAX_BYTES=9)
+                build = SimpleNamespace(downloads=lambda cache, win64_only: calls.append((cache, win64_only)))
+                with patch.dict(sys.modules, assemble=assemble, build=build), patch.object(subprocess, "run", side_effect=run):
+                    oneclick.fetch([(str(path), "https://host/file.zip", "good")], "")
+                    self.assertEqual((path.read_text(), calls), ("good", ["https://host/file.zip"] if patient else []))
+                    self.assertEqual(len(runs), len([c for c in codes if c != "bad"]))
+                    oneclick.fetch([], tmp)
+                    self.assertEqual(calls[-1], (Path(tmp), True))
+
+    def test_the_real_functions_that_it_uses_exist(self):
+        code = "import sys; sys.path[:0] = sys.argv[1:]; import assemble, build; assemble.download, assemble.digest, assemble.MAX_BYTES, build.downloads"
+        subprocess.run([sys.executable, "-IB", "-c", code, str(HERE), str(oneclick.REPO / "engine")], check=True)
 
 
 class Command(unittest.TestCase):

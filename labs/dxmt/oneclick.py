@@ -6,6 +6,7 @@ make every check: engine/build.py, llvm.py, check_inputs.py, desk.py and play.py
 only after its script succeeded and its result passed those checks, so any interruption can simply continue.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import json
@@ -39,6 +40,38 @@ GAMES = ("Games/Path of Exile 2*", "Program Files*/Grinding Gear Games/Path of E
 SKIPPED = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public",
            "DXMTInputs", "PoE2Session", "PoE2Recordings"}
 NEED = dict(tools=1, downloads=1, builds=12, install=6)  # GiB that a step can use, rounded up.
+
+
+def fetch(files, cache):
+    """Download the missing release files, and what the Wine build needs into its cache. Runs in a process of its own."""
+    import assemble
+    import build
+    patient = assemble.download
+
+    def download(url, part, sha):
+        # Now and then one connection crawls while a new one is fast. Leave such a connection a few times and continue the
+        # file on another one. The builder's own function then finishes it at any speed and checks the whole file.
+        for _ in range(5):
+            code = subprocess.run(["/usr/bin/curl", "-q", "--proto", "=https", "-fsSL", "--connect-timeout", "20", "--speed-limit", "200000",
+                                   "--speed-time", "15", "--max-filesize", str(assemble.MAX_BYTES), "-C", "-", "-o", part, url]).returncode
+            if code not in (18, 28, 35, 52, 55, 56, 92):  # Too slow or cut off.
+                break
+        if code or assemble.digest(part) != sha:
+            patient(url, part, sha)
+
+    def one(path, url, sha):
+        part = Path(path).with_name("." + Path(path).name + ".part")
+        part.touch()
+        download(url, part, sha)
+        part.replace(path)
+
+    assemble.download = download
+    with ThreadPoolExecutor(3) as pool:  # One failure costs nothing that another one finished.
+        jobs = [pool.submit(one, *file) for file in files]
+        if cache:
+            jobs.append(pool.submit(build.downloads, Path(cache), True))
+    for job in jobs:
+        job.result()
 
 
 class Stop(Exception):
@@ -205,14 +238,11 @@ class Setup:
         self.step("Downloading the source code and the compiler")
         self.room("downloads")
         sorry, then = "A download did not finish.", "Check your internet connection. " + AGAIN
-        for path, url, sha in self.archives():
-            if self.good(self.checks.archive, self.play, path, sha):
-                continue
-            # The builder's own download function continues a partial file and checks the whole one.
-            code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from assemble import download; "
-                    "part = Path(sys.argv[3]); part.touch(); download(sys.argv[2], part, sys.argv[5]); part.replace(sys.argv[4])")
-            self.run("download", PYTHON, "-IB", "-c", code, self.repo / "engine", url,
-                     path.with_name("." + path.name + ".part"), path, sha, sorry=sorry, then=then)
+        files = [(str(path), url, sha) for path, url, sha in self.archives() if not self.good(self.checks.archive, self.play, path, sha)]
+        cache = "" if self.have_wine() else self.inputs / "cache"
+        if files or cache:
+            code = "import json, sys; sys.path[:0] = sys.argv[1:3]; import oneclick; oneclick.fetch(json.loads(sys.argv[3]), sys.argv[4])"
+            self.run("download", PYTHON, "-IB", "-c", code, self.lab, self.repo / "engine", json.dumps(files), cache, sorry=sorry, then=then)
         source = self.inputs / "dxmt-upstream"
         if not self.complete(source, self.check_source, source):
             self.fresh(source)
