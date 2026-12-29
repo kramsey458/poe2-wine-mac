@@ -96,8 +96,9 @@ V main(uint id : SV_VertexID) {
 )";
 
 // The chain goes from A to B and back. Mark is what the marked pass draws into. A clear without a draw goes to one of the
-// last three, in memory of its own, on a heap, or in memory of its own but open to unordered access. Seen gets its color.
-enum { A, B, Mark, Extra, Seen, Quick, Placed, Viewed, Images };
+// last four, in memory of its own, on a heap, in memory of its own but open to unordered access, or with four samples, which
+// are then resolved into Quick. Seen gets its color.
+enum { A, B, Mark, Extra, Seen, Quick, Placed, Viewed, Samples, Images };
 constexpr UINT Layer = Images + slots, Targets = Layer + 1;  // Behind the back buffers: Quick as an array of one image.
 enum { Small, Large, Depths };       // 64 and 128 pixels wide
 struct Step {
@@ -113,10 +114,10 @@ constexpr Mode modes[] = {
   {"plain", 9, 12}, {"soon", 2, 12}, {"lists", 9, 12}, {"submissions", 9, 12}, {"reader", 9, 12}, {"twice", 9, 12},
   {"kept", 9, 12}, {"two", 9, 12}, {"size", 9, 12}, {"colored", 9, 12}, {"cleared", 9, 12}, {"between", 9, 12},
   {"undrawn", 9, 12}, {"alone", 9, 12}, {"flat", 9, 12}, {"apart", 9, 12},
-  {"quick", 9, 12}, {"layer", 9, 12}, {"both", 9, 12}, {"placed", 9, 12}, {"viewed", 9, 12},
+  {"quick", 9, 12}, {"layer", 9, 12}, {"both", 9, 12}, {"placed", 9, 12}, {"viewed", 9, 12}, {"samples", 9, 12},
 };
 constexpr Mode windowed = {"window", 30, 26}, clears = {"quick", 30, 26};
-static bool lone(const std::string &name) { return name == "quick" || name == "layer" || name == "both" || name == "placed" || name == "viewed"; }
+static bool lone(const std::string &name) { return name == "quick" || name == "layer" || name == "both" || name == "placed" || name == "viewed" || name == "samples"; }
 static bool marks(const std::string &name) { return !lone(name) || name == "both"; }
 static UINT compared(const std::string &name) { return 1 + UINT(marks(name)) + UINT(lone(name)); }  // The last image, Mark and Seen, if drawn.
 
@@ -163,13 +164,13 @@ static std::vector<Step> plan(const Mode &m) {
   if (lone(name)) {
     Step c;
     c.kind = Step::Lone;
-    c.to = name == "placed" ? Placed : name == "viewed" ? Viewed : Quick;
+    c.to = name == "placed" ? Placed : name == "viewed" ? Viewed : name == "samples" ? Samples : Quick;
     c.layer = name == "layer";
     steps.push_back(c);
     chain();
     steps.back().busy = true;
     c.kind = Step::Look;
-    c.from = c.to;
+    c.from = c.to == Samples ? int(Quick) : c.to;
     c.to = Seen;
     steps.push_back(c);
   }
@@ -285,6 +286,7 @@ struct Probe {
     for (UINT i = 0; i < Images; ++i) {
       if (i == Quick) d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
       if (i == Viewed) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      if (i == Samples) d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, d.SampleDesc.Count = 4;
       if (i == Placed) {
         const D3D12_HEAP_DESC room{1 << 20, memory, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
         OK(device->CreateHeap(&room, IID_PPV_ARGS(&heap)));
@@ -300,6 +302,7 @@ struct Probe {
     layer.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
     layer.Texture2DArray.ArraySize = 1;
     device->CreateRenderTargetView(images[Quick].Get(), &layer, rtv(Layer));
+    d.SampleDesc.Count = 1;
     d.Format = DXGI_FORMAT_D32_FLOAT;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     for (UINT i = 0; i < Depths; ++i) {
@@ -392,7 +395,16 @@ struct Probe {
       }
       if (s.kind == Step::Lone) {
         cmd->ClearRenderTargetView(s.layer ? rtv(Layer) : to[0], light(f, i).data(), 0, nullptr);
-        transition(cmd, images[s.to].Get(), target, reads);
+        if (s.to == Samples) {
+          auto *quick = images[Quick].Get(), *samples = images[Samples].Get();
+          transition(cmd, samples, target, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+          transition(cmd, quick, target, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+          cmd->ResolveSubresource(quick, 0, samples, 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+          transition(cmd, samples, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, target);
+          transition(cmd, quick, D3D12_RESOURCE_STATE_RESOLVE_DEST, reads);
+        } else {
+          transition(cmd, images[s.to].Get(), target, reads);
+        }
         continue;
       }
       if (s.kind == Step::Look) {

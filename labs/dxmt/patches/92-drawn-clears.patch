@@ -20,10 +20,10 @@
 +    }();
 +    return value;
 +  }
-+  // One format, so that one pipeline from the start of the queue is enough.
++  // One format and one sample, so that one pipeline from the start of the queue is enough.
 +  static constexpr WMTPixelFormat Format = WMTPixelFormatRGBA16Float;
 +  static bool stops(const Texture &target) {
-+    return target.pixelFormat() == Format && !(target.usage() & WMTTextureUsagePixelFormatView);
++    return target.pixelFormat() == Format && target.sampleCount() == 1 && !(target.usage() & WMTTextureUsagePixelFormatView);
 +  }
 +};
 +
@@ -77,11 +77,11 @@
 +    if (trail_[0] && DrawnClears::mode()) {
 +      WMTRenderPipelineInfo info;
 +      WMT::InitializeRenderPipelineInfo(info);
-+      const auto vertices = device_->GetLib().getLibrary().newFunction("vs_clear_rt");
++      // A triangle over the whole target, like vs_clear_rt. That one also writes the array index, and these passes have no array length.
++      const auto vertices = device_->GetLib().getLibrary().newFunction("vs_present_quad");
 +      info.vertex_function = vertices;
 +      info.colors[0].pixel_format = DrawnClears::Format;
 +      info.colors[0].write_mask = 0;
-+      info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
 +      drawn_clear_ = metal_device.newRenderPipelineState(info, err);
 +      if (err || !drawn_clear_)
 +        return E_FAIL;
