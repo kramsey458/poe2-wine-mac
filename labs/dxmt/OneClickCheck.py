@@ -49,7 +49,7 @@ class Case(unittest.TestCase):
         self.out = enter(contextlib.redirect_stdout(io.StringIO()))
         for name in ("Popen", "run", "check_output"):
             enter(patch.object(subprocess, name, side_effect=AssertionError("external process")))
-        self.calls, self.started, self.cut, self.fail, self.recipe = [], [], None, set(), A
+        self.calls, self.started, self.cut, self.broken, self.recipe = [], [], None, set(), A
         self.game = self.make_game("Library/Application Support/PoE Wine/Prefix/drive_c/Games/Path of Exile 2")
         self.grid, self.open = True, False
 
@@ -95,7 +95,7 @@ class Case(unittest.TestCase):
                                      (" submodule ", "submodule"), ("engine/build.py", "wine"), ("llvm.py", "llvm"), ("desk.py bundle", "bundle"),
                                      ("desk.py check", "keep"), ("desk.py refresh", "refresh"), ("desk.py recover", "recover")) if key in text)
         self.calls.append(what)
-        if what in self.fail:
+        if what in self.broken:
             return Job(1)
         stop = self.cut == what
         def put(path, final="good"):
@@ -167,7 +167,8 @@ class First(Case):
                 self.go()
                 # A cut-off result is made again from its beginning. Finished ones before it stay.
                 first = {"pip": 0, "checkout": 3, "submodule": 3, "llvm": 6}.get(what, n)
-                self.assertEqual(self.calls, self.ALL[first:])
+                # The archives are checked again for as long as Wine still needs them.
+                self.assertEqual(self.calls, (["files"] if 2 < first < 8 else []) + self.ALL[first:])
                 self.assertEqual(self.started, [(oneclick.REPO, A)])
                 self.assertFalse(list(self.home.glob("DXMTInputs/*-old-*")))
                 self.assertFalse(list(self.home.glob("DXMTInputs/.*.unfinished")))
@@ -177,22 +178,22 @@ class First(Case):
                             ("llvm", "translator could not"), ("bundle", "could not be finished")):
             with self.subTest(what):
                 shutil.rmtree(self.home / "DXMTInputs", ignore_errors=True)
-                self.fail = {what}
+                self.broken = {what}
                 with self.assertRaisesRegex(Stop, f"(?s){words}.*Play PoE 2 again.*logs/"):
                     self.go()
                 self.assertFalse(self.started)
-        self.fail = set()
+        self.broken = set()
         self.go()
         self.assertEqual(len(self.started), 1)
 
     def test_one_failed_build_keeps_the_other(self):
         for bad, kept in (("llvm", "wine"), ("wine", "llvm")):
             shutil.rmtree(self.home / "DXMTInputs", ignore_errors=True)
-            self.fail = {bad}
+            self.broken = {bad}
             with self.assertRaises(Stop):
                 self.go()
             self.calls.clear()
-            self.fail = {"bundle"}
+            self.broken = {"bundle"}
             with self.assertRaises(Stop):
                 self.go()
             self.assertIn(bad, self.calls)
@@ -299,14 +300,14 @@ class Later(Case):
 
     def test_a_failed_update_starts_the_old_version_and_waits_a_day(self):
         self.install()
-        self.recipe, self.fail = B, {"refresh"}
+        self.recipe, self.broken = B, {"refresh"}
         old = self.home / f".poe2-dxmt-lab/launchers/{A}"
         self.go()
         self.assertEqual((self.calls, self.started), (["refresh"], [(old, A)]))
         self.assertIn("The version that worked before starts instead", self.out.getvalue())
         self.go()
         self.assertEqual((self.calls, self.started), (["refresh"], [(old, A)] * 2))
-        self.fail = set()
+        self.broken = set()
         with patch.object(oneclick.time, "time", return_value=oneclick.time.time() + 90000):
             self.go()
         self.assertEqual(self.started[-1], (oneclick.REPO, B))
@@ -350,7 +351,7 @@ class Later(Case):
         self.assertEqual((self.calls, self.started), ([], [(self.home / f".poe2-dxmt-lab/launchers/{A}", A)]))
 
     def test_a_copy_that_cannot_check_the_profile_is_not_kept(self):
-        self.fail = {"keep"}
+        self.broken = {"keep"}
         self.go()
         self.assertEqual(len(self.started), 1)
         self.assertFalse((self.home / f".poe2-dxmt-lab/launchers/{A}").exists())
@@ -436,8 +437,8 @@ class Download(unittest.TestCase):
                     self.assertEqual(calls[-1], (Path(tmp), True))
 
     def test_the_real_functions_that_it_uses_exist(self):
-        code = "import sys; sys.path[:0] = sys.argv[1:]; import assemble, build; assemble.download, assemble.digest, assemble.MAX_BYTES, build.downloads"
-        subprocess.run([sys.executable, "-IB", "-c", code, str(HERE), str(oneclick.REPO / "engine")], check=True)
+        code = "import sys; sys.path[:0] = sys.argv[1:]; import oneclick, assemble, build; assemble.download, assemble.digest, assemble.MAX_BYTES, build.downloads"
+        subprocess.run([sys.executable, "-IB", "-c", code, str(oneclick.REPO / "engine"), str(HERE)], check=True)
 
 
 class Command(unittest.TestCase):

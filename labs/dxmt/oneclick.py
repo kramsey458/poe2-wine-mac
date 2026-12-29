@@ -242,7 +242,7 @@ class Setup:
         cache = "" if self.have_wine() else self.inputs / "cache"
         if files or cache:
             code = "import json, sys; sys.path[:0] = sys.argv[1:3]; import oneclick; oneclick.fetch(json.loads(sys.argv[3]), sys.argv[4])"
-            self.run("download", PYTHON, "-IB", "-c", code, self.lab, self.repo / "engine", json.dumps(files), cache, sorry=sorry, then=then)
+            self.run("download", PYTHON, "-IB", "-c", code, self.repo / "engine", self.lab, json.dumps(files), cache, sorry=sorry, then=then)
         source = self.inputs / "dxmt-upstream"
         if not self.complete(source, self.check_source, source):
             self.fresh(source)
