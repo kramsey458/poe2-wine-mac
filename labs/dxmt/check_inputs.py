@@ -9,7 +9,8 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 DXC_FILE = "dxc_2026_11_26.zip"
-FINDER_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+# The PATH of DXMT.command. The last folder belongs to oneclick.py.
+FINDER_PATH = f"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:{Path.home()}/DXMTInputs/tools/bin"
 
 
 def checkout(play, path, sha):
