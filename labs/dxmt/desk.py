@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -201,6 +202,7 @@ def compare(item, last):
 
 PENDING = "renderer-switch.json"
 CURRENT = "renderer-selection.json"
+UNFINISHED = "unfinished-profile.json"  # A new profile whose driver is built and tested, until its first check passes.
 
 
 def durable(folder):
@@ -226,15 +228,39 @@ def controller():
     return module
 
 
-def switch(folder, args, recipe, slots, pending):
-    # Keep recovery reachable even if publication of this recipe was interrupted.
-    control = controller()
-    target = pending or choice(folder, CURRENT) or next(iter(slots), None)
+def saved_profile(folder, recipe, slots, control):
+    """The profile that a refresh updates: the selected one, else the most recent that a known version saved."""
+    target = choice(folder, CURRENT) or next(iter(slots), None)
     for previous in control.PREDECESSORS:
         if target is not None:
             break
         if previous != recipe:
             target = next(iter(read(folder / (previous + ".json"))), None)
+    return target
+
+
+def discard(work):
+    """Remove an unfinished build or copy. Only our own setup and tests ever ran in it, never the game."""
+    for root in (work / "session", work / "driver-build/probes"):
+        server = root / "Wine/bin/wineserver"
+        if server.is_file() and (root / "Prefix").is_dir():
+            # A setup that was cut off can leave Wine running for a while. WINEPREFIX selects this copy only.
+            env = dict(PATH="/usr/bin:/bin", HOME=str(root / "Home"), WINEPREFIX=str(root / "Prefix"), WINEMSYNC="1")
+            subprocess.run([server, "-k"], env=env, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(work)
+
+
+def sweep(folder, keep=None):
+    """What interrupted builds left behind. The caller holds the menu lock, so none of them is running."""
+    for work in [*folder.glob("refresh-*"), *(t for t in folder.glob("trial-*") if not os.path.lexists(t / "session"))]:
+        if work != keep and work.is_dir() and not work.is_symlink():
+            discard(work)
+
+
+def switch(folder, args, recipe, slots, pending):
+    # Keep recovery reachable even if publication of this recipe was interrupted.
+    control = controller()
+    target = pending or saved_profile(folder, recipe, slots, control)
     need(target, "No saved profile. Choose Build or Use first.")
     root = Path(target["profile"])
 
@@ -255,6 +281,7 @@ def switch(folder, args, recipe, slots, pending):
         # Never re-import the client. Building and testing happens away from
         # the selected profile. The controller keeps only the verified driver.
         source = from_inputs(args.inputs, None)
+        sweep(folder)
         with tempfile.TemporaryDirectory(prefix="refresh-", dir=folder) as job:
             built = Path(job) / "driver-build"
             digest = build_driver(source, built)
@@ -294,15 +321,47 @@ def check_client(folder, args):
              "Keep the Wine build and game on the same APFS volume.")
 
 
+def unfinished(folder, engine):
+    """The trial of an interrupted setup, if its driver is still the one that was built and tested for this recipe."""
+    item = choice(folder, UNFINISHED)
+    if not item:
+        return None
+    trial, play = Path(item["profile"]).parent, reviewed_play()
+    need(trial.parent == folder and trial.name.startswith("trial-"), "Unexpected unfinished profile.")
+    saved = [path for path in folder.glob("*.json") if re.fullmatch("[0-9a-f]{64}", path.stem) or path.name in (CURRENT, PENDING)]
+    if any(entry["profile"] == item["profile"] for path in saved for entry in read(path)):
+        (folder / UNFINISHED).unlink()  # It was finished and saved, so it may hold a sign-in. Leave it alone.
+        return None
+    try:
+        data = play.verify_stamp(trial / "driver-build" / play.STAMP, item["sha256"])
+        play.require(play.digests(play.outputs(trial / "driver-build")) == data["sha256"]
+                     and play.clean_engine(play.probe.local(engine)) == data["wine"], "Another build.")
+    except (OSError, ValueError):
+        if trial.is_dir():
+            discard(trial)
+        (folder / UNFINISHED).unlink()
+        return None
+    if os.path.lexists(trial / "session"):  # Never selected, so never started. The import begins again.
+        # Out of the trial first, so that a cut in the middle of removing it leaves nothing that looks like a profile.
+        os.rename(trial / "session", Path(tempfile.mkdtemp(prefix="refresh-", dir=folder)) / "session")
+    return item
+
+
 def make(folder, args):
     check_client(folder, args)
-    trial = Path(tempfile.mkdtemp(prefix="trial-", dir=folder))
-    built, profile = trial / "driver-build", trial / "session"
-    print("New private trial", trial, flush=True)
-    source = build_driver(args, built)
-    item = entry(str(profile), source)
-    call("prepare", "--engine", args.engine, "--build", built, "--game", args.game,
-         "--profile", profile, "--source-sha256", source, *(["--grid-76"] if args.grid_76 else []))
+    item = unfinished(folder, args.engine)
+    sweep(folder, item and Path(item["profile"]).parent)
+    if item:
+        print("Continuing with the driver that is already built and tested.", flush=True)
+    else:
+        trial = Path(tempfile.mkdtemp(prefix="trial-", dir=folder))
+        print("New private trial", trial, flush=True)
+        item = entry(str(trial / "session"), build_driver(args, trial / "driver-build"))
+        save(folder / UNFINISHED, [item])
+        durable(folder)
+    profile = Path(item["profile"])
+    call("prepare", "--engine", args.engine, "--build", profile.parent / "driver-build", "--game", args.game,
+         "--profile", profile, "--source-sha256", item["sha256"], *(["--grid-76"] if args.grid_76 else []))
     return item
 
 
@@ -368,6 +427,9 @@ def perform(folder, args):
             target = make(folder, args)
         verify_or_play(target)
         need(key() == recipe, "The checkout changed during setup. Review it before retrying.")
+        # First of all, so that no saved profile can ever be taken for an unfinished one. Losing this costs one build.
+        (folder / UNFINISHED).unlink(missing_ok=True)
+        durable(folder)
         if not slots or slots[0] != target:
             save(path, [target] + [item for item in slots if item["profile"] != target["profile"]][:1])
         (folder / CURRENT).unlink(missing_ok=True)

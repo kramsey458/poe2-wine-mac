@@ -1,6 +1,6 @@
 # DXMT in Finder
 
-Use this menu to start, check and update one independent DXMT profile. For a first build, [prepare DXMTInputs](Inputs.md) before opening **DXMT.command**. For an existing profile, go straight to [returning to the game](#returning-to-the-game). The Finder workflow is a source preview. [See what has been verified](../../docs/Performance.md#dxmt-in-clearfell).
+To set everything up and play, open [**Play PoE 2.command**](../../README.md#set-up-the-launcher). Use this menu to change settings, or to start, check and update one independent DXMT profile by hand. For a first build, [prepare DXMTInputs](Inputs.md) before opening **DXMT.command**. For an existing profile, go straight to [returning to the game](#returning-to-the-game). The Finder workflow is a source preview. [See what has been verified](../../docs/Performance.md#dxmt-in-clearfell).
 
 Open **DXMT.command** at the top of the checkout or under **labs → dxmt**. Both open the same menu. Keep the shortcuts in the checkout alongside their scripts. The menu checks local inputs and never asks for account details. Only the game handles sign-in. It doesn’t need the Apple evaluation kit, CrossOver or any companion app. The [Apple launcher](../../docs/Setup.md) remains separate.
 

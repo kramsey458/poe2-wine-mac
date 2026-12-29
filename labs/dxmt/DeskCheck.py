@@ -372,6 +372,109 @@ class Desk(unittest.TestCase):
         self.assertTrue(Path(new["profile"]).is_dir())
         self.assertNotIn('"game"',self.path.read_text())
 
+    def cut(self, what="prepare"):
+        """A build whose import was cut off."""
+        def command(argv, check):
+            if argv[3] == "prepare":
+                argv[argv.index("--profile") + 1].mkdir()
+            if argv[3] == what:
+                raise KeyboardInterrupt
+        self.run.side_effect = command
+        with self.assertRaises(KeyboardInterrupt):
+            self.build()
+        self.run.side_effect = lambda argv, check: argv[3] == "prepare" and argv[argv.index("--profile") + 1].mkdir()
+        item, = desk.read(self.folder / desk.UNFINISHED)
+        (Path(item["profile"]).parent / "driver-build").mkdir(exist_ok=True)
+        self.pop.reset_mock()
+        self.run.reset_mock()
+        return Path(item["profile"])
+
+    def test_a_cut_import_continues_with_the_tested_driver(self):
+        self.use(self.one, A)
+        before = self.path.read_bytes()
+        for what in ("prepare", "check"):
+            profile = self.cut(what)
+            self.assertEqual(self.path.read_bytes(), before)
+            (profile / "half").mkdir(parents=True, exist_ok=True)
+            data = dict(sha256="same", wine="wine")
+            with patch.object(self.play, "verify_stamp", return_value=data) as stamp, patch.object(self.play, "digests", return_value="same"), \
+                    patch.object(self.play, "clean_engine", return_value="wine"):
+                self.build()
+            stamp.assert_called_once_with(profile.parent / "driver-build" / self.play.STAMP, B)
+            self.pop.assert_not_called()
+            self.assertEqual([e.args[0][3] for e in self.run.call_args_list], ["prepare", "check"])
+            self.assertEqual(desk.read(self.path)[0], desk.entry(str(profile), B))
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertFalse((self.folder / desk.UNFINISHED).exists() or list(self.folder.glob("refresh-*")))
+            self.path.write_bytes(before)
+
+    def test_an_unfinished_build_of_another_version_is_made_again(self):
+        profile = self.cut()
+        self.build()  # The real check finds no driver there.
+        self.assertFalse(profile.parent.exists())
+        self.pop.assert_called_once()
+        self.assertFalse((self.folder / desk.UNFINISHED).exists())
+
+    def test_a_saved_profile_is_never_taken_for_an_unfinished_one(self):
+        for name in (self.path.name, B + ".json", desk.CURRENT):
+            profile = self.cut()
+            (profile / "sign-in").touch()
+            desk.save(self.folder / name, desk.read(self.folder / desk.UNFINISHED))
+            self.build()
+            self.assertTrue((profile / "sign-in").exists())
+            self.pop.assert_called_once()
+        desk.save(self.folder / desk.UNFINISHED, [desk.entry(str(self.one), A)])
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            self.build()
+        self.assertTrue(self.one.is_dir())
+
+    def test_choosing_a_profile_forgets_the_unfinished_one(self):
+        for played in (True, False):
+            profile = self.cut()
+            self.use(profile if played else self.one, B)
+            self.assertFalse((self.folder / desk.UNFINISHED).exists())
+            for other in (self.one, self.two):
+                self.use(other, A)
+            self.build()
+            self.assertTrue(profile.is_dir())
+
+    def test_a_cut_while_removing_a_half_import_is_no_dead_end(self):
+        profile = self.cut()
+        (profile / "half").touch()
+        data = dict(sha256="same", wine="wine")
+        ready = (patch.object(self.play, "verify_stamp", return_value=data), patch.object(self.play, "digests", return_value="same"),
+                 patch.object(self.play, "clean_engine", return_value="wine"))
+        for tool, name in ((desk.os, "rename"), (desk.shutil, "rmtree")) * 2:
+            profile.mkdir(exist_ok=True)
+            with ready[0], ready[1], ready[2], patch.object(tool, name, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.build()
+            self.assertTrue((self.folder / desk.UNFINISHED).exists())
+        with ready[0], ready[1], ready[2]:
+            self.build()
+        self.pop.assert_not_called()
+        self.assertEqual(desk.read(self.path)[0]["profile"], str(profile))
+        self.assertFalse(list(self.folder.glob("refresh-*")))
+
+    def test_sweep_removes_only_leftovers(self):
+        self.folder.mkdir(mode=0o700)
+        for name in ("refresh-1/driver-build", "trial-1/driver-build", "trial-2/session", "logs", "launchers/refresh-3"):
+            (self.folder / name).mkdir(parents=True)
+        (self.folder / "refresh-link").symlink_to(self.one)
+        desk.sweep(self.folder)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["launchers", "logs", "refresh-link", "trial-2"])
+        self.assertTrue(self.one.is_dir())
+        self.run.assert_not_called()
+
+    def test_discard_ends_only_its_own_wine(self):
+        work = self.tmp / "work"
+        for name in ("session/Wine/bin", "session/Prefix"):
+            (work / name).mkdir(parents=True)
+        (work / "session/Wine/bin/wineserver").touch()
+        desk.discard(work)
+        argv, options = self.run.call_args
+        self.assertEqual((argv[0], options["env"]["WINEPREFIX"]), ([work / "session/Wine/bin/wineserver", "-k"], str(work / "session/Prefix")))
+        self.assertFalse(work.exists())
+
     def test_bad_build(self):
         self.use(self.one,A)
         before=self.path.read_bytes()

@@ -12,9 +12,11 @@ from contextlib import ExitStack
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-# Only reviewed, previously installed recipes. Never take keys from a package or CLI.
+# Only reviewed recipes. Never take keys from a package or CLI. The first one is this checkout's own, so that
+# every later version can update a profile that was built from it. RefreshCheck prints the line to add.
 LEGACY = "b547756c91b80bb93dc11a7de3c7a10d35aee8d9ddfd5cb86366c97be81f5d3f"
 PREDECESSORS = (
+    "51bd86011d5198d36ea5168440c6b8535a7c2528b954b122732d69e278d7caaf",  # fight settings on by default
     "8dd40dabcc7d1b27b254b699c0d52715ddd829e00375fa6537924b7d886f0fa6",  # fight settings off by default
     "f3c7cf07c7409f82fec99a9edcb5d7f9f5113ce6386ed15b6e8758b8a0ff5862",  # heap payloads and queued completions
     "6cec3d4bee97d21d76351ad564295dfb786791dfa3aeb9c073e15d1b89273d42",  # 0.24.0
