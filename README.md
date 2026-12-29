@@ -2,7 +2,7 @@
 
 **A free, open-source project for running the standalone Windows version of Path of Exile 2 on Apple silicon.** We’re building around **[DXMT](labs/dxmt/)**, an open-source renderer that translates DirectX 12 to Metal. You can build this path without CrossOver, a Windows installation or Apple’s Game Porting Toolkit.
 
-[Start with DXMT](#set-up-the-launcher) · [Use a coding agent](#set-up-with-a-coding-agent) · [See the measurements](docs/Performance.md) · [Already using PoE 2 Wine.app?](docs/Setup.md)
+[Start with DXMT](#set-up-the-launcher) · [Use a coding agent](#set-up-with-a-coding-agent) · [See the measurements](docs/Performance.md) · [What’s next](#in-development-smoother-fights) · [Already using PoE 2 Wine.app?](docs/Setup.md)
 
 > [!IMPORTANT]
 > **DXMT is the direction of development. It’s still a source preview.** Our development builds have run in Clearfell. The first trial of the public Finder setup reached character selection and stalled entering the area. We haven’t verified a complete play session with that setup yet. Keep a working installation while you try it.
@@ -68,6 +68,19 @@ Try [**H · Shader compilation**](labs/dxmt/Desk.md#shader-reuse) → **2 · Reu
 On one M5 Pro, overlapping GPU work in DXMT increased displayed throughput from **70.11 to 72.52 FPS** at 3016 × 1702 in a stationary Clearfell scene. A different profile reached **100.5 FPS with the map closed and 97.1 with it open** using grid 76 and lower screen-space shadow detail. That profile shades 34.6% fewer pixels than the output contains.
 
 In another development session the same settings delivered **99.8 FPS before an encounter and 64.0 FPS during the fight**. The GPU work per frame nearly doubled. Playable results depend on the scene. The public Finder launch path and controller response still need in-game testing. [Measurements, limits and earlier CrossOver comparison](docs/Performance.md).
+
+## In development: smoother fights
+
+The next round of work targets uneven motion, short freezes and heavy effects in combat. It isn’t in 0.24.0 or in `main` yet. The newest source is on the [`split/fights3-clean`](https://github.com/kramsey458/poe2-wine-mac/tree/split/fights3-clean) branch and [draft pull request #20](https://github.com/kramsey458/poe2-wine-mac/pull/20) tracks the state of every experiment. Each one is off unless you ask for it.
+
+| Goal | What’s being tried | State |
+| --- | --- | --- |
+| Even motion | [Steady brightness](<https://github.com/kramsey458/poe2-wine-mac/blob/split/fights3-clean/labs/dxmt/README.md#steady-brightness>) stops macOS from changing the brightness range when a banner or the Dock appears over the game | Worked in short launches of the game, standing still. Nobody has compared the picture by eye yet |
+| Cheaper fights | Effect shaders do less work for pixels and vertices that don’t change the picture | Same pixels in our test scenes. **No gain in a real fight is proven yet** |
+| Shorter loading hitches | Converted shaders stay on disk between launches and renderer updates | Converted shaders matched in the game. The effect on loading hasn’t been measured |
+| Fewer single late frames | They come with a jump in the GPU driver’s memory for geometry | A likely trigger is found. There’s no fix yet |
+
+Want to know what slows down your own fights? [Record a session](<https://github.com/kramsey458/poe2-wine-mac/blob/split/fights3-clean/labs/dxmt/Capture.md>) in a separate copy of an existing DXMT profile. The recording holds numbers only and stays on your Mac.
 
 ## Set up with a coding agent
 
