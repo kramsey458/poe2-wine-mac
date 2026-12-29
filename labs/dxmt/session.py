@@ -106,8 +106,9 @@ OPTIONS = {
     "early-handoff": dict(CA_DISABLE_PRESENT_ON_FINISH="1"),
     OVERLAY: {},  # A window of ours, see overlay.m. The game gets no setting.
     NETWORK: {},  # A log of ours, see network.py. The game gets no setting here either.
-    # Each build and each choice of shader options keeps its own set. The driver's own limit of 512 MB would drop those of older builds too early.
-    **{name: dict(DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH="{home}/Stages", DXMT_LAB_STAGE_STORE_MB="1024") for name, mode in ((VERIFY, "verify"), (REUSE, "reuse"))},
+    # Each converter and each choice of shader options keeps its own set. Over its limit, the driver deletes the entries that were written first,
+    # even if they were used an hour ago, so a few test builds could push out the shaders of the last fight. 4096 is the most it accepts.
+    **{name: dict(DXMT_LAB_STAGE_STORE=mode, DXMT_LAB_STAGE_STORE_PATH="{home}/Stages", DXMT_LAB_STAGE_STORE_MB="4096") for name, mode in ((VERIFY, "verify"), (REUSE, "reuse"))},
     LASTING: dict(DXMT_LAB_STAGE_STORE_KEY="converter"),  # Patch 90, beside one of the two above.
     "stalls": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin"),
     "pauses": dict(DXMT_LAB_STALLS="{logs}/Stalls-{run}.bin", DXMT_LAB_PAUSES="1"),

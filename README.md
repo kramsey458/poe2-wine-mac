@@ -71,17 +71,19 @@ In another development session the same settings delivered **99.8 FPS before an 
 
 ## Experimental: smoother fights
 
-The current source includes a set of experiments against uneven motion, short freezes and heavy effects in combat. **They’re all off by default.** A normal build plays as before until you turn one on. For now that means a [test session](labs/dxmt/Capture.md), which runs in a separate copy of an installed DXMT profile.
+The current source includes a set of experiments against uneven motion, short freezes and heavy effects in combat. **On grid 76 they’re on by default.** Build or [refresh your profile](labs/dxmt/Desk.md#refresh-without-importing-the-game-again) to get them. Normal Retina plays as before.
+
+**To turn them off,** open **DXMT.command** and press **E** → **2 · Off**, or run `./DXMT.command fights off`. The game then starts with the same settings as before. [What is in the set](labs/dxmt/README.md#smoother-fights-by-default-on-grid-76).
 
 | Goal | What it does | State |
 | --- | --- | --- |
 | Even motion | [`steady-headroom`](labs/dxmt/README.md#steady-brightness) stops macOS from changing the brightness range when a banner or the Dock appears over the game | No brightness changes in one session of real play |
 | Cheaper fights | `fights3` makes effect shaders do less work for pixels and vertices that don’t change the picture | One part of it, cheaper effect trails, was measured during real fights and made heavy frames slightly faster. The set as a whole hasn’t been compared yet |
-| Younger frames | [`fresh-pacing`](labs/dxmt/README.md#fresh-pacing) starts a frame later when the GPU still has work left | Works in a test window. Its effect in fights is still open |
-| Shorter loading hitches | `stage-store-lasting` keeps converted shaders on disk between launches and renderer updates | Kept shaders matched new ones in the game. The effect on loading hasn’t been measured |
+| Younger frames | [`fresh-pacing`](labs/dxmt/README.md#fresh-pacing) starts a frame later when the GPU still has work left | Works in a test window and was on during one evening of play. Its effect in fights is still open. **T · Timing** → Responsive or Smooth replaces it |
+| Shorter loading hitches | `stage-store-lasting` keeps converted shaders on disk between launches and renderer updates, up to 4 GB | Kept shaders matched new ones in the game. The effect on loading hasn’t been measured |
 | Fewer single late frames | They come with a jump in the GPU driver’s memory for geometry | A likely trigger is found. There’s no fix yet |
 
-A first session with these options, including large fights, felt smooth to the person playing. That’s one Mac, one player and one evening. Heavy fights still run below 90 FPS. [Pull request #20](https://github.com/kramsey458/poe2-wine-mac/pull/20) has the state of every experiment, including the ones that didn’t work.
+A first session with these options, including large fights, felt smooth to the person playing. **That’s one Mac, one player and one evening.** Heavy fights still run below 90 FPS, and the first launch can hitch more while shaders are converted again. If the picture looks wrong or a fight feels worse, turn the set off and compare. The names in the table are options of a [test session](labs/dxmt/Capture.md), which runs in a separate copy of an installed DXMT profile and turns on only what you name. [Pull request #20](https://github.com/kramsey458/poe2-wine-mac/pull/20) has the state of every experiment, including the ones that didn’t work.
 
 Want to know what slows down your own fights? [Record a session](labs/dxmt/Capture.md). The recording holds numbers only and stays on your Mac.
 

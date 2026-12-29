@@ -131,10 +131,11 @@ def call(action, *args):
 TIMING = ("standard", "responsive", "smooth")
 SHADERS = ("off", "reuse", "verify", "parallel", "reuse-parallel")
 FILTERS = ("original", "stable")
+FIGHTS = ("on", "off")
 
 
 def preference_file(folder, item, kind):
-    need(kind in ("timing", "shaders", "filter"), "Unknown preference.")
+    need(kind in ("timing", "shaders", "filter", "fights"), "Unknown preference.")
     # Bind to both the approved profile path and the exact driver stamp.
     return folder / (kind + "-" + hashlib.sha256(encode(item)).hexdigest() + ".json")
 
@@ -165,18 +166,25 @@ def selected_filter(path):
     return selected_setting(path, FILTERS, "Unknown picture filter. Choose F to reset it.")
 
 
+def selected_fights(path):
+    return selected_setting(path, FIGHTS, "Unknown choice for the fight settings. Choose E to reset it.")
+
+
 def verify_or_play(item, start=False, timing="standard", shaders="off", image_filter="original", passes=False,
-                   early_handoff=False):
+                   early_handoff=False, fights="on"):
     path = Path(item["profile"])
     need(path.resolve(strict=True) == path, "Choose an unlinked lab profile.")
     need(timing in TIMING, "Choose a listed frame timing.")
     need(shaders in SHADERS, "Choose a listed shader mode.")
     need(image_filter in FILTERS, "Choose a listed picture filter.")
+    need(fights in FIGHTS, "Choose on or off for the fight settings.")
     extra = [] if timing == "standard" else ["--timing", timing]
     if shaders != "off":
         extra += ["--shaders", shaders]
     if image_filter != "original":
         extra += ["--filter", image_filter]
+    if fights != "on":
+        extra += ["--fights", fights]
     if passes:
         extra += ["--passes"]
     if early_handoff:
@@ -310,7 +318,7 @@ def perform(folder, args):
         slots = read(path)
         if args.action in ("refresh", "restore", "original", "recover"):
             return switch(folder, args, recipe, slots, None)
-        if args.action in ("start", "capture", "compare", "check", "timing", "shaders", "filter"):
+        if args.action in ("start", "capture", "compare", "check", "timing", "shaders", "filter", "fights"):
             chosen = choice(folder, CURRENT)
             need(not chosen or (slots and chosen == slots[0]),
                  "This renderer belongs to another source version. Use its checkout or choose Refresh.")
@@ -338,11 +346,18 @@ def perform(folder, args):
                 durable(folder)
                 print("Saved picture filter for this renderer and profile.", args.mode.capitalize())
                 return
+            fights_pref = preference_file(folder, slots[0], "fights")
+            if args.action == "fights":
+                verify_or_play(slots[0], fights=args.mode)
+                save(fights_pref, args.mode)
+                durable(folder)
+                print("Saved fight settings for this renderer and profile.", args.mode.capitalize())
+                return
             # A capture lasts for one launch and is never saved as a preference.
             capture = args.action == "capture"
             return verify_or_play(slots[0], capture or args.action == "start", selected_timing(pref),
                                   selected_shaders(shader_pref), selected_filter(filter_pref), capture,
-                                  capture and args.early_handoff)
+                                  capture and args.early_handoff, selected_fights(fights_pref))
         if args.action == "previous":
             need(len(slots) == 2, "No previous profile for this recipe.")
             target = slots[1]
@@ -417,7 +432,7 @@ def menu():
     print("PoE 2  •  DXMT source preview")
     print("G  Check game folder before setup     See labs/dxmt/Inputs.md for build instructions")
     print("S  Start     C  Check     T  Timing     R  Refresh renderer in place")
-    print("F  Picture filter     H  Shader compilation  (experimental)")
+    print("E  Smoother fights     F  Picture filter     H  Shader compilation  (experimental)")
     print("V  Restore previous renderer     O  Restore original renderer     X  Recover")
     print("B  Build a fresh profile     U  Use existing     P  Previous profile")
     print("I  Check the prepared inputs only     M  Choose individual inputs")
@@ -436,6 +451,14 @@ def menu():
             raise SystemExit(0)
         need(number in ("1", "2"), "Choose one of the listed numbers.")
         return argparse.Namespace(action="filter", mode=FILTERS[int(number)-1])
+    if choice == "e":
+        print("1  On      Cheaper effects, fresher frames and kept shaders on grid 76 (default)")
+        print("2  Off     Play without these experiments")
+        number = input("Choose 1 or 2, or press Return to cancel  ").strip()
+        if not number:
+            raise SystemExit(0)
+        need(number in ("1", "2"), "Choose one of the listed numbers.")
+        return argparse.Namespace(action="fights", mode=FIGHTS[int(number)-1])
     if choice == "h":
         print("1  Off      Compile each pipeline normally (default)")
         print("2  Reuse    Keep matching vertex and pixel shaders in memory for this run")
@@ -448,7 +471,7 @@ def menu():
         need(number in ("1", "2", "3", "4", "5"), "Choose one of the listed numbers.")
         return argparse.Namespace(action="shaders", mode=SHADERS[int(number)-1])
     if choice == "t":
-        print("1  Standard     Original timing, default on every new build")
+        print("1  Standard     Default on every new build. Smoother fights (E) may start a frame later on grid 76")
         print("2  Responsive   Reduce how far ahead the CPU runs on grid 76")
         print("3  Smooth       Prefer even motion on grid 76, with some extra delay")
         number = input("Choose 1, 2 or 3, or press Return to cancel  ").strip()
@@ -504,6 +527,8 @@ def main():
     compare_.add_argument("--last", type=int, default=2, help="How many recordings, newest last")
     image = actions.add_parser("filter", allow_abbrev=False, help="Set the grid 76 picture filter")
     image.add_argument("mode", choices=FILTERS)
+    fights = actions.add_parser("fights", allow_abbrev=False, help="Turn the grid 76 settings for smoother fights on or off")
+    fights.add_argument("mode", choices=FIGHTS)
     shaders = actions.add_parser("shaders", allow_abbrev=False, help="Set the current profile's shader mode")
     shaders.add_argument("mode", choices=SHADERS)
     timing = actions.add_parser("timing", allow_abbrev=False, help="Save the current profile's frame timing")

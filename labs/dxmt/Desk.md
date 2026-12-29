@@ -31,17 +31,25 @@ Stable adjusts fine lines and colored edges in the last draw. Some low-contrast 
 
 The command-line equivalent is `python3 -IB labs/dxmt/desk.py filter stable` or `python3 -IB labs/dxmt/desk.py filter original`.
 
+## Smoother fights on grid 76
+
+A verified grid 76 profile uses a set of experiments for heavy fights by default. They make effects cheaper, start frames later when the GPU has work left, and keep converted shaders on disk, up to 4 GB for each profile. [What is in the set, and what we know about it](README.md#smoother-fights-by-default-on-grid-76).
+
+To turn it off, close the game, open **DXMT.command**, press **E**, then **2 · Off**. **1 · On** turns it on again. The choice is saved for one profile and renderer version, and a new build starts with **On**. Press **C** to check what will run. Ordinary Retina profiles never use the set, whatever you pick.
+
+The command-line equivalent is `python3 -IB labs/dxmt/desk.py fights off` or `python3 -IB labs/dxmt/desk.py fights on`. Turning it off keeps the shaders on disk. To free that space, delete `Home/Shaders/stages` in the profile while the game is closed.
+
 ## Frame timing on grid 76
 
 With a verified grid 76 profile, open **DXMT.command**, press **T** and pick a number. This checks the selection without opening the game. **Start DXMT.command** remembers it for that profile and exact renderer build. Press **C** to check what will run.
 
 | Pick | When to use it | What changes |
 | --- | --- | --- |
-| 1 · Standard | Start here. Also works on ordinary Retina profiles. | Keeps the original frame timing. |
+| 1 · Standard | Start here. Also works on ordinary Retina profiles. | On grid 76, [fresh pacing](README.md#fresh-pacing) starts a frame later when the GPU has work left. With [**E · Off**](#smoother-fights-on-grid-76) and on Retina, the original frame timing stays. |
 | 2 · Responsive | Try this first if controls feel delayed. | Lets the CPU start a little later when the GPU consistently has work queued. |
 | 3 · Smooth | Try this if motion hitches while the frame counter looks healthy. | Asks Metal to present on a display tick. Frames can arrive more evenly while carrying slightly older input. |
 
-Select **1** to undo the change. A fresh build starts in Standard. Restoring a previously selected renderer also restores its timing preference for this profile. Changing timing keeps the same profile, render resolution, shaders and game files. The Apple launcher keeps its own timing preferences.
+**2** and **3** replace fresh pacing. The rest of the settings for fights stays on. Select **1** to undo the change. A fresh build starts in Standard. Restoring a previously selected renderer also restores its timing preference for this profile. Changing timing keeps the same profile, render resolution, shaders and game files. The Apple launcher keeps its own timing preferences.
 
 The command-line equivalent of choosing **2** is `python3 -IB labs/dxmt/desk.py timing responsive`. Other choices are `smooth` and `standard`. The optional modes need a verified grid 76 profile. The checker refuses to apply them to ordinary Retina profiles.
 
@@ -57,7 +65,7 @@ Select a profile first, close the client and open **DXMT.command**. **H · Shade
 | **4** | **Parallel** | Try translating both new stages together. This can cost time if several threads are already creating pipelines. |
 | **5** | **Reuse + parallel** | Reuse exact matches and try pairing eligible misses. |
 
-The menu checks the local build before saving. **C** shows the selected mode. **Start DXMT.command** remembers it separately for each profile and renderer. A new build starts with reuse off. This works on Retina and grid 76, independently of **T**. It does not copy the cache to another launch or change graphics quality settings.
+The menu checks the local build before saving. **C** shows the selected mode. **Start DXMT.command** remembers it separately for each profile and renderer. A new build starts with reuse off. This works on Retina and grid 76, independently of **T**. It does not copy the cache to another launch or change graphics quality settings. The [shaders kept on disk](README.md#converted-shaders-across-launches) belong to **E** and are separate. While **3 · Verify** is selected, they stay unused.
 
 **2** and **5** also reduce [command allocator setup](patches/44-allocator-reuse.patch) and share [common depth-test states](patches/45-depth-reuse.patch) on builds with those changes. Use **1** to restore the defaults. **3** and **4** keep ordinary allocation and depth setup.
 

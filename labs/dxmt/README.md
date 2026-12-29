@@ -13,11 +13,39 @@ DXMT is the project’s main renderer development path. Wine runs the Windows cl
 | Keep normal Retina rendering or try the lower-resolution profile | [Display reconstruction and its limits](Grid.md) |
 | Tune input response or smoothness on grid 76 | [Frame timing choices](Desk.md#frame-timing-on-grid-76) |
 | Reduce shimmer on grid 76 | [Picture filter](Desk.md#picture-filter-on-grid-76) |
+| See what is on by default for fights, or turn it off | [Smoother fights](#smoother-fights-by-default-on-grid-76) |
 | Try reusing shaders within one run | [Shader reuse](Desk.md#shader-reuse) |
 | Work on shader translation or Metal presentation | [Incremental builds and motion checks](Iteration.md) |
 | Investigate delays from repeated file reads | [Overlapped reads in the Wine experiment](../../docs/ReadCompletions.md) |
 | Check DX12 draws and compute through Wine | [Offline probes](RUN.md) |
 | Understand exactly what changed | [Patch sources](patches/) and the notes below |
+
+## Smoother fights by default on grid 76
+
+A game launch on [grid 76](Grid.md) now uses eleven of the experiments below, and keeps converted shaders between launches. **To turn all of it off,** press **E · Smoother fights** → **2 · Off** in the [Finder menu](Desk.md#smoother-fights-on-grid-76), or run `python3 -IB labs/dxmt/desk.py fights off`. With `play.py`, add `--fights off` to a launch. The game then starts with exactly the settings it had before.
+
+| `DXMT_LAB_` setting | What it does |
+| --- | --- |
+| `NEAR_ZERO` | [Reads zeros by index instead of by pointer](#read-zeros-by-index-instead-of-by-pointer) |
+| `PACKED_COLOR` | [Lets Metal compress HDR targets](#compressed-hdr-targets) |
+| `ZERO_ALPHA` | [Skips the light of effects that have faded out](#effects-that-have-faded-out) |
+| `EARLY_DISCARD` | [Drops faded pixels early in the shader](#discard-faded-pixels-early) |
+| `VERTEX_WAITS` | [Starts vertices in front of a clear](#vertices-behind-a-clear) |
+| `EVEN_STARTS` | [Keeps frames from starting late in a beat](#even-starts) |
+| `NARROW_OUTPUTS` | [Hands over only the numbers a pixel shader reads](#only-the-numbers-a-pixel-shader-reads) |
+| `QUAD_REUSE` | [Computes repeated corners of a quad once](#quads-without-indices) |
+| `DEPTH_FIRST` | [Tests the depth of one costly effect first](#the-depth-before-the-effect) |
+| `STEADY_HEADROOM` | [Stops macOS from changing the brightness range](#steady-brightness) |
+| `FRESH_PACING` | [Starts a frame later when the GPU has work left](#fresh-pacing) |
+| `STAGE_STORE=reuse`, `STAGE_STORE_KEY=converter`, `STAGE_STORE_MB=4096` | [Keeps converted shaders on disk](#converted-shaders-across-launches), up to 4 GB for each profile |
+
+- **Your own choice wins.** With **Responsive** or **Smooth** timing, `FRESH_PACING` stays off. `--stage-store verify` or `off` replaces `reuse`. With `--shaders verify` the store stays off, because that check needs fresh translations.
+- **Normal Retina does not change.** Neither do the build probes and the profile setup. The settings rely on other options that only grid 76 turns on.
+- **The first launch converts and compiles most shaders again,** so it can hitch more than usual.
+- **What we know:** one person played one evening with this set on one Mac, large fights included, and it felt smooth. Heavy fights still ran below 90 FPS. The set as a whole has not been compared with a launch without it.
+- **What can go wrong:** the settings are meant to leave the picture as it is, and the fixtures agree. That is tested, not guaranteed. The sections linked above name the cases in which a pixel can still differ, for example after [several partial copies](#several-partial-copies) into a compressed target, or where [fast math rounds differently](#discard-faded-pixels-early). If you see wrong blocks or flicker, turn the set off and compare.
+
+A [test session](Capture.md) does not use these defaults. It still turns on only the options you name.
 
 ## What changes in 0.24.0
 
@@ -45,17 +73,17 @@ A descriptor heap tells shaders where to find data. [Patch 52](patches/52-heap-p
 
 ## Converted shaders across launches
 
-Every DX12 shader is first converted to Apple's intermediate form, then compiled for the GPU. macOS keeps the second result on disk. DXMT used to repeat the first step in every process, for every shader, on the thread that asked for the pipeline. [Patch 59](patches/59-stage-store.patch) and the [store header](stage_store.h) can keep converted vertex, pixel, compute and geometry stages in a private folder. It’s experimental and off by default. [Turn it on](Play.md#stages-kept-between-launches) or [run the checks](RUN.md#stage-store).
+Every DX12 shader is first converted to Apple's intermediate form, then compiled for the GPU. macOS keeps the second result on disk. DXMT used to repeat the first step in every process, for every shader, on the thread that asked for the pipeline. [Patch 59](patches/59-stage-store.patch) and the [store header](stage_store.h) can keep converted vertex, pixel, compute and geometry stages in a private folder. It’s experimental. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. [Turn it on or off](Play.md#stages-kept-between-launches) or [run the checks](RUN.md#stage-store).
 
 This shortens pipeline creation for shaders this Mac has already converted with the same build. It does nothing for a shader seen for the first time, and it does not shorten Apple's own compile when that cache is empty. It never delays or skips a draw.
 
 Each lookup reads and checks one file on the thread that asked for the pipeline. In a simulation with 12,000 entries of 10 KB, a lookup took 0.05 ms on average and at most 0.8 ms on one thread. With eight threads reading at once the average was 0.08 ms and the longest 5.7 ms. A file that is no longer in memory takes about 1 ms. Writing, eviction and timestamps run in the background.
 
-A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. If verification ever finds a wrong entry, it removes the entry and leaves a marker that keeps the store off for that bridge build until you delete the folder. The folder is limited to 512 MiB and drops the least recently used entries first.
+A key covers the shader bytes, every compile argument, the entry name, the macOS build, the Mac model and the linker's content identifier of the bridge that contains the converter. An unknown argument is never stored. Entries are checksummed files, written in the background and renamed into place. A damaged, foreign or missing entry means an ordinary conversion. If verification ever finds a wrong entry, it removes the entry and leaves a marker that keeps the store off for that bridge build until you delete the folder. The folder is limited to 512 MiB, or to 4096 MiB with the settings for grid 76. Over the limit, the store deletes the entries with the oldest dates until a quarter is free. Using an entry renews its date once a day at most, so with a small limit it can delete shaders that were just in use.
 
 ### Entries that outlive a renderer build
 
-That identifier covers the whole bridge, so any change of the renderer empties the store, even one that never touches the converter. [Patch 90](patches/90-lasting-store.patch) adds a second kind of key. Set `DXMT_LAB_STAGE_STORE_KEY=converter` beside the store. It is off by default.
+That identifier covers the whole bridge, so any change of the renderer empties the store, even one that never touches the converter. [Patch 90](patches/90-lasting-store.patch) adds a second kind of key. Set `DXMT_LAB_STAGE_STORE_KEY=converter` beside the store. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else.
 
 The build names the converter by its own code. After the converter was compiled and before the bridge is, [a small step](converter_id.py) hashes every object in the two converter libraries, every object in the LLVM libraries of the link, the store header, the two headers of the converter's interface and the bridge functions between a request and the converter. No list of files and no number has to be kept up to date. Another source, header, patch, compiler flag, compiler, LLVM or architecture that changes the code changes the name. A comment does not.
 
@@ -96,7 +124,7 @@ In [the fixture](RUN.md#small-tiles-for-effects), stacked sprites became faster 
 
 The edge of a sprite is transparent. Many effect shaders compute alpha, discard the pixel if alpha is below a limit, and then compute light. With a limit of zero, a pixel without any alpha passes. It gets all the light, and blending then multiplies the result by zero.
 
-Set `DXMT_LAB_ZERO_ALPHA=1` in a source build with [patch 75](patches/75-zero-alpha.patch). The existing test then also catches an alpha of exactly zero, and Metal stops the pixel there. There is no new branch. The option is off by default and applies to a pipeline only if such a pixel cannot change anything:
+Set `DXMT_LAB_ZERO_ALPHA=1` in a source build with [patch 75](patches/75-zero-alpha.patch). The existing test then also catches an alpha of exactly zero, and Metal stops the pixel there. There is no new branch. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. The option applies to a pipeline only if such a pixel cannot change anything:
 
 - Every written target blends with source alpha times color, added to the target or covering it by that alpha.
 - Depth and stencil are not written, and there is one sample per pixel.
@@ -142,7 +170,7 @@ Each pipeline on the list gets a second, counting version. Both are made togethe
 
 With [vertex overlap](#overlap-vertex-and-fragment-work-in-060), vertices can start while earlier passes still shade pixels. Two rules stopped that in the frames of a real fight. A clear ended the overlap, so the next pass waited for every pixel in front of it. And a vertex shader that reads any texture written since then waited for every pass, not only for the one that wrote it. The second wait hides behind the first, so removing one alone gains nothing.
 
-[Patch 76](patches/76-vertex-waits.patch) removes both. Set `DXMT_LAB_VERTEX_WAITS=1` together with `DXMT_LAB_LEAD=1`, `DXMT_LAB_HEAP_LEAD=1` and `DXMT_LAB_TEXTURE_LEAD=1`. It is off by default, and `abba` takes turns in halves of 12 presents. [Compare them in one recording](Capture.md#compare-early-vertices-in-one-recording).
+[Patch 76](patches/76-vertex-waits.patch) removes both. Set `DXMT_LAB_VERTEX_WAITS=1` together with `DXMT_LAB_LEAD=1`, `DXMT_LAB_HEAP_LEAD=1` and `DXMT_LAB_TEXTURE_LEAD=1`. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. `abba` takes turns in halves of 12 presents. [Compare them in one recording](Capture.md#compare-early-vertices-in-one-recording).
 
 - A clear takes part in the overlap like a draw into the same target. It still ends it next to an aliasing, UAV or split barrier, inside a query, on a heap page that has held a buffer, and at the end of a submission.
 - Each pass has its own fence. A vertex stage waits for the last pass that wrote one of its textures, or for the last possible buffer writer if there is none. Every pass still waits for the pixels of the pass in front of it, so one fence covers all passes up to its own.
@@ -161,7 +189,7 @@ Metal has a stop that no driver asks for. **At every 80th render pass of a comma
 
 Usually it costs nothing, because the vertices are not that far ahead. But if they run further ahead at the end of a frame, and the stop falls about 50 passes before the end, the next Present returns some 2 ms late. The frame after it starts late, and the picture stutters every fifth, seventh or twelfth frame.
 
-[Patch 81](patches/81-even-starts.patch) keeps the vertices at most eight passes ahead in that part of every frame. The stop then has nothing to hold, and all frames start alike. Set `DXMT_LAB_EVEN_STARTS=1` together with `DXMT_LAB_LEAD=1`. It is off by default and works with and without [patch 76](#vertices-behind-a-clear).
+[Patch 81](patches/81-even-starts.patch) keeps the vertices at most eight passes ahead in that part of every frame. The stop then has nothing to hold, and all frames start alike. Set `DXMT_LAB_EVEN_STARTS=1` together with `DXMT_LAB_LEAD=1`. It works with and without [patch 76](#vertices-behind-a-clear). On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else.
 
 - The rule starts at a pass that clears its only color and tests against the depth that the pass in front drew, with nothing but that depth as its target. The game draws its half-size effects this way. It holds until Present. Without such a pass in a frame, nothing changes.
 - From there on, vertices that could start early also wait for the pixels of the pass eight places in front. Each pass gets a fence for that. Vertices that wait for all pixels anyway do not change.
@@ -178,7 +206,7 @@ Usually it costs nothing, because the vertices are not that far ahead. But if th
 
 A vertex shader hands numbers to the pixel shader in groups of four. Metal drops a group that the pixel shader never reads. If it reads one number of the four, Metal keeps them all, and the GPU stores each of them for every vertex. Game shaders often read only one or two.
 
-[Patch 79](patches/79-narrow-outputs.patch) and its [converter pass](narrow_varyings.hpp) let a vertex shader offer each group in every selection of its numbers. The pixel shader takes the selection it needs, and Metal drops the others. `DXMT_LAB_NARROW_OUTPUTS=1` turns it on. It is off by default. Positions, clip distances, 16-bit numbers, the kind of interpolation and the order of the inputs stay the same. There is one such form of each shader, whatever it is combined with, so the option adds no shaders or pipelines. The first launch with it converts and compiles each shader again. If Metal refuses a pipeline in this form, the renderer creates it in the usual one. Pipelines with geometry or tessellation shaders keep the usual form.
+[Patch 79](patches/79-narrow-outputs.patch) and its [converter pass](narrow_varyings.hpp) let a vertex shader offer each group in every selection of its numbers. The pixel shader takes the selection it needs, and Metal drops the others. `DXMT_LAB_NARROW_OUTPUTS=1` turns it on. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. Positions, clip distances, 16-bit numbers, the kind of interpolation and the order of the inputs stay the same. There is one such form of each shader, whatever it is combined with, so the option adds no shaders or pipelines. The first launch with it converts and compiles each shader again. If Metal refuses a pipeline in this form, the renderer creates it in the usual one. Pipelines with geometry or tessellation shaders keep the usual form.
 
 In [the fixture](RUN.md#outputs-in-selections), every pixel stays the same. The gain depends on how many numbers a shader leaves unread. The effect in a real fight has not been measured.
 
@@ -190,7 +218,7 @@ Shaders allow fast math, and Metal may round a vertex output differently once it
 
 The GPU usually tests the depth of a pixel before it runs the pixel shader, so an effect behind a wall costs little. A shader that writes its own depth loses this: the GPU learns the depth only at the end, runs the shader for every hidden pixel and then drops the result.
 
-[Patch 78](patches/78-depth-first.patch) and its [converter pass](depth_first.hpp) put a short block in front of such a shader. It computes only the depth, reads the depth buffer at the same place and discards the pixel if it is clearly behind. `DXMT_LAB_DEPTH_FIRST=1` or `--option depth-first` turns it on. It is off by default.
+[Patch 78](patches/78-depth-first.patch) and its [converter pass](depth_first.hpp) put a short block in front of such a shader. It computes only the depth, reads the depth buffer at the same place and discards the pixel if it is clearly behind. `DXMT_LAB_DEPTH_FIRST=1` or `--option depth-first` turns it on. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else.
 
 **Which shaders:** one, by the first eight digits of its SHA-1. It costs the most of all shaders with their own depth in recorded fights, and nearly all of that goes to pixels that never land. The list decides only what gets faster. If a game changes the shader, the option does nothing. Each pipeline with it is made in both forms at the same time, and each draw picks one, so nothing is compiled at a first draw. `DXMT_LAB_DEPTH_FIRST_SHADERS` replaces the list for tests.
 
@@ -223,7 +251,7 @@ Without the setting, no pipeline, command or shader changes.
 
 A game can draw quads from the vertex number alone, with six corners for each. Two of the six are the same places as two others, but Metal cannot know that and runs the vertex shader for all six. Trails and ribbons can have tens of thousands of such corners.
 
-[Patch 84](patches/84-quad-reuse.patch) and its [proof](quad_corners.hpp) find vertex shaders in which corner 4 always gives the same as corner 2, and corner 5 the same as corner 1. Their draws then share one index buffer, `0 1 2 3 2 1` and so on, and Metal uses the finished corners again. `DXMT_LAB_QUAD_REUSE=1` turns it on. It is off by default. `abba` takes turns for whole frames: 11 presents without, 22 with it and 11 without.
+[Patch 84](patches/84-quad-reuse.patch) and its [proof](quad_corners.hpp) find vertex shaders in which corner 4 always gives the same as corner 2, and corner 5 the same as corner 1. Their draws then share one index buffer, `0 1 2 3 2 1` and so on, and Metal uses the finished corners again. `DXMT_LAB_QUAD_REUSE=1` turns it on. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. `abba` takes turns for whole frames: 11 presents without, 22 with it and 11 without.
 
 - **What counts as proof:** the shader uses the vertex number only minus the first one, and that only divided by 6 or as the remainder. The pass follows the code once for each of the two corners. Every number that depends on the corner must come out the same, from whole numbers and choices alone. It never works out a fraction itself, so the answer does not depend on rounding in our code. Metal's own compiler comes after it, so the fixture compares the pixels too. A shader that writes to memory or that the pass does not understand keeps its usual draw.
 - **Which draws:** triangle lists without indices, from 6 to 65,532 corners for each instance. The first vertex, the first instance, the vertex and triangle numbers and flat values stay the same. Indexed, indirect and mesh shader draws do not change, and neither does anything with geometry, tessellation or stream output.
@@ -235,7 +263,7 @@ In [the fixture](RUN.md#quads-that-repeat-corners), every pixel stays the same. 
 
 *Pending review. Not in a released build.*
 
-Metal can compress a render target on the GPU, unless the app asks to read its raw bits through another format. DXMT asks for that on every packed HDR target. Set `DXMT_LAB_PACKED_COLOR=1` in a source build with [patch 56](patches/56-packed-color.patch) to stop asking for committed `R11G11B10_FLOAT` targets, including those with unordered access. The option defaults to off and works independently of `DXMT_LAB_COLOR`.
+Metal can compress a render target on the GPU, unless the app asks to read its raw bits through another format. DXMT asks for that on every packed HDR target. Set `DXMT_LAB_PACKED_COLOR=1` in a source build with [patch 56](patches/56-packed-color.patch) to stop asking for committed `R11G11B10_FLOAT` targets, including those with unordered access. The option works independently of `DXMT_LAB_COLOR`. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else.
 
 Drawing, sampling and unordered access give the same bits either way. The exception is a raw copy. On the M5 Pro, Metal then replaces the payload of any NaN. The driver keeps a second texture with the raw words for a target once a copy could have brought in such a payload. It decides while submitting work, when the order of earlier writes is known. If a queue waits for a signal that nobody has issued yet, later submissions can run first. From then on every raw copy of these targets keeps the words.
 
@@ -411,7 +439,7 @@ The longer gaps with the map closed are why this stays optional. The prototype a
 
 In a heavy fight the GPU always has a finished frame waiting. That frame gains no speed from waiting, but the controls it read get old. [Patch 80](patches/80-fresh-pacing.patch) starts the game's next frame later, so that it arrives just before the GPU runs dry. It replaces the pacing above, which starts over whenever a frame takes the GPU more than 14.8 ms.
 
-Set `DXMT_LAB_FRESH_PACING=1`. `abba` turns it off, on, on, off in blocks of 240 frames. It is off by default. The launcher has no switch for it. It needs the pixel grid and exactly two drawables (**Shorter Metal Queue**), and switches itself off without them. The log says `LABFRESH on` with the reserve, or `LABFRESH off` with the reason. **Smooth Frame Timing** has no effect while it is on.
+Set `DXMT_LAB_FRESH_PACING=1`. `abba` turns it off, on, on, off in blocks of 240 frames. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else, and off with **Responsive** or **Smooth** timing. It needs the pixel grid and exactly two drawables (**Shorter Metal Queue**), and switches itself off without them. The log says `LABFRESH on` with the reserve, or `LABFRESH off` with the reason. **Smooth Frame Timing** has no effect while it is on.
 
 After `Present` it waits, for 15 ms at most, until the GPU has only this much work left:
 
@@ -463,7 +491,7 @@ Then one long CPU frame at a time, two runs of each. This is the longest step be
 
 The simulation expected 6.3 ms younger frames and 7 ms longer gaps for these loads. The window showed 5 and 5 to 6 ms.
 
-**It has not run in the game yet.** The test window gets its drawables back later than the game, so its queue is shorter. With 14 ms of GPU time there was nothing to gain in it, and nothing changed. At 90 FPS it did not wait once in two runs of 1,199 frames. Pacing does not raise the frame rate.
+**In the game,** it was on in one evening of play that felt smooth. Nothing was compared, so its effect in fights is still open. The test window gets its drawables back later than the game, so its queue is shorter. With 14 ms of GPU time there was nothing to gain in it, and nothing changed. At 90 FPS it did not wait once in two runs of 1,199 frames. Pacing does not raise the frame rate.
 
 ## Steady brightness
 
@@ -471,7 +499,7 @@ The simulation expected 6.3 ms younger frames and 7 ms longer gaps for these loa
 
 macOS keeps some brightness above white in reserve for HDR, its headroom. On the MacBook Pro we tested, it holds the reserve at 1.2 times white while the Dock, a banner or another system window is visible. It lowers it to 1.0 exactly 15 seconds after the last one left. **Each change takes two seconds, and in that time macOS draws the screen anew instead of showing the game's picture itself.** Pictures then arrive about 14 ms later, and unevenly. Every launch has three such changes in its first 45 seconds, and each banner adds two.
 
-[Patch 85](patches/85-steady-headroom.patch) lets the game's own layer ask for 1.2 all the time, so that nothing is left to change. Set `DXMT_LAB_STEADY_HEADROOM=1`. It is off by default and needs macOS 26 or later. The log says `LABHEADROOM 1.2` once it asks.
+[Patch 85](patches/85-steady-headroom.patch) lets the game's own layer ask for 1.2 all the time, so that nothing is left to change. Set `DXMT_LAB_STEADY_HEADROOM=1`. It needs macOS 26 or later. On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. The log says `LABHEADROOM 1.2` once it asks.
 
 - The picture's format, color space and values stay as they are. macOS may not tone map it.
 - It takes part only in plain sRGB with 8 or 10 bits a channel. If the game chooses HDR, BT.2020 or a floating-point format, the layer goes back to the values that macOS sets by itself.
@@ -550,7 +578,7 @@ Leave the exit off for a game until its own shaders have been measured. On the l
 
 ## Discard faded pixels early
 
-Set `DXMT_LAB_EARLY_DISCARD=1` in a lab process with a build that includes [patch 77](patches/77-early-discard.patch), or use `--option early-discard` for [one launch](Capture.md#extra-settings-for-one-launch). It defaults to off.
+Set `DXMT_LAB_EARLY_DISCARD=1` in a lab process with a build that includes [patch 77](patches/77-early-discard.patch), or use `--option early-discard` for [one launch](Capture.md#extra-settings-for-one-launch). On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else.
 
 An effect shader often discards a pixel when its alpha is below a limit, and alpha is a product. One factor, for example a fade at the edge of an area, can be known after a small part of the code. The rest of alpha takes most of the shader. If no other factor can exceed 1, the pixel is lost as soon as that one factor is below the limit. The translator then moves the code of the factor to the start and adds a discard there. Metal stops shading a group of four pixels when all of them are discarded, so no vote is needed. The shader's own discard stays and decides all other pixels.
 
@@ -589,7 +617,7 @@ Sprites at a 60% cutoff showed no measurable change. The opaque `whole` material
 
 ## Read zeros by index instead of by pointer
 
-Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). The switch defaults to off, and the Finder launcher does not set it. It takes the place of `DXMT_LAB_RECORDS`.
+Set both `DXMT_LAB_BUFFER_GROUPS=1` and `DXMT_LAB_NEAR_ZERO=1` in a lab process with a matching source-built bridge that includes [patch 57](patches/57-near-zero-reads.patch). On by default [on grid 76](#smoother-fights-by-default-on-grid-76), off everywhere else. It takes the place of `DXMT_LAB_RECORDS`.
 
 D3D12 returns zero for a structured read past the end of a view. Grouped reads get that zero by swapping the pointer for one to a zero row in the descriptor heap. The pointer then differs per pixel, and Metal has to carry and add 64 bits for each record. With this switch the driver keeps 2,048 zero bytes behind every buffer resource and writes the distance to them into the view. An invalid index becomes that distance. The base pointer stays the same for the whole draw, and the check costs one 32-bit comparison and select. Fields at an offset known only at run time use the same check for each word.
 

@@ -45,7 +45,11 @@ For the optional [76/47 display experiment](Grid.md), add `--grid-76` to **prepa
 
 Check verifies the stamped key Wine files, DXMT modules, prefix DLLs, mappings and client layout without launching Wine. Play repeats those checks, waits for this profile to be idle and keeps the lock through the Wine server wait. Keep the terminal open. If a handoff fails, close this client's processes normally before retrying. A failed preparation leaves its private directory for inspection. Use a new directory for another attempt. The launcher does not force-stop processes, change the original client or provide an automatic update or rollback path. Back up any valuable changes in the trial profile before removing it.
 
-For a grid 76 profile, add `--timing responsive` or `--timing smooth` to a single `play.py check` or `play.py play` command. The flag applies to that invocation only. Omit it to keep the original behavior. See [frame timing](Desk.md#frame-timing-on-grid-76) for the persistent Finder preference.
+For a grid 76 profile, add `--timing responsive` or `--timing smooth` to a single `play.py check` or `play.py play` command. The flag applies to that invocation only, and replaces [fresh pacing](README.md#fresh-pacing). See [frame timing](Desk.md#frame-timing-on-grid-76) for the persistent Finder preference.
+
+## Smoother fights on grid 76
+
+`check` and `play` use [a set of experiments for heavy fights](README.md#smoother-fights-by-default-on-grid-76) on a grid 76 profile. Add `--fights off` to leave them out of one invocation. The game then gets the same settings as before the set existed. The [Finder preference](Desk.md#smoother-fights-on-grid-76) remembers the choice. `check` prints what a launch would use. Retina profiles, `build` and `prepare` never use the set.
 
 ## Optional picture filter
 
@@ -68,13 +72,15 @@ If companion tools or other windows sit above the game, try `--early-handoff` wi
 
 ## Stages kept between launches
 
-For a source build that includes patch 59, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Omit the option to return to the original path. Delete that folder to remove everything it stored.
+On grid 76, `play` keeps converted shaders and reuses them by default, up to 4096 MiB, without comparing them again. Each file still has a checksum. Use `--stage-store off` to leave the store out, or `--stage-store verify` to compare it.
 
-After the second session exits normally, find the last `LABSTORE verify` line in the local log. Use `reuse` only if `hits` is close to `lookups`, `checked` is close to `hits`, and `mismatches` is 0. A few checks alone prove little, because shaders repeat within one session. Repeat both sessions after a renderer or macOS update, because either one starts a new set of entries.
+On Retina and with `--fights off`, the store stays off until you add the option, and then has a limit of 512 MiB. If the folder already holds more than that, the oldest entries are deleted. To check the store before you rely on it, add `--stage-store verify` to `play` for two sessions, then switch to `--stage-store reuse`. The first session starts empty and only fills the store. The second converts every shader as usual and compares it with the stored copy, so neither is faster. The files stay in this profile under `Home/Shaders/stages`. Delete that folder to remove everything it stored.
 
-A mismatch removes the wrong entry and turns the store off for that renderer build. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
+After the second session exits normally, find the last `LABSTORE verify` line in the local log. Use `reuse` only if `hits` is close to `lookups`, `checked` is close to `hits`, and `mismatches` is 0. A few checks alone prove little, because shaders repeat within one session. Repeat both sessions after a macOS update, because it starts a new set of entries. So does a renderer update, unless the settings for fights are on and the shader converter stayed the same.
 
-Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translation would come from the store, so the comparison would prove nothing.
+A mismatch removes the wrong entry and turns the store off for that renderer build, or for every build with that converter if the settings for fights were on. `play`, `check` and the log then say so, in both modes. Delete the folder to start again.
+
+Do not combine `--shaders verify` with `--stage-store reuse`. The fresh translation would come from the store, so the comparison would prove nothing. With `--shaders verify` alone, the launcher leaves the store off by itself.
 
 | Count | Meaning |
 | --- | --- |
