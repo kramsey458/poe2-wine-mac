@@ -399,8 +399,9 @@ class Setup:
         part = target.with_name("part")
         if part.exists():
             shutil.rmtree(part)
+        ours = shutil.ignore_patterns("__pycache__", ".*", "tmp*", "mock *")  # Without what running tests leave there.
         for name in ("labs/dxmt", "engine", "setup"):
-            shutil.copytree(self.repo / name, part / name, ignore=shutil.ignore_patterns("__pycache__", ".*"))
+            shutil.copytree(self.repo / name, part / name, ignore=ours)
         # The copy counts only if it can check the profile that it is meant to start.
         if not self.wait(self.begin("launcher", PYTHON, "-IB", part / "labs/dxmt/desk.py", "check")):
             os.rename(part, target)
