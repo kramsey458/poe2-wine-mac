@@ -299,6 +299,78 @@ class Beside(unittest.TestCase):
             self.assertEqual(motion.scene(motion.Motion(film(even(350), scene=[row(2000, 1000, ms, 100)])), range(350)), want)
 
 
+def shown(n, slow=range(0), wait=1.3, starts=None):
+    """Pictures as macOS shows them: at once, or 13 ms later for three of four frames in some places."""
+    return [s + 13 + wait + (13 if i in slow and i % 4 else 0) for i, s in enumerate(starts or even(n))]
+
+
+class Aside(unittest.TestCase):
+    def test_a_brightness_ramp_is_found_by_the_way_to_the_screen(self):
+        ramp = range(1000, 1000 + 2000 // STEP)
+        m = motion.Motion(film(even(2000), shown(2000, ramp), covered=pixels()))
+        (a, b), = m.ramps()
+        self.assertLessEqual(abs(a - ramp[0]) + abs(b - ramp[-1]), 2)
+        out = motion.aside(m, None)
+        times, seconds, gaps = motion.left_out(m, out)["ramps"]
+        self.assertEqual((times, round(seconds)), (1, 2))
+        self.assertGreater(gaps, 20)
+        blocks = [v for v, _ in m.blocks()]
+        rate = lambda **o: motion.sums(motion.grouped(m, blocks, {}, **o)["heavy play"])["gap25"]
+        self.assertGreater(rate(), 60)
+        self.assertEqual(rate(out_of=out), 0)
+
+    def test_what_is_no_ramp_stays_in(self):
+        self.assertEqual(motion.Motion(film(even(2000), shown(2000, range(1000, 1030)))).ramps(), [])  # Half a second
+        self.assertEqual(motion.Motion(film(even(2000), shown(2000, range(800, 1300)))).ramps(), [])  # 7.5 s: something else is wrong, and it must show.
+        self.assertEqual(motion.Motion(film(even(2000), shown(2000, range(900, 1030), wait=14))).ramps(), [])  # Never the short way
+        self.assertEqual(motion.Motion(film(even(300), [None] * 300)).ramps(), [])
+
+    def test_only_what_is_left_makes_a_run(self):
+        self.assertEqual(motion.rest(range(10), {0: "loads", 4: "ramps", 5: "ramps"}), [[1, 2, 3], [6, 7, 8, 9]])
+        self.assertEqual(motion.rest(range(3), dict.fromkeys(range(3), "loads")), [])
+
+    def test_a_ramp_takes_its_whole_pair_out(self):
+        n = 6000
+        plain = switched(n)
+        for places, lost in ((range(0), 0), (range(2500, 2550), 1)):
+            sides = motion.turns(plain, {}, out_of=dict.fromkeys(places, "ramps"))
+            self.assertEqual([len(s["heavy play"]) for s in sides], [n // 480 - lost] * 2)
+
+    def load(self, folder, reads, freeze=0, after=0, gpu=True):
+        """A launch in which frame 1000 takes freeze ms longer and the next ones after ms, while the disk reads that many MiB."""
+        starts = [0]
+        for i in range(1, 2000):
+            starts.append(starts[-1] + STEP + (freeze if i == 1000 else after if 1000 < i <= 1100 else 0))
+        path = folder / f"Passes-{reads}-{freeze}-{after}.bin"
+        frames = [pack(i + 1, SCENE, int(START + (a + 1) * MS), int(START + (a + 40) * MS), flags=0) for i, a in enumerate(starts)]
+        path.write_bytes(capture(frames, every=7))
+        notes = b""
+        for i, a in enumerate(starts):
+            at = START + (a + 1) * MS + 300  # The other recorder looks at the clock a moment later.
+            notes += freezes.NOTE.pack(freezes.FRAME, 0, 1, i + 1, at, 0, 0, 0, 0, 0, 0, 0, (reads if i >= 1000 else 0) << 20)
+            notes += freezes.NOTE.pack(freezes.FRAME_GPU, 0, 1, i + 1, at, 0, 0, 0, 0, 4000, 0, 0, 0) if gpu else b""
+        path.with_name(path.name.replace("Passes", "Stalls")).write_bytes(freezes.FILE.pack(freezes.MAGIC, 2, freezes.NOTE.size, 0, 0, *(0,) * 5) + notes)
+        m = motion.Motion(motion.longest(path))
+        return path, m, motion.loads(path, m)
+
+    def test_a_load_needs_the_disk_or_new_memory(self):
+        with tempfile.TemporaryDirectory(prefix="motion-check-") as folder:
+            folder = Path(folder)
+            _, m, found = self.load(folder, 60, 200)
+            (a, b), = found
+            self.assertTrue(a < 1000 <= b and b - a < 80, (a, b))
+            self.assertEqual(motion.left_out(m, motion.aside(m, found))["loads"][::2], (1, 1))
+            self.assertEqual(self.load(folder, 0, 200)[2], [])  # A freeze. Nothing was read, so it stays in.
+            self.assertEqual(self.load(folder, 60, 0)[2], [])  # Textures for the next hill
+            self.assertEqual(len(self.load(folder, 120, 0)[2]), 1)
+            self.assertEqual(len(self.load(folder, 120, 0, gpu=False)[2]), 1)
+            (a, b), = self.load(folder, 120, 200, 15)[2]  # 1.5 s at half the pace, although the GPU has time
+            self.assertTrue(1080 <= b <= 1130, b)
+            path = folder / "Passes-alone.bin"
+            path.write_bytes((folder / "Passes-0-200-0.bin").read_bytes())
+            self.assertIsNone(motion.loads(path, m))
+
+
 class Command(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="motion-check-")
@@ -336,6 +408,9 @@ class Command(unittest.TestCase):
         self.assertIn("Speed       no clear difference", got.stdout)
         self.assertNotIn("CAREFUL", got.stdout)
         self.assertNotIn("all heavy play", got.stdout)
+        self.assertIn("Brightness ramps of macOS:  0 times, 0 s, 0 gaps over 25 ms before, 0 times, 0 s, 0 gaps over 25 ms now", got.stdout)
+        self.assertIn("Loads are still inside. To find them, both launches need --option stalls.", got.stdout)
+        self.assertEqual(json.loads((self.top / "pair.json").read_text())["left_out"], dict(before=dict(ramps=[0, 0, 0]), now=dict(ramps=[0, 0, 0])))
         self.assertEqual(json.loads((self.top / "pair.json").read_text())["heavy play"]["words"]["Speed"], "no clear difference")
         got = self.run_it(launch("other", 40, 200, 3), "--before", old, "--range", "boss=5:60", "--before-range", "boss=3:58")
         self.assertRegex(got.stdout, r"\nboss: 5\d s before, 5\d s now\n")
@@ -344,6 +419,7 @@ class Command(unittest.TestCase):
             self.assertEqual(self.run_it(new, *wrong).returncode, 2, wrong)
         got = self.run_it(new, "--turns")
         self.assertEqual((got.returncode, got.stdout.count("no clear difference")), (0, 4))
+        self.assertIn("Brightness ramps of macOS:  0 times, 0 s, 0 gaps over 25 ms\n", got.stdout)
 
     def test_heavy_play_ranges_timeline_and_json(self):
         scene = lambda i: SCENE if i >= 700 else [row(2000, 1000, 5, 100)]

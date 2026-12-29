@@ -60,8 +60,11 @@ python3 -IB labs/dxmt/motion.py ~/PoE2Session/Logs/Passes-both-….bin --turns
 | **Speed** | Pictures a second |
 | **Input delay** | The age of the picture, from the first GPU command of a frame until it is on screen, and the game's work before that command. Shorter is better. If the one shrinks and the other grows, the word is **MIXED**. |
 | **Smoothness** | The change from one step to the next, the motion error and late starts. The motion error is the time between two pictures minus the time between the starts of their frames. |
-| **Gaps** | Steps over 25, 33 and 50 ms, each minute. Loads count as well. |
+| **Gaps** | Steps over 25, 33 and 50 ms, each minute |
 
+- **Loads and brightness ramps are left out** of all rows. Two launches never have the same ones, and they used to fill the group "standing" with gaps. The first lines say how often they came and how many gaps they took along. Read those too, because a build that loads worse shows only there.
+  - *A ramp:* macOS moves the brightness for two seconds, for example when a message comes or goes. It then draws the screen anew instead of showing the game's picture itself. `motion.py` looks for one to 4.5 seconds in which most pictures reach the screen over 6 ms after the GPU is done. A longer stretch has another cause, so it stays in. If macOS draws the screen anew all the time, as with a window, ramps cannot be told apart.
+  - *A load:* a second in which the game read 100 MB or took 300 MB of memory, or in which a frame took over 100 ms with half as much. If the game holds itself back afterwards, up to five more seconds go with it. This needs `--option stalls` in both launches. A long frame without any of this is a freeze, and it stays in.
 - **Heavy play is told by its effects:** at least 2 % of their pixels change in 0.1 s. A limit in GPU time would move the easier fights out of the group as soon as a build gets faster. Without `pixels` only the GPU time is left, and the report says so.
 - **Why the age does not start at the present call:** a setting can let the game wait inside that call. Counted from there, the wait would hide its own gain. The time between the call's return and the first GPU command comes from the file of `stalls`, for frames after a call over 5 ms.
 - **luck** is the share of random swaps between both sides that set them as far apart. A word needs 0.01 or less, shared by the rows behind it. When we compared recordings with themselves, 3 of 560 words claimed a change.

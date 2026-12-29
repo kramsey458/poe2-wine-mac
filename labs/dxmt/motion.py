@@ -47,6 +47,11 @@ GAPS = 20, 25, 33, 50
 DRAWS, SWAPS = 200, 999  # Random draws for the range of a change, and random swaps that say how often luck does as much
 SURE = .01           # Shared by the rows behind one word, such as SMOOTHER
 ALIKE = 1.25         # Two scenes whose amount of work differs by more than this are not the same scene
+DIRECT_MS, COMPOSED_MS = 4, 6  # From GPU end to screen: 1.3 ms if macOS shows the game's picture itself, about 14 while it draws the screen anew
+RAMP_S = 1, 4.5      # That long it does so while it moves the brightness: 2 s, or up to 4 if it turns round. Anything longer stays in.
+RAMP_SHARE = .5      # In a ramp 6 to 9 of 10 pictures come late. The others still take the short way.
+READ_MIB, NEW_MIB, CUT_MS, SOME_MIB = 100, 300, 100, 50  # A second of loading: that much read or allocated, or a long step and a little of both
+SETTLE_S = 5         # After a load the game can hold itself back. Longer than this is not blamed on the load.
 TRIES, MOST = 200, 40  # MOST: groups of 400 frames that are searched for a beat, those with the most late starts
 
 
@@ -215,6 +220,33 @@ class Motion:
         self.still = standstills(capture, self.moved)
         self.counted = bool(self.moved)
 
+    def ramps(self):
+        """[(first, last)] places of the stretches in which macOS drew the screen anew, as it does while it moves the brightness.
+
+        Then most pictures reach the screen about 14 ms after the GPU is done, and in steps of 8.3 ms. A game that never took
+        the short way has no such stretches.
+        """
+        seen = [i for i, h in enumerate(self.heads) if h.shown and h.last]
+        wait = [(self.heads[i].shown - self.heads[i].last) / 1e6 for i in seen]
+        if not seen or statistics.median(wait) > DIRECT_MS:
+            return []
+        at, slow, out = [self.heads[i].shown for i in seen], [0], []
+        for x in wait:
+            slow.append(slow[-1] + (x > COMPOSED_MS))
+        for k, t in enumerate(at):
+            a, b = bisect.bisect_left(at, t - 250 * MS), bisect.bisect_right(at, t + 250 * MS)
+            if b - a >= 10 and slow[b] - slow[a] >= RAMP_SHARE * (b - a):
+                if out and t - at[out[-1][1]] < 500 * MS:
+                    out[-1][1] = k
+                else:
+                    out.append([k, k])
+        spread = []
+        for a, b in out:
+            if RAMP_S[0] <= (at[b] - at[a]) / 1e9 <= RAMP_S[1]:
+                near = [k for k in range(bisect.bisect_left(at, at[a] - 250 * MS), bisect.bisect_right(at, at[b] + 250 * MS)) if wait[k] > COMPOSED_MS]
+                spread.append((seen[near[0]], seen[near[-1]]))
+        return spread
+
     def started_late(self, i):
         return bool(self.late[i] and self.late[i][1])
 
@@ -289,6 +321,19 @@ ROWS = (  # name, key, share or None for the mean, digits, title, from which cha
     *((f"gap{ms}", f"gap{ms}", None, 1, f"gaps over {ms} ms, each minute", 0, -1) for ms in GAPS))
 
 
+def notes(path):
+    """The notes of each file that the recorder of stalls wrote in the same launch."""
+    import freezes
+    for p in passes.family(path.with_name(path.name.replace("Passes-", "Stalls-", 1))) if path.name.startswith("Passes-") else []:
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        if len(data) >= freezes.FILE.size and data[:8] == freezes.MAGIC:
+            body = memoryview(data)[freezes.FILE.size:]
+            yield freezes.NOTE.iter_unpack(body[:len(body) // freezes.NOTE.size * freezes.NOTE.size])
+
+
 def returned(path, heads):
     """{place: time} when Present gave the game back its thread, for the frames after a long Present.
 
@@ -296,16 +341,8 @@ def returned(path, heads):
     """
     import freezes
     present, best = freezes.KINDS.index("api_present"), {}
-    for p in passes.family(path.with_name(path.name.replace("Passes-", "Stalls-", 1))) if path.name.startswith("Passes-") else []:
-        try:
-            data = p.read_bytes()
-        except OSError:
-            continue
-        if len(data) < freezes.FILE.size or data[:8] != freezes.MAGIC:
-            continue
-        body = memoryview(data)[freezes.FILE.size:]
-        calls = sorted((n[4], n[5]) for n in freezes.NOTE.iter_unpack(body[:len(body) // freezes.NOTE.size * freezes.NOTE.size])
-                       if n[0] == freezes.CALL and n[1] == present)
+    for file in notes(path):
+        calls = sorted((n[4], n[5]) for n in file if n[0] == freezes.CALL and n[1] == present)
         begins, found = [a for a, _ in calls], {}
         for i, (h, after) in enumerate(zip(heads, heads[1:])):
             k = bisect.bisect_right(begins, h.request) - 1
@@ -313,6 +350,81 @@ def returned(path, heads):
                 found[i + 1] = calls[k][1]
         best = max(best, found, key=len)
     return best
+
+
+def loads(path, motion):
+    """[(first, last)] places of the seconds in which the game loaded, and of the slow ones right after. None without the file of stalls.
+
+    A long step alone is no load, because a freeze looks the same. The disk or new memory must say so as well.
+    """
+    import freezes
+    heads, best = motion.heads, {}
+    place = {h.ticket: i for i, h in enumerate(heads)}
+    for file in notes(path):
+        found = {}
+        for n in file:  # The patcher counts its frames from 1 as well, so the time must fit too.
+            if n[0] == freezes.FRAME and n[3] in place and abs(n[4] - heads[place[n[3]]].request) < MS:
+                found[place[n[3]]] = [n[12] / 2 ** 20, 0]
+            elif n[0] == freezes.FRAME_GPU and place.get(n[3]) in found:
+                found[place[n[3]]][1] = n[9]
+        best = max(best, found, key=len)
+    if not best:
+        return None
+    second, seconds = lambda i: (heads[i].begin - heads[0].begin) // (1000 * MS), {}
+    for a, b in zip(sorted(best), sorted(best)[1:]):
+        s = seconds.setdefault(second(b), [0, 0, 0, a, b])
+        s[0] += max(0, best[b][0] - best[a][0])
+        s[1] += abs(best[b][1] - best[a][1]) if best[a][1] and best[b][1] else 0
+        s[2], s[4] = max(s[2], (heads[b].begin - heads[a].begin) / 1e6), b
+    out = []
+    for k, (read, new, step, a, b) in sorted(seconds.items()):
+        before = seconds.get(k - 1, (0, 0))
+        if read >= READ_MIB or new >= NEW_MIB or step > CUT_MS and read + new + before[0] + before[1] >= SOME_MIB:
+            if out and heads[a].begin - heads[out[-1][1]].begin <= 1000 * MS:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+    usual = statistics.median([x for x in motion.steps if x] or [0])
+    for o in out:
+        end = heads[o[1]].begin + SETTLE_S * 1000 * MS
+        while o[1] + 20 < len(heads) and heads[o[1]].begin < end:
+            near = range(o[1] + 1, o[1] + 21)
+            step = statistics.median(motion.steps[i] or 0 for i in near)
+            if step < 1.3 * usual or step < 1.5 * statistics.median(heads[i].busy for i in near) / 1e6:
+                break
+            o[1] += 10
+    return [tuple(o) for o in out]
+
+
+def aside(motion, loaded):
+    """{place: "loads" or "ramps"} of the frames that say nothing about two builds."""
+    out = {}
+    for kind, stretches in (("ramps", motion.ramps()), ("loads", loaded or [])):
+        out.update((i, kind) for a, b in stretches for i in range(a, b + 1))
+    return out
+
+
+def rest(run, out):
+    """The parts of a run between the frames that were left out."""
+    parts = [[]]
+    for i in run:
+        if i in out:
+            parts.append([])
+        else:
+            parts[-1].append(i)
+    return [p for p in parts if p]
+
+
+def left_out(motion, out):
+    """{kind: (times, seconds, gaps over 25 ms)}. The step to the first frame after a stretch began inside it, so it counts too."""
+    found = {}
+    for kind in ("loads", "ramps"):
+        places = [i for i, k in sorted(out.items()) if k == kind]
+        times = sum(i - 1 not in out or out[i - 1] != kind for i in places)
+        after = [i + 1 for i in places if i + 1 < len(motion.heads) and i + 1 not in out]
+        step = lambda i: (motion.heads[i].shown - motion.heads[i - 1].shown) / 1e6 if i and motion.steps[i] and motion.heads[i].shown and motion.heads[i - 1].shown else 0
+        found[kind] = times, sum(motion.steps[i] or 0 for i in places) / 1000, sum(step(i) > LONG_MS for i in places + after)
+    return found
 
 
 def scene(motion, run, heavy=HEAVY_MS):
@@ -445,9 +557,9 @@ def verdicts(r):
     return out
 
 
-def grouped(motion, runs, back, heavy=HEAVY_MS):
+def grouped(motion, runs, back, heavy=HEAVY_MS, out_of=()):
     out = defaultdict(list)
-    for run in runs:
+    for run in (part for run in runs for part in rest(run, out_of)):
         if whole(motion, run) and (kind := scene(motion, run, heavy)):
             out[kind].append(piece(motion, run, back))
     return out
@@ -457,10 +569,11 @@ def whole(motion, run):
     return len(run) >= 60 and sum(bool(motion.heads[i].shown) for i in run) >= .9 * len(run)
 
 
-def turns(motion, back, heavy=HEAVY_MS):
+def turns(motion, back, heavy=HEAVY_MS, out_of=()):
     """(off, on) as grouped(), for a launch in which the renderer switched something in blocks of 240 frames.
 
     Neighbours around one switch are a pair. Without the first 60 frames of each block, and only if both show the same kind of scene.
+    A load or a ramp in one of them takes the whole pair out.
     """
     import abba
     sides, runs = (defaultdict(list), defaultdict(list)), defaultdict(list)
@@ -469,7 +582,7 @@ def turns(motion, back, heavy=HEAVY_MS):
             runs[(h.ticket - 1) // abba.BLOCK].append(i)
     for block in range(0, max(runs, default=0), 2):
         two = [runs.get(block, []), runs.get(block + 1, [])]
-        if all(whole(motion, run) for run in two):
+        if all(whole(motion, run) and not any(i in out_of for i in run) for run in two):
             kinds = {scene(motion, run, heavy) for run in two}
             if len(kinds) == 1 and None not in kinds:
                 for k, run in enumerate(two):
@@ -602,25 +715,42 @@ def ranges(motion, texts):
 
 def pair(motion, a, say):
     """Two recordings, or the two kinds of blocks in one."""
-    back = returned(a.capture, motion.heads)
+    back, loaded = returned(a.capture, motion.heads), loads(a.capture, motion)
+    old = Motion(longest(a.before)) if a.before else None
+    if old:
+        behind, before = returned(a.before, old.heads), loads(a.before, old)
+        if loaded is None or before is None:
+            loaded = before = None  # Both sides are cut in the same way or not at all.
+        cut_old = aside(old, before)
+    cut = aside(motion, loaded)
     if a.turns:
-        titles, sides = ("off", "on"), turns(motion, back, a.heavy)
+        titles, sides = ("off", "on"), turns(motion, back, a.heavy, cut)
         say("Off and on blocks of 240 frames in one launch. If the renderer switched in other steps, as effect-tiles-abba does, this comparison means nothing.")
     else:
-        old = Motion(longest(a.before))
-        titles, behind = ("before", "now"), returned(a.before, old.heads)
+        titles = "before", "now"
         if a.range:
-            cut = lambda m, texts, b: {n: [piece(m, run[k:k + 300], b) for k in range(0, len(run), 300) if len(run[k:k + 300]) >= 60] for n, run in ranges(m, texts)}
-            sides = [cut(old, a.before_range, behind), cut(motion, a.range, back)]
+            split = lambda m, texts, b, out_of: {n: [piece(m, run[k:k + 300], b) for run in rest(whole_run, out_of) for k in range(0, len(run), 300) if len(run[k:k + 300]) >= 60]
+                                                 for n, whole_run in ranges(m, texts)}
+            sides = [split(old, a.before_range, behind, cut_old), split(motion, a.range, back, cut)]
         else:
             if old.counted != motion.counted:
                 raise ValueError("Only one of the two was recorded with --option pixels, so their scenes cannot be told apart in the same way. Give ranges.")
-            sides = [grouped(m, [v for v, _ in m.blocks()], b, a.heavy) for m, b in ((old, behind), (motion, back))]
+            sides = [grouped(m, [v for v, _ in m.blocks()], b, a.heavy, c) for m, b, c in ((old, behind, cut_old), (motion, back, cut))]
         say("Two launches. Nobody can tell from the files whether both sides show the same scene. Two launches of one build show how much that alone changes.")
+    amounts = {"before": left_out(old, cut_old), "now": left_out(motion, cut)} if old else {"launch": left_out(motion, cut)}
+    if loaded is None:
+        for v in amounts.values():
+            del v["loads"]  # Nobody looked for them. That is not the same as none.
+    say("\nLeft out of everything below, in the whole launch:")
+    for kind, title in (("ramps", "Brightness ramps of macOS:"), ("loads", "Loads:")):
+        if kind == "loads" and loaded is None:
+            say("  Loads are still inside. To find them, " + ("both launches need" if old else "the launch needs") + " --option stalls.")
+        else:
+            say(f"  {title:28}" + ", ".join(f"{'once' if n == 1 else f'{n} times'}, {s:.0f} s, {g} gaps over {LONG_MS} ms{'' if side == 'launch' else ' ' + side}" for side, (n, s, g) in ((k, v[kind]) for k, v in amounts.items())))
     names = [n for n in ("standing", "walking", "heavy play", "the rest") if any(n in s for s in sides)] or list(sides[0])
     if not names:
         raise ValueError("No five seconds of play were shown.")
-    out = {}
+    out = dict(left_out=amounts)
     for name in names:
         if not all(s.get(name) for s in sides):
             say(f"\n{name}: only on one side, so there is nothing to compare.")
@@ -628,7 +758,7 @@ def pair(motion, a, say):
         out[name] = table(name, sides[0][name], sides[1][name], titles, say, a.turns)
     if not motion.counted:
         say("\nWithout --option pixels, heavy play is told by its GPU time. A faster build then moves the easier fights out of that group.")
-    return out or dict(nothing=True)
+    return out
 
 
 def main():
