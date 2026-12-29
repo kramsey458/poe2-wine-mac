@@ -736,6 +736,7 @@ class Record(Case):
         ("early-discard", "EARLY_DISCARD", "1"),
         ("narrow-outputs", "NARROW_OUTPUTS", "1"),
         ("depth-first", "DEPTH_FIRST", "1"),
+        ("steady-headroom", "STEADY_HEADROOM", "1"),
     )
     # What the sets for heavy fights turn on.
     FIGHTS = {"fights2": ("NEAR_ZERO", "PACKED_COLOR", "ZERO_ALPHA", "EARLY_DISCARD", "VERTEX_WAITS"),

@@ -63,6 +63,7 @@ SOURCE_PATCHES = (
     "78-depth-first",
     "82-shader-abba",
     "83-depth-count",
+    "85-steady-headroom",
 )
 
 

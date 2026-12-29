@@ -129,6 +129,7 @@ OPTIONS = {
     VERSIONS[3]: dict(DXMT_LAB_SHADER_ABBA="depth-first", DXMT_LAB_DEPTH_FIRST="1"),  # Patch 78 has both forms ready, and its own list of shaders.
     "depth-first": dict(DXMT_LAB_DEPTH_FIRST="1"),
     **{name: dict(DXMT_LAB_QUAD_REUSE=value) for name, value in zip(QUADS, ("1", "abba"))},
+    "steady-headroom": dict(DXMT_LAB_STEADY_HEADROOM="1"),  # Patch 85.
     "lead-abba": dict(DXMT_LAB_LEAD="abba"),  # Replaces the launcher's 1. The other two LEAD settings follow it.
 }
 # The patches for heavy fights at once. An option beside it replaces the same setting of the set, in either order.

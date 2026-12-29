@@ -448,6 +448,26 @@ The simulation expected 6.3 ms younger frames and 7 ms longer gaps for these loa
 
 **It has not run in the game yet.** The test window gets its drawables back later than the game, so its queue is shorter. With 14 ms of GPU time there was nothing to gain in it, and nothing changed. At 90 FPS it did not wait once in two runs of 1,199 frames. Pacing does not raise the frame rate.
 
+## Steady brightness
+
+*Pending review. Not in a released build.*
+
+macOS keeps some brightness above white in reserve for HDR, its headroom. On the MacBook Pro we tested, it holds the reserve at 1.2 times white while the Dock, a banner or another system window is visible. It lowers it to 1.0 exactly 15 seconds after the last one left. **Each change takes two seconds, and in that time macOS draws the screen anew instead of showing the game's picture itself.** Pictures then arrive about 14 ms later, and unevenly. Every launch has three such changes in its first 45 seconds, and each banner adds two.
+
+[Patch 85](patches/85-steady-headroom.patch) lets the game's own layer ask for 1.2 all the time, so that nothing is left to change. Set `DXMT_LAB_STEADY_HEADROOM=1`. It is off by default and needs macOS 26 or later. The log says `LABHEADROOM 1.2` once it asks.
+
+- The picture's format, color space and values stay as they are. macOS may not tone map it.
+- It takes part only in plain SDR: 8 or 10 bits a channel in sRGB or BT.2020. If the game chooses HDR or a floating-point format, the layer goes back to the values that macOS sets by itself.
+- The driver still sees HDR as off, because it reads another property.
+- It adds no pipelines, passes or shaders, and no frame waits for longer.
+- Changes from the brightness keys, the light sensor or real HDR content remain.
+
+In a full-screen test window, not in the game itself, each of the two runs without the option had three changes, at 15, 21 and 41 seconds. In them, 38% of the pictures took more than 6 ms from the end of the GPU's work to the screen. The two runs with the option had no change and 0.2% such pictures around the same seconds. Outside the changes, pictures took 1.9 ms in all four.
+
+For the same still picture, the backlight drew about 0.01 W more at 1.2 than at 1.0, of 2.4 W. Whether the picture looks equally bright is for your eyes to judge. `show` in the checks is made for that.
+
+[The checks](RUN.md#steady-brightness) cover the layer without a window, and the brightness and the pictures' way to the screen with one.
+
 ## Reproduce the source build
 
 Start at the repository root on macOS 26 or later with Rosetta, Xcode command line tools, Python 3.9+, Git, Meson, CMake and Ninja. Use new output directories on a local APFS volume. Keep the DXMT checkout clean. This downstream experiment is separate from upstream development.

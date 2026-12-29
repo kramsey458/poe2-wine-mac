@@ -414,6 +414,22 @@ server shutdown succeed, `results.json`. Recompute GPU summaries with
 `python3 labs/dxmt/report.py lab-02/passes.out lab-02/compute.out`.
 These measurements describe synthetic offscreen workloads.
 
+### Steady brightness
+
+```sh
+python3 -IB labs/dxmt/tests/check85.py dxmt-fixed/experiment/src
+python3 -IB labs/dxmt/tests/check85_window.py dxmt-fixed/experiment/src measure
+python3 -IB labs/dxmt/tests/check85_window.py dxmt-fixed/experiment/src show
+```
+
+All three run the driver's own functions from the prepared source for [patch 85](README.md#steady-brightness), without Wine. The first needs no window. It walks one layer through ten combinations of format and color space, with the option on and off, and compares the pixels that Core Animation draws from it offscreen. Five altered versions of the patch must fail.
+
+`measure` fills the screen for about a minute per run, off, on, on, off. It draws frames of about 9.5 ms and shows a banner of its own from second 21 to 26. Then it reads from the system's log when the brightness reserve changed, and from the frames how long pictures took from the end of the GPU's work to the screen. Without the option, changes must begin at about 15, 21 and 41 seconds, or the run proves nothing. It also prints the power of the backlight and of the whole Mac, which macOS shows without `sudo`.
+
+`show` is for your eyes. After 18 seconds of waiting it shows two equal pictures side by side for 10 seconds, and then for 10 more with the option in the right half. Look for a change in brightness, and for an edge in the middle.
+
+The Mac must be unlocked. Neither takes a picture of the screen or changes a setting. Escape ends them.
+
 ## Wrong blocks in compressed targets
 
 Both checks run offscreen on a Mac, without Wine or a game.
