@@ -115,7 +115,7 @@ class Case(unittest.TestCase):
     def command(self, name, cmd):
         """What the real script would leave behind. A cut leaves half of it."""
         s, text = self.s, " ".join(cmd)
-        what = next(w for key, w in (("venv", "venv"), ("pip", "pip"), ("oneclick.fetch", "files"), (" clone ", "clone"), (" checkout ", "checkout"),
+        what = next(w for key, w in (("-m venv", "venv"), ("-m pip", "pip"), ("oneclick.fetch", "files"), (" clone ", "clone"), (" checkout ", "checkout"),
                                      (" submodule ", "submodule"), ("engine/build.py", "wine"), ("llvm.py", "llvm"), ("desk.py bundle", "bundle"),
                                      ("desk.py check", "keep"), ("desk.py refresh", "refresh"), ("desk.py recover", "recover")) if key in text)
         self.calls.append(what)
