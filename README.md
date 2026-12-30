@@ -1,6 +1,6 @@
 # PoE 2 Wine for Mac
 
-Play the Windows version of Path of Exile 2 on a Mac with an Apple chip. Free and open source.
+Play the Windows version of Path of Exile 2 on a Mac with an Apple chip. Free and open source. **The game download in this setup is new, and nobody has run it on a real Mac yet.**
 
 ## Set up and play
 
@@ -11,20 +11,23 @@ Play the Windows version of Path of Exile 2 on a Mac with an Apple chip. Free an
    curl -fL https://github.com/kramsey458/poe2-wine-mac/archive/refs/heads/main.tar.gz | tar -xzC ~ && open ~/poe2-wine-mac-main/"Play PoE 2.command"
    ```
 
+   macOS may [block a line that comes from a website](https://support.apple.com/127377). This one downloads this project from GitHub and starts its setup, so choose **Paste Anyway** if you trust it.
+
    A new window opens. It asks a few questions in the first minute and tells you when you can walk away.
-3. **Play.** When the setup is done, the game opens by itself, downloads itself and asks you to sign in. From then on, press **Command** and **Space**, type **Play PoE 2** and press **Return**.
+3. **Play.** When the setup is done, the game opens. It should then download itself and ask you to sign in. From then on, press **Command** and **Space**, type **Play PoE 2** and press **Return**.
 
 ## Good to know
 
 > [!IMPORTANT]
-> **The game download in this setup is new and hasn’t run on a real Mac yet.** The signature check and the unpacking work with the real installer. Everything after that was only tested with stand-ins. If you try it, [this list](docs/FirstRun.md) shows what we still need to know.
+> **What we haven’t tried:** the game’s own program starting without a game, and its download of about 156 GB. The signature check and the unpacking work with the real installer. The questions of the first minute were only tested with stand-ins. If you try it, [this list](docs/FirstRun.md) shows what we still need to know.
 
-- **You don’t need a Windows PC.** The setup gets the official installer from Grinding Gear Games, checks its signature and takes the game’s own program out of it. That program then downloads the game, about 156 GB.
-- **Already have the Windows version on this Mac?** The setup finds it and uses it. It then needs only about 15 GB and skips the big download. Your own folder is never changed. It’s found in your home folder as `Path of Exile 2`, in this project’s Apple launcher and in CrossOver. Steam and the native Mac version don’t work.
+- **You don’t need a Windows PC.** The setup gets the official installer from Grinding Gear Games, checks its signature and takes the game’s own program out of it. That program then has to download the game, about 156 GB.
+- **Already have the Windows version on this Mac?** The setup finds it and uses it. It then needs only about 15 GB and skips the big download. Your own folder is never changed. It has to be complete. It’s found in your home folder as `Path of Exile 2`, in this project’s Apple launcher and in CrossOver. Steam and the native Mac version don’t work.
 - **How long it takes.** The setup took about 11 minutes on an M5 Pro with a fast connection, and takes longer on other Macs. The game needs about 4 hours at 100 Mbit per second, or half an hour at 1000 Mbit if the servers keep up. Leave the charger plugged in and the lid open.
 - **What the first minute asks.** You read the [terms of Grinding Gear Games](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy) and press one key if you agree. On a new Mac, Apple also asks to install Rosetta and its Command Line Tools.
-- **You can stop at any time.** Open **Play PoE 2** again and it goes on where it stopped.
-- **To update,** paste the same line again. Your game and your sign-in stay. If the new version can’t be built, the one that worked before starts instead. If you use Git, a clean copy in `~/poe2-wine-mac` is updated and one with changes is left alone.
+- **You can stop the setup at any time.** Open **Play PoE 2** again and it goes on where it stopped. The game’s own download should do the same, but that is part of what nobody has tried.
+- **To update,** paste the same line again. Your game and your sign-in stay. If the new version can’t be built, the one that worked before starts instead. That works once you’ve started the old version with **Play PoE 2** at least one time. If you use Git, a clean copy in `~/poe2-wine-mac` is updated and one with changes is left alone.
+- **The line ends with “does not exist”?** The download from GitHub didn’t work. Check your internet connection and paste the line again.
 - **Use the line, not the ZIP.** macOS blocks a file like this if it came through a browser. The line avoids that.
 - **Sign in only inside the game.** Nothing here ever asks for your password to the game.
 - **Your screen.** The built-in screen of a 14-inch MacBook Pro gets [settings made for its size](#picture-quality-and-frame-timing) and the [settings for smoother fights](#experimental-smoother-fights). Unplug other screens for the setup and whenever you play. All other screens get the normal picture. To play on another screen with that MacBook, [set it up by hand](docs/ByHand.md#play-on-another-screen).

@@ -7,16 +7,18 @@
 ## 1. The line for Terminal
 
 - [ ] Best on a new account or a new Mac, without Apple’s Command Line Tools, Rosetta or Git.
+- [ ] Since macOS 26.4, Terminal can stop a pasted line with **Possible malware, Paste blocked**. Note whether that happens, the exact words, and whether **Paste Anyway** is enough.
 - [ ] The line from the README works as it is, and a second window opens by itself.
-- [ ] macOS shows no warning about an unknown developer.
+- [ ] macOS shows no warning about an unknown developer, and none about the file that opens.
 - [ ] The folder `poe2-wine-mac` is in your home folder, and `poe2-wine-mac-main` is gone.
+- [ ] Paste the line once with Wi-Fi off. It ends with an error, and nothing opens.
 
 ## 2. The first minute
 
-- [ ] The terms open in the browser. **A** goes on, and any other key stops before anything was downloaded.
+- [ ] The terms open in the browser, in front of the window. It is clear that you have to come back to the window. **A** goes on, and any other key stops before anything was downloaded.
 - [ ] The installer arrives without help. It is about 31 MB.
 - [ ] If the page of the game opens instead, the link has changed. A click on **Windows** is enough, and the file is picked up from Downloads. Note whether macOS asks about that folder, and whether **Allow** is all it takes.
-- [ ] Rosetta installs after **A** and **Return**.
+- [ ] Rosetta installs after **A** and **Return**. Press **Return** after the **A** for the terms as well. It must not answer Apple’s question.
 - [ ] Apple’s window for the Command Line Tools opens in front. Note what it asks and whether it wants a password.
 - [ ] With a second screen on a 14-inch MacBook Pro, the window asks to unplug it and goes on afterwards.
 - [ ] After the window says that you can walk away, nothing asks for anything until the game opens. Note the time.
@@ -46,13 +48,13 @@ If the program stops with an error, the two files that help are `~/.poe2-dxmt-la
 
 - [ ] The game reaches the sign-in screen, and signing in works.
 - [ ] Your character enters an area.
-- [ ] Close the game normally. The file `~/.poe2-dxmt-lab/downloading` is gone after that.
+- [ ] Close the game normally and start it once more. The file `~/.poe2-dxmt-lab/downloading` is gone after the first time that nothing was downloaded.
 - [ ] The next start is quick and says nothing about a download.
 
 ## 6. The app and updates
 
 - [ ] **Command** and **Space**, then **Play PoE 2** finds the app, also right after the setup.
-- [ ] The app opens the game without a question from macOS.
+- [ ] The app opens the game without a question or a warning from macOS.
 - [ ] Rename the folder `poe2-wine-mac` and open the app. It says that the folder is gone and offers the project page. Rename it back.
 - [ ] Paste the line from the README again. The new version starts with the same game and sign-in, and nothing downloads twice.
 - [ ] The version from before is in `~/.poe2-dxmt-lab`, in a folder that starts with `old-project`.
