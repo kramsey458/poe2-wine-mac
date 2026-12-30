@@ -40,6 +40,7 @@ This is the part that nobody has seen. The game’s program starts with an empty
 - [ ] Do the same once by turning Wi-Fi off, and once by restarting the Mac.
 - [ ] Try it once very early, before the download shows any progress. The next start must still work.
 - [ ] Leave the Mac alone for an hour with the lid open. It does not sleep, and the download goes on. The screen may turn off.
+- [ ] Note the size of `Content.ggpk` after the first few minutes. The setup takes the download for finished once that file has more than 100 GB and stops growing, so it must not have its full size from the start.
 - [ ] Watch the free space. Note the lowest number and the final size of the game.
 
 If the program stops with an error, the two files that help are `~/.poe2-dxmt-lab/logs/play.log` and `Logs/Game.log` in the folder of your profile. Look through them before you share anything.

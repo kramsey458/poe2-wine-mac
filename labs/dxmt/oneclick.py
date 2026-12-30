@@ -564,7 +564,7 @@ class Setup:
         def size():
             return archive.stat().st_size if archive.exists() else 0
         before = size()
-        if archive.exists() and not before:
+        if archive.exists() and before < COMPLETE:  # Also if another profile removed the note.
             note.touch()
         loading = note.exists()
         if loading:

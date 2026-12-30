@@ -499,6 +499,7 @@ class Later(Case):
             with self.assertRaisesRegex(Stop, "before its download was done.*\n.*again to go on"):
                 s.start(oneclick.REPO, item)
             self.assertTrue(note.exists())
+            note.unlink()  # As a start of another, complete profile would do.
         self.assertEqual(len(self.awake), 5)
         os.truncate(game / "Content.ggpk", 5)
         # It is large enough now, but only a start that adds nothing more shows that nothing is missing.
@@ -543,7 +544,7 @@ class Later(Case):
         # Outside the first download nobody touches the client.
         (s.folder / "downloading").unlink()
         s.installer.check = good
-        os.truncate(game / "Content.ggpk", 7)
+        os.truncate(game / "Content.ggpk", oneclick.COMPLETE)
         s.start(oneclick.REPO, item)
         self.assertEqual(exe.read_text(), "newer")
 
