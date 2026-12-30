@@ -113,7 +113,7 @@ def program_digest(data):
     need(field("<I", data, count)[0] > 4 and entry + 8 <= header + room)
     at, size = field("<II", data, entry)
     # The signature has to be the end of the file. Nothing can hide behind it.
-    need(entry + 8 <= at and size > 8 and at + size == len(data))
+    need(entry + 8 <= at and 8 < size <= 1 << 20 and at + size == len(data))
     checksum = header + 64
     digest = hashlib.sha256(data[:checksum])
     digest.update(data[checksum + 4:entry])
@@ -203,6 +203,7 @@ def stream(data, wanted):
     size, none = 1 << shift, 0xfffffffa
     tables, first = field("<II", data, 44)
     small, _, _, more, _ = field("<IIIII", data, 56)
+    need(tables <= len(data) >> shift)
 
     def sector(number):
         need((number + 2) << shift <= len(data) + size - 1 and (number + 1) << shift < len(data))

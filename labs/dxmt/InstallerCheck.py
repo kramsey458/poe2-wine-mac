@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -253,6 +254,18 @@ class Contents(Case):
         for size in range(0, len(good), 97):
             with self.assertRaises(ValueError):
                 installer.stream(good[:size], "Core.cab")
+
+    def test_sizes_are_limited_before_any_work(self):
+        good, start = msi("Core.cab", bytes(5000)), time.monotonic()
+        for tables in (1000, 0xffffffff):
+            data = bytearray(good)
+            struct.pack_into("<I", data, 44, tables)
+            struct.pack_into("<II", data, 68, 0, 1)  # The list of tables goes on in a sector that points to itself.
+            struct.pack_into("<I", data, 512 + 127 * 4, 0)
+            with self.assertRaises(ValueError):
+                installer.stream(bytes(data), "Core.cab")
+        self.refused(self.keys.sign(program(0x8664, b"x"), chain=[der(0x30) * 600000]))
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_packed_names(self):
         self.assertEqual(installer.plain(struct.pack("<2H", 0x3800 + 12 + (50 << 6), 0x4800 + 62)), "Co.")
