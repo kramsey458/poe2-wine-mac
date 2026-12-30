@@ -261,7 +261,7 @@ class Desk(unittest.TestCase):
         self.assertEqual(desk.read(self.path), [dict(profile=str(self.one), sha256=A)])
         for op, cmd in [("check", "check"), ("start", "play")]:
             self.action(op)
-            self.run.assert_called_with([sys.executable, "-IB", desk.PLAY, cmd, "--profile",
+            self.run.assert_called_with([sys.executable, "-IB", desk.GAME, cmd, "--profile",
                                          self.one, "--source-sha256", A], check=True)
         self.pop.assert_not_called()
 

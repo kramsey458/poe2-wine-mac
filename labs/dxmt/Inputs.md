@@ -1,14 +1,14 @@
 # Prepare DXMT inputs
 
-**[Play PoE 2.command](../../README.md#set-up-the-launcher) does all of this by itself.** Use this page only if you want to do it by hand.
+**[Play PoE 2.command](../../README.md#set-up-and-play) does all of this by itself.** Use this page only if you want to do it by hand.
 
 Follow this guide for a **first build** of [PoE 2 Wine for Mac](../../README.md) with DXMT. You won’t need Apple’s evaluation kit or CrossOver. If you already built a DXMT profile, [refresh the renderer](Desk.md#refresh-without-importing-the-game-again) instead of importing the game again.
 
-Before you start, check that you have an **installed standalone Windows x64 client** from [Grinding Gear Games](https://pathofexile2.com/). The folder must include `PathOfExile.exe` and `Content.ggpk`. The installer alone, Steam and native Mac versions are unsupported. Before building, open **DXMT.command** at the root of the checkout, choose **G** and select the game folder. [This optional check](Desk.md#first-use) also verifies the display if you enter **76**. It makes no copy and starts no game.
+Before you start, check that you have an **installed standalone Windows x64 client** from [Grinding Gear Games](https://pathofexile2.com/). The folder must include `PathOfExile.exe` and `Content.ggpk`. Steam and native Mac versions are unsupported. If you only have the installer, use **Play PoE 2.command**, which takes the client out of it. Before building, open **DXMT.command** at the root of the checkout, choose **G** and select the game folder. [This optional check](Desk.md#first-use) also verifies the display if you enter **76**. It makes no copy and starts no game.
 
 Keep enough free space for Wine, the compiler tools, the imported game and future patches. You can complete steps 1 and 2 without a game.
 
-Use one reviewed checkout that includes **DXMT.command** and **Start DXMT.command** in `labs/dxmt`. If you cloned the project in the [README](../../README.md#2-prepare-the-build), stay in that directory. Leave the top-level `Setup.command` for the [Apple launcher](../../docs/Setup.md).
+Use one reviewed checkout that includes **DXMT.command** and **Start DXMT.command** in `labs/dxmt`. If you cloned the project with the [steps by hand](../../docs/ByHand.md#2-prepare-the-build), stay in that directory. Leave the top-level `Setup.command` for the [Apple launcher](../../docs/Setup.md).
 
 Run commands from the repository root in a native Apple silicon Terminal as a regular user. You need macOS 26+, Rosetta, Xcode Command Line Tools with Swift and the macOS 26+ SDK, Python 3.9+, Git, CMake, Meson and Ninja. If you use Homebrew, the three additional formula names are `cmake`, `meson` and `ninja`. Finder searches the standard system paths, `/opt/homebrew/bin` and `/usr/local/bin`.
 

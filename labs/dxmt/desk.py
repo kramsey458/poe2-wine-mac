@@ -18,6 +18,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 PLAY = HERE / "play.py"
+GAME = HERE / "newgame.py"  # play.py, which also accepts a game that its own patcher still has to download.
 FIELDS = ("engine", "upstream", "llvm", "dxc", "game")
 SHA = re.compile("[0-9a-f]{64}")
 
@@ -112,7 +113,7 @@ def save(path, slots):
 
 
 def call(action, *args):
-    cmd = [sys.executable, "-IB", PLAY, action, *args]
+    cmd = [sys.executable, "-IB", PLAY if action == "build" else GAME, action, *args]
     if action != "build":
         subprocess.run(cmd, check=True)
         return
@@ -219,13 +220,17 @@ def choice(folder, name):
     return items[0] if items else None
 
 
-def controller():
-    path = HERE / "controller.py"
-    need(path.resolve(strict=True) == path and path.is_file(), "Use the local renderer controller.")
-    spec = importlib.util.spec_from_file_location("lab_controller", path)
+def beside(name):
+    path = HERE / (name + ".py")
+    need(path.resolve(strict=True) == path and path.is_file(), f"Use the local {path.name}.")
+    spec = importlib.util.spec_from_file_location("lab_" + name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def controller():
+    return beside("controller")
 
 
 def saved_profile(folder, recipe, slots, control):
@@ -308,6 +313,7 @@ def check_client(folder, args):
     # Reject incompatible choices before compiling. play.prepare checks again
     # after the build, before importing any files.
     play = reviewed_play()
+    beside("newgame").admit(play.client, beside("installer").check)
     if args.grid_76:
         play.display_ok()
     source = Path(os.path.abspath(args.game))

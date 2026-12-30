@@ -25,7 +25,7 @@ REPO = HERE.parents[1]
 GIB = 1 << 30
 PYTHON = "/usr/bin/python3"
 SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
-AGAIN = "Double-click Play PoE 2 again. It continues with this step."
+AGAIN = "Open Play PoE 2 again. It goes on with this step."
 # Pinned builds from pypi.org. pip refuses any other file.
 TOOLS = (("cmake", "4.5.1", "0186dbbe478778bf84be5285ae3ed7efdf16cd7956aa10b150b52d3d3846c853"),
          ("meson", "1.11.2", "7e4f6e83fec83e3eaac928e058b073c7557b282c35b6a2024cea143a39926a39"),
@@ -40,9 +40,11 @@ GAMES = ("Games/Path of Exile 2*", "Program Files*/Grinding Gear Games/Path of E
 # Not searched: folders for which macOS would ask, our own work, and copies made for a test.
 SKIPPED = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public",
            "DXMTInputs", "PoE2Session", "PoE2Recordings"}
+COMPLETE = 100 * 10**9  # Bytes. A complete game has more, and it grows.
+GROWTH = 10**9  # Bytes. A start that adds less than this was not a download any more.
 QUIET = 30  # Seconds without a change after which a game folder counts as completely copied.
-SCREEN = ("Unplug other screens, open the lid, and choose Default for the built-in screen in System Settings, Displays.")
-NEED = dict(tools=1, downloads=1, builds=8, install=6)  # GiB that a step can use. Measured: 0.2, 0.4, 4.1 and 1.
+SCREEN = "Please unplug your other screens, open the lid, and choose Default in System Settings, Displays."
+NEED = dict(tools=1, downloads=1, builds=8, game=150, install=6)  # GiB that a step can use. Measured: 0.2, 0.4, 4.1, not yet and 1.
 
 
 def fetch(files, cache):
@@ -97,7 +99,7 @@ class Setup:
         self.desk = load(self.lab / "desk.py")
         self.play = self.desk.reviewed_play()
         self.checks = load(self.lab / "check_inputs.py")
-        self.llvm = load(self.lab / "llvm.py")
+        self.llvm, self.installer, self.shortcut = (load(self.lab / (name + ".py")) for name in ("llvm", "installer", "shortcut"))
         self.number, self.total, self.lock = 0, 0, None
         self.env = dict(HOME=str(home), USER=home.name, LOGNAME=home.name, LANG="en_US.UTF-8",
                         PATH=f"{self.inputs}/tools/bin:{SYSTEM}:/opt/homebrew/bin:/usr/local/bin",
@@ -113,17 +115,21 @@ class Setup:
         self.number += 1
         self.say(f"\nStep {self.number} of {self.total} · {text}")
 
-    def begin(self, name, *cmd):
+    def begin(self, name, *cmd, awake=True):
         """Start one command. Its output goes to a log of its own."""
         self.logs.mkdir(mode=0o700, exist_ok=True)
         log = self.logs / (name + ".log")
         if log.exists():
             os.replace(log, log.with_suffix(".old"))
         with log.open("xb") as output:
-            # It keeps the Mac awake, and our lock for as long as it runs.
-            return name, subprocess.Popen(["/usr/bin/caffeinate", "-i", *map(str, cmd)], env=self.env, cwd=self.home,
+            # It keeps our lock for as long as it runs. Only setup work keeps the Mac awake.
+            return name, subprocess.Popen([*(("/usr/bin/caffeinate", "-i") if awake else ()), *map(str, cmd)], env=self.env, cwd=self.home,
                                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                           pass_fds=(self.lock,) if self.lock is not None else ())
+
+    def stay_awake(self, job):
+        """No sleep while this one runs."""
+        return subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(job.pid)], env=self.env, stdin=subprocess.DEVNULL)
 
     def wait(self, *jobs):
         """Wait for all of them, so that one failure costs nothing that another one finished."""
@@ -153,7 +159,7 @@ class Setup:
         free, need = shutil.disk_usage(self.home).free / GIB, NEED[step]
         if free < need:
             raise Stop(f"Your Mac has {free:.0f} GB free, and this step needs about {need} GB.\n"
-                       "Free some space, then double-click Play PoE 2 again.")
+                       "Free some space, then open Play PoE 2 again.")
 
     # ---- Results that a cut-off step must not fake ----
 
@@ -180,28 +186,11 @@ class Setup:
     # ---- Step by step ----
 
     def check_mac(self):
-        self.step("Checking this Mac")
-        if sys.platform != "darwin" or os.uname().machine != "arm64":
-            raise Stop("This needs a Mac with an Apple chip (M1 or newer).\n"
-                       "If yours has one, open Terminal without Rosetta and try again.")
-        if os.getuid() == 0:
-            raise Stop("Please do not run this as root.\nDouble-click Play PoE 2 in your normal account.")
-        if int(subprocess.check_output(["/usr/bin/sw_vers", "-productVersion"], text=True).split(".")[0]) < 26:
-            raise Stop("This needs macOS 26 or newer.\nUpdate in System Settings, General, Software Update.")
-        if not self.rosetta():
-            self.say("  The game needs Rosetta from Apple. Apple's installer starts now and asks for your consent.")
-            subprocess.run(["/usr/sbin/softwareupdate", "--install-rosetta"])
-            if not self.rosetta():
-                raise Stop("Rosetta is not installed yet.\nDouble-click Play PoE 2 again, and type A if you agree to Apple's terms.")
+        """What Play PoE 2.command could not ask before Python was there. It checks everything else each time."""
+        self.step("Checking your Mac")
         if not self.good(self.play.wine.check_host):
             raise Stop("Apple's Command Line Tools are too old or not ready.\n"
-                       "Install their update in System Settings, General, Software Update. Then double-click Play PoE 2 again.")
-        if self.inputs.resolve() != self.inputs or not all(c.isalnum() and c.isascii() or c in "/._-" for c in str(self.inputs)):
-            raise Stop("The name of your home folder has a space or a special character, and the build tools cannot use it.\n"
-                       "Use another account on this Mac.")
-
-    def rosetta(self):
-        return subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], stderr=subprocess.DEVNULL).returncode == 0
+                       "Open System Settings, General, Software Update, and install their update. Then open Play PoE 2 again.")
 
     def have_tools(self):
         for name, *_ in TOOLS:
@@ -211,20 +200,20 @@ class Setup:
                 raise ValueError("Missing " + name)
 
     def get_tools(self):
-        self.step("Getting three small build tools")
+        self.step("Getting three small tools")
         target = self.inputs / "tools"
         if self.complete(target, self.have_tools):
             return self.say("  Already there.")
         self.room("tools")
         self.fresh(target)
-        self.run("tools", PYTHON, "-I", "-m", "venv", target, sorry="The folder for the build tools could not be made.")
+        self.run("tools", PYTHON, "-I", "-m", "venv", target, sorry="The folder for the tools could not be made.")
         wanted = self.inputs / "tools/wanted.txt"
         wanted.write_text("".join(f"{name}=={version} --hash=sha256:{sha}\n" for name, version, sha in TOOLS))
         self.run("tools", target / "bin/python", "-I", "-m", "pip", "install", "--isolated", "--disable-pip-version-check",
                  "--no-cache-dir", "--no-deps", "--only-binary", ":all:", "--require-hashes", "-r", wanted,
-                 sorry="The build tools could not be downloaded.", then="Check your internet connection. " + AGAIN)
+                 sorry="The tools could not be downloaded.", then="Check your internet connection. " + AGAIN)
         if not self.good(self.have_tools):
-            raise Stop("The build tools do not start.\n" + AGAIN)
+            raise Stop("The tools do not start.\n" + AGAIN)
         self.finished(target)
 
     def archives(self):
@@ -239,7 +228,7 @@ class Setup:
         self.checks.checkout(self.play, path / self.play.driver.HEADERS, self.play.driver.DIRECTX)
 
     def get_sources(self):
-        self.step("Downloading the source code and the compiler")
+        self.step("Downloading the parts that run Windows games")
         self.room("downloads")
         sorry, then = "A download did not finish.", "Check your internet connection. " + AGAIN
         files = [(str(path), url, sha) for path, url, sha in self.archives() if not self.good(self.checks.archive, self.play, path, sha)]
@@ -256,7 +245,7 @@ class Setup:
                          ("-C", source, "submodule", "update", "--init", "--", driver.HEADERS)):
                 self.run("download", "/usr/bin/git", *args, sorry=sorry, then=then)
             if not self.good(self.check_source, source):
-                raise Stop("The downloaded source code is not the expected version.\n" + AGAIN)
+                raise Stop("The downloaded parts are not the expected version.\n" + AGAIN)
             self.finished(source)
 
     def check_wine(self):
@@ -272,12 +261,11 @@ class Setup:
 
     def build_tools(self):
         missing = [name for name, have in (("grid-wine", self.have_wine), ("llvm-local", self.have_llvm)) if not have()]
-        self.step("Building Wine and the shader translator")
+        self.step("Building these parts for your Mac")
         if not missing:
             return self.say("  Already there.")
         self.room("builds")
-        self.say("  This is the longest step: about 10 minutes on an M5 Pro, longer on most other Macs.\n"
-                 "  It happens only once. You can keep using your Mac.")
+        self.say("  This took about 10 minutes on a very fast Mac (M5 Pro) and takes longer on others. It happens only once.")
         cores, memory = os.cpu_count() or 4, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         both = len(missing) == 2 and cores >= 10 and memory >= 16 * GIB  # Otherwise one after the other.
         jobs = {"grid-wine": cores * 2 // 3 if both else min(cores, 12), "llvm-local": cores // 3 if both else min(cores, 8)}
@@ -296,8 +284,7 @@ class Setup:
         have = {"grid-wine": self.have_wine, "llvm-local": self.have_llvm}
         failed += [name for name in missing if name not in failed and not have[name]()]
         if failed:
-            what = {"grid-wine": "Wine", "llvm-local": "The shader translator"}[failed[0]]
-            raise Stop(f"{what} could not be built.\nCheck your internet connection. {AGAIN}\nDetails: {self.logs / (failed[0] + '.log')}")
+            raise Stop(f"One of the parts could not be built.\nCheck your internet connection. {AGAIN}\nDetails: {self.logs / (failed[0] + '.log')}")
 
     # ---- The game ----
 
@@ -316,7 +303,7 @@ class Setup:
                 yield from sorted(drive.glob(pattern))
 
     def find_game(self):
-        """The most recently patched valid game on the volume of the home folder, or None."""
+        """The most recently patched complete game on the volume of the home folder, or None."""
         found, seen, volume = [], set(), self.home.stat().st_dev
         for path in self.places():
             try:
@@ -326,7 +313,7 @@ class Setup:
             except (OSError, ValueError):
                 continue
             seen.add(path)
-            if info.st_dev == volume:
+            if info.st_dev == volume and info.st_size >= COMPLETE:
                 found.append((-info.st_mtime, len(found), path))
         return min(found)[2] if found else None
 
@@ -348,31 +335,45 @@ class Setup:
 
     def closed(self):
         if self.running():
-            raise Stop("Path of Exile is open.\nClose the game and its patcher, then double-click Play PoE 2 again.")
+            raise Stop("Path of Exile is open.\nClose the game and its patcher, then open Play PoE 2 again.")
 
     def choose_game(self):
-        self.step("Finding your installed game")
+        """An installed game on this Mac saves the big download. Otherwise the official installer brings the client."""
+        self.step("Getting the game")
         self.closed()
         self.settle(self.places)
         game = self.find_game()
-        if not game:
-            self.say("  Path of Exile 2 for Windows was not found on this Mac.\n"
-                     "  Copy the installed game folder from your old Mac or a Windows PC into your home folder. It is the one\n"
-                     "  with PathOfExile.exe and Content.ggpk inside. The installer from pathofexile2.com, Steam and the Mac\n"
-                     "  version do not work here. If the folder is already on this Mac, choose it in the window that opens now.")
-            try:
-                game = Path(os.path.abspath(self.desk.pick("Your installed Windows game folder with Content.ggpk inside")))
-            except (SystemExit, OSError, subprocess.SubprocessError):
-                raise Stop("No game folder was chosen.\nCopy it into your home folder, then double-click Play PoE 2 again.") from None
-            try:
-                self.play.require(self.play.client.identify(game) == "import", "An installer.")
-                self.play.require(game.stat().st_dev == self.home.stat().st_dev, "Another disk.")
-            except (OSError, ValueError):
-                raise Stop("That is not an installed Windows version of the game on this Mac's own disk.\n"
-                           "Choose the folder with PathOfExile.exe and Content.ggpk inside. Double-click Play PoE 2 again.") from None
-            self.settle(lambda: [game])
-        self.say(f"  Using {game}\n  It stays as it is. The setup makes its own copy, which takes almost no extra space.")
-        return game
+        if game:
+            self.say(f"  Using the game that is already on this Mac: {game}\n"
+                     "  It stays as it is. The setup makes its own copy, which takes almost no extra space.")
+            return game
+        return self.new_game()
+
+    def check_new(self, folder):
+        self.installer.check(folder / "PathOfExile.exe")
+        self.play.require(os.path.lexists(folder / "Content.ggpk"), "Missing archive.")
+
+    def new_game(self):
+        """What the official installer leaves: the client and an empty archive. The client downloads the rest itself."""
+        target, source, note = self.inputs / "new-game", self.inputs / "PathOfExile2Installer.exe", self.folder / "installer-wanted"
+        if self.complete(target, self.check_new, target):
+            return target
+        if not source.is_file():
+            note.touch()  # Play PoE 2.command then asks for the terms and gets it.
+            raise Stop("The installer of the game is not there.\nOpen Play PoE 2 again. It gets the installer first.")
+        self.room("game")
+        self.fresh(target)
+        try:
+            self.installer.unpack(source, target)
+        except ValueError as problem:
+            os.replace(source, source.with_suffix(".refused"))
+            note.touch()
+            raise Stop(f"The installer of the game was not accepted. {problem}\nOpen Play PoE 2 again. It gets a new one.") from None
+        except (OSError, subprocess.SubprocessError) as problem:  # A full disk, for example. The installer is fine.
+            raise Stop(f"The installer of the game could not be unpacked: {getattr(problem, 'strerror', None) or problem}\n{AGAIN}") from None
+        self.finished(target)
+        self.say("  The installer is signed by Grinding Gear Games. The game downloads itself when it opens.")
+        return target
 
     def panel(self):
         """Whether this Mac has the built-in screen that the fight settings are made for, even if it is not usable right now."""
@@ -383,18 +384,15 @@ class Setup:
             return False
 
     def choose_screen(self):
-        self.step("Choosing the picture for your screen")
+        self.step("Choosing the best picture for your screen")
         if not self.good(self.play.display_ok) and self.panel():
-            self.say(f"  Your built-in screen can have all improvements for heavy fights, but not like this.\n  {SCREEN}\n"
-                     "  This continues by itself then. If you want to play on another screen with the normal picture, close this\n"
-                     "  window and see \"Set up by hand\" in the README.")
+            self.say(f"  {SCREEN}\n  This goes on by itself then. To play on another screen, close this window and see docs/ByHand.md.")
             while not self.good(self.play.display_ok):
                 time.sleep(3)
         if self.good(self.play.display_ok):
-            self.say("  Your screen gets all improvements for heavy fights.")
+            self.say("  Your screen gets the settings for smoother fights.")
             return True
-        self.say("  Your screen gets the normal Retina picture. The extra settings for heavy fights only work on a single\n"
-                 "  built-in screen of 1512 × 982 points so far.")
+        self.say("  Your screen gets the normal picture. The settings for smoother fights need a 14-inch MacBook Pro so far.")
         return False
 
     def running(self):
@@ -402,12 +400,12 @@ class Setup:
         return any(line.replace("\\", "/").rsplit("/", 1)[-1].strip().startswith(("pathofexile", "client.exe")) for line in lines)
 
     def install(self, game, grid):
-        self.step("Building and testing the renderer, then copying the game")
+        self.step("Testing everything and putting it together")
         self.room("install")
         self.closed()
-        self.say("  This took about a minute on an M5 Pro. A small Wine window can appear for a moment.")
+        self.say("  This took about a minute on a very fast Mac. A small window can appear for a moment.")
         self.run("install", PYTHON, "-IB", self.lab / "desk.py", "bundle", "--inputs", self.inputs, "--game", game,
-                 *(["--grid-76"] if grid else []), sorry="The renderer or the copy of the game could not be finished.")
+                 *(["--grid-76"] if grid else []), sorry="The last step did not work.")
 
     # ---- Updates ----
 
@@ -470,15 +468,15 @@ class Setup:
         if old and self.failed_update(time.time()):
             self.say("The last update did not work, so the version from before starts. The update is tried again tomorrow.")
             return self.start(old, item)
-        self.say("This version has a new renderer. Your game and your sign-in stay as they are.")
+        self.say("There is an update. Your game and your sign-in stay as they are.")
         try:
             self.prepare_inputs()
-            self.step("Building, testing and installing the new renderer")
+            self.step("Testing and installing the update")
             self.room("install")
             self.closed()
-            self.say("  This took about a minute on an M5 Pro. A small Wine window can appear for a moment.")
+            self.say("  This took about a minute on a very fast Mac. A small window can appear for a moment.")
             self.run("update", PYTHON, "-IB", self.lab / "desk.py", "refresh", "--inputs", self.inputs,
-                     sorry="The new renderer could not be installed.")
+                     sorry="The update could not be installed.")
         except Stop as problem:
             if self.running():
                 raise
@@ -490,8 +488,8 @@ class Setup:
             if state == "start":
                 return self.start(self.repo, now)
             if not old or now != item:
-                raise Stop("The version from before cannot be started from this folder.\n"
-                           "Double-click Play PoE 2 again to repeat the update.") from None
+                raise Stop("The version from before cannot be started from here.\n"
+                           "Open Play PoE 2 again to repeat the update.") from None
             self.say("\nThe update did not work. The version that worked before starts instead.")
             return self.start(old, item)
         self.play_current()
@@ -499,7 +497,7 @@ class Setup:
     def repair(self):
         self.say("An update was interrupted. Finishing or undoing it first.")
         self.run("repair", PYTHON, "-IB", self.lab / "desk.py", "recover", sorry="The interrupted update could not be repaired.",
-                 then="Close the game and restart your Mac. Then double-click Play PoE 2 again.")
+                 then="Close the game and restart your Mac. Then open Play PoE 2 again.")
 
     # ---- The whole way ----
 
@@ -512,13 +510,7 @@ class Setup:
 
     def first(self):
         self.total = 7
-        self.say("Setting up Path of Exile 2. This happens only once. On a new Mac, Apple asks about Rosetta in the first minute.\n"
-                 "You can close this window at any time. The next double-click continues where it stopped.")
-        if not self.find_game():
-            self.say("\nThe Windows game is not on this Mac yet. Everything else is prepared meanwhile.\n"
-                     "Copy the installed game folder with PathOfExile.exe and Content.ggpk into your home folder.")
-        if not self.good(self.play.display_ok) and self.panel():
-            self.say(f"\nBefore step 6: {SCREEN}")
+        self.say("\nThis happens only once. You can close this window at any time.\nThe next time you open Play PoE 2, it goes on where it stopped.")
         self.prepare_inputs()
         game = self.choose_game()
         self.install(game, self.choose_screen())
@@ -527,24 +519,75 @@ class Setup:
     def play_current(self):
         state, item = self.situation()
         if state != "start":
-            raise Stop("The setup finished, but no profile was saved.\n" + AGAIN)
+            raise Stop("The setup finished, but nothing was saved.\n" + AGAIN)
+        (self.folder / "installer-wanted").unlink(missing_ok=True)
         self.keep_launcher()
+        self.make_icon()
         self.start(self.repo, item)
+
+    def make_icon(self):
+        """Once, so that nobody who deletes the app gets it again and again. After a move it opens the new place."""
+        told, place = self.folder / "icon-made", os.fsencode(self.repo)
+        try:
+            if told.exists() and told.read_bytes() == place:
+                return
+            app = self.shortcut.make(self.home, self.repo)
+            told.write_bytes(place)
+        except Exception as problem:  # Whatever it is, it is no reason not to play.
+            return self.say(f"  The app Play PoE 2 could not be made: {getattr(problem, 'strerror', None) or problem}")
+        if app:
+            self.say("\nThere is an app now: Play PoE 2. Press Command and Space, type Play PoE 2, and press Return.\n"
+                     "You also find it in Finder under Go, Home, Applications.")
+        else:
+            self.say(f"\nAnother app is already called Play PoE 2, so it was left alone. Open this file to play:\n{self.repo / self.shortcut.COMMAND}")
+
+    def mend(self, game):
+        """The first download can also replace the client. If that was cut off, put the signed one back."""
+        program, spare = game / "PathOfExile.exe", self.inputs / "new-game/PathOfExile.exe"
+        if not self.good(self.installer.check, program) and self.good(self.installer.check, spare):
+            part = program.with_suffix(".part")
+            shutil.copyfile(spare, part)
+            os.replace(part, program)
 
     def start(self, source, item):
         profile = Path(item["profile"])
         if not profile.is_dir():
-            raise Stop(f"The folder of your game is gone: {profile}\nPut it back, then double-click Play PoE 2 again.")
+            raise Stop(f"The folder of your game is gone: {profile}\nPut it back, then open Play PoE 2 again.")
         if self.running():
-            raise Stop("Path of Exile is already open.\nSwitch to it, or close it and double-click Play PoE 2 again.")
+            raise Stop("Path of Exile is already open.\nSwitch to it, or close it and open Play PoE 2 again.")
         if (profile / "display").read_text() == "76/47\n" and not self.good(self.play.display_ok):
             raise Stop("Your game is set up for the built-in screen alone, at its standard size (1512 × 982).\n"
-                       "Unplug other screens and check System Settings, Displays. Then double-click Play PoE 2 again.")
+                       "Unplug other screens and check System Settings, Displays. Then open Play PoE 2 again.")
+        # The archive starts empty, and the client's own patcher fills it. The note stays until the archive was
+        # large and a whole start added nothing more to it.
+        archive, note = profile / "Prefix/drive_c" / self.play.client.GAME / "Content.ggpk", self.folder / "downloading"
+        def size():
+            return archive.stat().st_size if archive.exists() else 0
+        before = size()
+        if archive.exists() and before < COMPLETE:  # Also if another profile removed the note.
+            note.touch()
+        loading = note.exists()
+        if loading:
+            self.mend(archive.parent)
         if not self.playing:
-            return self.say("\nEverything is ready. Double-click Play PoE 2 to play.")
-        self.say("\nStarting the game. Keep this window open while you play. Sign in only inside the game.")
-        if subprocess.run([PYTHON, "-IB", source / "labs/dxmt/desk.py", "start"], env=self.env, cwd=self.home).returncode:
-            raise Stop(f"The game stopped with an error.\nDouble-click Play PoE 2 to try again.\nDetails: {profile / 'Logs/Game.log'}")
+            return self.say("\nEverything is ready. Open Play PoE 2 to play.")
+        if loading and before < COMPLETE:
+            self.say("\nThe game opens now and downloads itself. Leave this window open, the charger plugged in and the lid open.\n"
+                     "If it stops, open Play PoE 2 again. When it is done, sign in inside the game.")
+        else:
+            self.say("\nStarting the game. Leave this window open while you play. Sign in only inside the game."
+                     + ("\nIf a part of the download is missing, the game gets it now." if loading else ""))
+        name, job = self.begin("play", PYTHON, "-IB", source / "labs/dxmt/desk.py", "start", awake=False)
+        if loading:
+            self.stay_awake(job)
+        failed, after = job.wait(), size()
+        if loading and after < COMPLETE:
+            raise Stop("The game closed before its download was done.\nOpen Play PoE 2 again to go on with it.\n"
+                       f"Details: {self.logs / 'play.log'} and {profile / 'Logs/Game.log'}")
+        if failed:
+            raise Stop(f"The game stopped with an error.\nOpen Play PoE 2 to try again.\nDetails: {self.logs / 'play.log'} and {profile / 'Logs/Game.log'}")
+        if loading and after - before < GROWTH:
+            note.unlink()
 
     def go(self, playing=True):
         self.playing = playing
@@ -554,7 +597,7 @@ class Setup:
             try:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise Stop("Play PoE 2 is already running in another window.\nUse that window, or wait until it is done.") from None
+                raise Stop("Play PoE 2 is already open in another window.\nUse that window, or wait until it is done.") from None
             state, item = self.situation()
             if state == "repair":
                 self.repair()
@@ -568,9 +611,8 @@ class Setup:
             else:  # Somebody went back to another renderer in the menu.
                 source = self.launcher(item)
                 if not source:
-                    raise Stop("Your profile uses the renderer of another version of this project.\n"
-                               "Open DXMT.command and press R to update it.")
-                self.say("Your profile uses the renderer of another version. Starting that one.")
+                    raise Stop("Your game belongs to another version of this project.\nOpen DXMT.command and press R to update it.")
+                self.say("Your game belongs to another version of this project. Starting that one.")
                 self.start(source, item)
         finally:
             os.close(self.lock)
@@ -584,7 +626,10 @@ def interrupted(number, frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--no-start", action="store_true", help="Set everything up, but do not start the game")
+    parser.add_argument("--find-game", action="store_true", help="Only print the installed game that a setup would use")
     args = parser.parse_args()
+    if args.find_game:
+        return print(Setup(Path(pwd.getpwuid(os.getuid()).pw_dir)).find_game() or "")
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
     try:
@@ -596,7 +641,7 @@ def main():
         for number in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, signal.SIG_IGN)
         try:
-            print("\nStopped. Double-click Play PoE 2 again to continue.", flush=True)
+            print("\nStopped. Open Play PoE 2 again to continue.", flush=True)
         finally:
             if os.getpgrp() == os.getpid():
                 os.killpg(os.getpgrp(), signal.SIGTERM)

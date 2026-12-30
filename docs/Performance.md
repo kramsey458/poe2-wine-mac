@@ -205,4 +205,4 @@ These are development runs from December 25, 2026. Each row combines two windows
 
 **How we counted.** We used Apple Metal reports for the foreground game process, dropped partial startup and ending reports, and kept complete intervals of the same size and pixel format. Combined FPS is the sum of displayed intervals divided by total seconds. The samples do not measure controller-to-screen delay or combat performance.
 
-[Try DXMT](../README.md#set-up-the-launcher) · [Use the Apple launcher](Setup.md) · [Check moving detail offscreen](../labs/dxmt/Iteration.md#check-moving-detail-offscreen)
+[Try DXMT](../README.md#set-up-and-play) · [Use the Apple launcher](Setup.md) · [Check moving detail offscreen](../labs/dxmt/Iteration.md#check-moving-detail-offscreen)
