@@ -58,34 +58,35 @@ def ours(app):
     """Whether we made the app at this place. Anything else is left alone."""
     try:
         return not app.is_symlink() and plistlib.loads((app / "Contents/Info.plist").read_bytes()).get("CFBundleIdentifier") == OURS
-    except (OSError, ValueError, plistlib.InvalidFileException):
+    except Exception:  # A damaged list can fail in many ways.
         return False
 
 
-def make(home, project, aside):
-    """Make the app, or make it open this project. Returns its path, or None if another app has that name."""
+def make(home, project):
+    """Make the app, or make ours open this project. Returns its path, or None if another app has that name."""
     app = home / "Applications" / APP
-    if os.path.lexists(app):
-        if not ours(app):
-            return None
-        if (app / "Contents/MacOS/play").read_text() == script(project):
-            return app
+    fresh = not os.path.lexists(app)
+    if not fresh and not ours(app):
+        return None
+    image = picture()
+    files = {
+        "Contents/Info.plist": plistlib.dumps(dict(
+            CFBundleIdentifier=OURS, CFBundleName="Play PoE 2", CFBundleExecutable="play", CFBundleIconFile="icon",
+            CFBundlePackageType="APPL", CFBundleShortVersionString="1.0", CFBundleVersion="1", CFBundleGetInfoString=INFO,
+            NSHumanReadableCopyright=INFO, LSMinimumSystemVersion="26.0", LSUIElement=True)),
+        "Contents/Resources/icon.icns": b"icns" + struct.pack(">I", len(image) + 16) + b"ic09" + struct.pack(">I", len(image) + 8) + image,
+        "Contents/MacOS/play": os.fsencode(script(project))}
     app.parent.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".play-", dir=app.parent) as tmp:
         new = Path(tmp) / APP
-        for folder in ("Contents/MacOS", "Contents/Resources"):
-            (new / folder).mkdir(parents=True)
-        (new / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
-            CFBundleIdentifier=OURS, CFBundleName="Play PoE 2", CFBundleExecutable="play", CFBundleIconFile="icon",
-            CFBundlePackageType="APPL", CFBundleShortVersionString="1.0", CFBundleVersion="1", CFBundleGetInfoString=INFO,
-            NSHumanReadableCopyright=INFO, LSMinimumSystemVersion="26.0", LSUIElement=True)))
-        image = picture()
-        (new / "Contents/Resources/icon.icns").write_bytes(
-            b"icns" + struct.pack(">I", len(image) + 16) + b"ic09" + struct.pack(">I", len(image) + 8) + image)
-        play = new / "Contents/MacOS/play"
-        play.write_text(script(project))
-        play.chmod(0o755)
-        if os.path.lexists(app):
-            os.rename(app, tempfile.mkdtemp(prefix="old-app-", dir=aside) + "/" + APP)
-        os.rename(new, app)
+        for name, data in files.items():
+            (new / name).parent.mkdir(parents=True, exist_ok=True)
+            (new / name).write_bytes(data)
+        (new / "Contents/MacOS/play").chmod(0o755)
+        if fresh:
+            os.rename(new, app)
+        else:  # One file after the other, so that there is an app at every moment.
+            for name in files:
+                (app / name).parent.mkdir(parents=True, exist_ok=True)
+                os.replace(new / name, app / name)
     return app

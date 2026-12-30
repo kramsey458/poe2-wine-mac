@@ -41,9 +41,10 @@ GAMES = ("Games/Path of Exile 2*", "Program Files*/Grinding Gear Games/Path of E
 SKIPPED = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public",
            "DXMTInputs", "PoE2Session", "PoE2Recordings"}
 COMPLETE = 100 * 10**9  # Bytes. A complete game has more, and it grows.
+GROWTH = 10**9  # Bytes. A start that adds less than this was not a download any more.
 QUIET = 30  # Seconds without a change after which a game folder counts as completely copied.
 SCREEN = "Please unplug your other screens, open the lid, and choose Default in System Settings, Displays."
-NEED = dict(tools=1, downloads=1, builds=8, install=6)  # GiB that a step can use. Measured: 0.2, 0.4, 4.1 and 1.
+NEED = dict(tools=1, downloads=1, builds=8, game=150, install=6)  # GiB that a step can use. Measured: 0.2, 0.4, 4.1, not yet and 1.
 
 
 def fetch(files, cache):
@@ -302,7 +303,7 @@ class Setup:
                 yield from sorted(drive.glob(pattern))
 
     def find_game(self):
-        """The most recently patched valid game on the volume of the home folder, or None."""
+        """The most recently patched complete game on the volume of the home folder, or None."""
         found, seen, volume = [], set(), self.home.stat().st_dev
         for path in self.places():
             try:
@@ -312,7 +313,7 @@ class Setup:
             except (OSError, ValueError):
                 continue
             seen.add(path)
-            if info.st_dev == volume:
+            if info.st_dev == volume and info.st_size >= COMPLETE:
                 found.append((-info.st_mtime, len(found), path))
         return min(found)[2] if found else None
 
@@ -354,17 +355,22 @@ class Setup:
 
     def new_game(self):
         """What the official installer leaves: the client and an empty archive. The client downloads the rest itself."""
-        target, source = self.inputs / "new-game", self.inputs / "PathOfExile2Installer.exe"
+        target, source, note = self.inputs / "new-game", self.inputs / "PathOfExile2Installer.exe", self.folder / "installer-wanted"
         if self.complete(target, self.check_new, target):
             return target
         if not source.is_file():
+            note.touch()  # Play PoE 2.command then asks for the terms and gets it.
             raise Stop("The installer of the game is not there.\nOpen Play PoE 2 again. It gets the installer first.")
+        self.room("game")
         self.fresh(target)
         try:
             self.installer.unpack(source, target)
-        except (OSError, ValueError, subprocess.SubprocessError) as problem:
-            os.replace(source, source.with_suffix(".refused"))  # So that the next start gets a new one.
+        except ValueError as problem:
+            os.replace(source, source.with_suffix(".refused"))
+            note.touch()
             raise Stop(f"The installer of the game was not accepted. {problem}\nOpen Play PoE 2 again. It gets a new one.") from None
+        except (OSError, subprocess.SubprocessError) as problem:  # A full disk, for example. The installer is fine.
+            raise Stop(f"The installer of the game could not be unpacked: {getattr(problem, 'strerror', None) or problem}\n{AGAIN}") from None
         self.finished(target)
         self.say("  The installer is signed by Grinding Gear Games. The game downloads itself when it opens.")
         return target
@@ -514,20 +520,21 @@ class Setup:
         state, item = self.situation()
         if state != "start":
             raise Stop("The setup finished, but nothing was saved.\n" + AGAIN)
+        (self.folder / "installer-wanted").unlink(missing_ok=True)
         self.keep_launcher()
         self.make_icon()
         self.start(self.repo, item)
 
     def make_icon(self):
         """Once, so that nobody who deletes the app gets it again and again. After a move it opens the new place."""
-        told = self.folder / "icon-made"
+        told, place = self.folder / "icon-made", os.fsencode(self.repo)
         try:
-            if told.exists() and told.read_text() == str(self.repo):
+            if told.exists() and told.read_bytes() == place:
                 return
-            app = self.shortcut.make(self.home, self.repo, self.folder)
-            told.write_text(str(self.repo))
-        except OSError as problem:
-            return self.say(f"  The app Play PoE 2 could not be made: {problem.strerror or problem}")
+            app = self.shortcut.make(self.home, self.repo)
+            told.write_bytes(place)
+        except Exception as problem:  # Whatever it is, it is no reason not to play.
+            return self.say(f"  The app Play PoE 2 could not be made: {getattr(problem, 'strerror', None) or problem}")
         if app:
             self.say("\nThere is an app now: Play PoE 2. Press Command and Space, type Play PoE 2, and press Return.\n"
                      "You also find it in Finder under Go, Home, Applications.")
@@ -551,32 +558,36 @@ class Setup:
         if (profile / "display").read_text() == "76/47\n" and not self.good(self.play.display_ok):
             raise Stop("Your game is set up for the built-in screen alone, at its standard size (1512 × 982).\n"
                        "Unplug other screens and check System Settings, Displays. Then open Play PoE 2 again.")
-        # The archive starts empty, and the client's own patcher fills it. The note stays until a complete game was closed.
+        # The archive starts empty, and the client's own patcher fills it. The note stays until the archive was
+        # large and a whole start added nothing more to it.
         archive, note = profile / "Prefix/drive_c" / self.play.client.GAME / "Content.ggpk", self.folder / "downloading"
-        if archive.exists() and archive.stat().st_size == 0:
+        def size():
+            return archive.stat().st_size if archive.exists() else 0
+        before = size()
+        if archive.exists() and not before:
             note.touch()
         loading = note.exists()
         if loading:
             self.mend(archive.parent)
         if not self.playing:
             return self.say("\nEverything is ready. Open Play PoE 2 to play.")
-        if loading:
+        if loading and before < COMPLETE:
             self.say("\nThe game opens now and downloads itself. Leave this window open, the charger plugged in and the lid open.\n"
                      "If it stops, open Play PoE 2 again. When it is done, sign in inside the game.")
         else:
-            self.say("\nStarting the game. Leave this window open while you play. Sign in only inside the game.")
+            self.say("\nStarting the game. Leave this window open while you play. Sign in only inside the game."
+                     + ("\nIf a part of the download is missing, the game gets it now." if loading else ""))
         name, job = self.begin("play", PYTHON, "-IB", source / "labs/dxmt/desk.py", "start", awake=False)
         if loading:
             self.stay_awake(job)
-        failed = job.wait()
-        if loading and archive.exists() and archive.stat().st_size >= COMPLETE:
-            if not failed:
-                note.unlink()
-        elif loading:
+        failed, after = job.wait(), size()
+        if loading and after < COMPLETE:
             raise Stop("The game closed before its download was done.\nOpen Play PoE 2 again to go on with it.\n"
                        f"Details: {self.logs / 'play.log'} and {profile / 'Logs/Game.log'}")
         if failed:
             raise Stop(f"The game stopped with an error.\nOpen Play PoE 2 to try again.\nDetails: {self.logs / 'play.log'} and {profile / 'Logs/Game.log'}")
+        if loading and after - before < GROWTH:
+            note.unlink()
 
     def go(self, playing=True):
         self.playing = playing

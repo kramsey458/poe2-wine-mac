@@ -60,6 +60,8 @@ class Case(unittest.TestCase):
         self.game = self.make_game("Library/Application Support/PoE Wine/Prefix/drive_c/Games/Path of Exile 2")
         self.grid, self.open, self.panel = True, False, False
         enter(patch.object(oneclick, "QUIET", -1))  # The invented game folders are new.
+        enter(patch.object(oneclick, "COMPLETE", 4))
+        self.disk = enter(patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=500 << 30)))
 
     def make_game(self, name, when=1000):
         path = self.home / name
@@ -241,7 +243,8 @@ class First(Case):
 
     def test_too_little_space(self):
         self.setup()
-        with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=5 << 30)), self.assertRaisesRegex(Stop, "5 GB free.*8 GB"):
+        self.disk.return_value = SimpleNamespace(free=5 << 30)
+        with self.assertRaisesRegex(Stop, "5 GB free.*8 GB"):
             self.s.room("builds")
 
     def test_two_windows(self):
@@ -271,15 +274,27 @@ class Game(Case):
         link = self.home / "Path of Exile 2"
         link.symlink_to(self.make_game("Documents/Path of Exile 2"))
         self.make_game("Games/Path of Exile 2")
-        (self.home / "Games/Path of Exile 2/Content.ggpk").write_bytes(b"")
+        (self.home / "Games/Path of Exile 2/Content.ggpk").write_bytes(b"cut")  # Too small for a complete game.
         self.setup()
         self.assertIsNone(self.s.find_game())
 
     def test_without_a_game_the_official_installer_brings_it(self):
         shutil.rmtree(self.game)
         source = self.home / "DXMTInputs/PathOfExile2Installer.exe"
+        wanted = self.home / ".poe2-dxmt-lab/installer-wanted"
         with self.assertRaisesRegex(Stop, "installer of the game is not there"):
             self.go()
+        self.assertTrue(wanted.exists())
+        source.write_text("good")
+        # A full disk is not the installer's fault.
+        with patch.object(self, "unpack", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaisesRegex(Stop, "could not be unpacked: No space left on device\n"):
+            self.go()
+        self.disk.return_value = SimpleNamespace(free=149 << 30)
+        with self.assertRaisesRegex(Stop, "149 GB free.*150 GB"):
+            self.go()
+        self.disk.return_value = SimpleNamespace(free=500 << 30)
+        self.assertEqual((source.read_text(), wanted.exists()), ("good", True))
         source.write_text("bad")
         with self.assertRaisesRegex(Stop, "(?s)not accepted. Not the original.*gets a new one"):
             self.go()
@@ -291,7 +306,7 @@ class Game(Case):
             self.go()
         self.calls.clear()
         self.go()
-        self.assertEqual((self.calls, len(self.started)), (["unpack", "bundle", "keep"], 1))
+        self.assertEqual((self.calls, len(self.started), wanted.exists()), (["unpack", "bundle", "keep"], 1, False))
         new = self.home / "DXMTInputs/new-game"
         self.assertEqual((self.imported, (new / "Content.ggpk").stat().st_size), (str(new), 0))
         self.assertFalse(list(self.home.glob("DXMTInputs/*-old-*")))
@@ -435,7 +450,7 @@ class Later(Case):
     def starting(self, size=None):
         """The saved profile, with an archive of this size, and a setup that really starts it."""
         s = self.setup()
-        s.playing = True
+        s.playing, oneclick.COMPLETE = True, 100 * 10**9
         item = s.desk.read(s.folder / (A + ".json"))[0]
         game = Path(item["profile"]) / "Prefix/drive_c/Games/Path of Exile 2"
         if size is not None:
@@ -485,18 +500,27 @@ class Later(Case):
                 s.start(oneclick.REPO, item)
             self.assertTrue(note.exists())
         self.assertEqual(len(self.awake), 5)
-        os.truncate(game / "Content.ggpk", oneclick.COMPLETE)
-        self.codes[0] = 1
-        with self.assertRaisesRegex(Stop, "stopped with an error"):
-            s.start(oneclick.REPO, item)
-        self.assertTrue(note.exists())
-        self.codes[0] = 0
-        s.start(oneclick.REPO, item)
-        self.assertFalse(note.exists())
+        os.truncate(game / "Content.ggpk", 5)
+        # It is large enough now, but only a start that adds nothing more shows that nothing is missing.
+        begin, target = s.begin, oneclick.COMPLETE
+        def grow(*args, **options):
+            os.truncate(game / "Content.ggpk", target)
+            return begin(*args, **options)
+        s.begin = grow
+        for code, target in ((0, oneclick.COMPLETE), (0, 156 * 10**9), (1, 156 * 10**9)):
+            self.codes[0] = code
+            with (self.assertRaisesRegex(Stop, "stopped with an error") if code else contextlib.nullcontext()):
+                s.start(oneclick.REPO, item)
+            self.assertTrue(note.exists())
+        self.codes[0], target = 0, target + 10**8
         self.out.truncate(0)
         s.start(oneclick.REPO, item)
-        self.assertNotIn("downloads itself", self.out.getvalue())
-        self.assertEqual(len(self.awake), 7)  # Not for a normal start.
+        self.assertFalse(note.exists())
+        self.assertIn("If a part of the download is missing", self.out.getvalue())
+        self.out.truncate(0)
+        s.start(oneclick.REPO, item)
+        self.assertNotIn("download", self.out.getvalue())
+        self.assertEqual(len(self.awake), 9)  # Not for a normal start.
 
     def test_a_client_that_was_cut_off_while_it_replaced_itself_comes_back(self):
         self.install()
@@ -553,16 +577,35 @@ class Icon(Case):
             self.assertIn("so it was left alone", self.out.getvalue())
             self.app().rmdir() if self.app().is_dir() and not self.app().is_symlink() else self.app().unlink()
 
-    def test_our_own_old_one_moves_aside(self):
+    def test_ours_is_repaired_in_its_place(self):
         s = self.setup()
-        s.folder.mkdir()
-        app = s.shortcut.make(self.home, self.home / "one", s.folder)
-        self.assertEqual((app, s.shortcut.ours(app)), (self.app(), True))
-        self.assertEqual(s.shortcut.make(self.home, self.home / "two words' $x", s.folder), app)
-        self.assertIn("two words", (app / "Contents/MacOS/play").read_text())
-        self.assertEqual(len(list(s.folder.glob("old-app-*/Play PoE 2.app"))), 1)
+        app = s.shortcut.make(self.home, self.home / "one")
+        play = app / "Contents/MacOS/play"
+        for spoil in (lambda: None, play.unlink, lambda: play.write_bytes(b"\xff\xfe"), lambda: play.chmod(0o600), lambda: shutil.rmtree(app / "Contents/Resources")):
+            spoil()
+            self.assertEqual((s.shortcut.ours(app), s.shortcut.make(self.home, self.home / "two words' $x")), (True, app))
+            self.assertIn("two words", play.read_text())
+            self.assertTrue(os.access(play, os.X_OK))
+            self.assertEqual((app / "Contents/Resources/icon.icns").read_bytes()[-7:], b"picture")
         self.assertEqual([p.name for p in app.parent.iterdir()], [app.name])
         self.assertIn("Not made or supported by Grinding Gear Games", (app / "Contents/Info.plist").read_text())
+
+    def test_a_damaged_app_or_note_is_no_reason_not_to_play(self):
+        self.go()
+        info, note = self.app() / "Contents/Info.plist", self.home / ".poe2-dxmt-lab/icon-made"
+        for spoiled in (info.read_bytes()[:90], oneclick.plistlib.dumps(["list"]), b"", b"\xff\xfe"):
+            info.write_bytes(spoiled)
+            note.write_bytes(b"\xff\xfe")
+            self.go()
+            self.assertEqual(info.read_bytes(), spoiled)
+            self.assertIn("so it was left alone", self.out.getvalue())
+        self.assertEqual(len(self.started), 5)
+        with patch.object(oneclick, "load", side_effect=oneclick.load):
+            s = self.setup()
+            note.unlink()
+            s.shortcut.make = lambda *args: {}["anything"]
+            s.make_icon()
+        self.assertIn("could not be made", self.out.getvalue())
 
     def test_no_app_is_no_reason_not_to_play(self):
         (self.home / "Applications").write_text("a file")
@@ -625,8 +668,8 @@ class FirstMinute(unittest.TestCase):
         sysctl="echo 1", uname="echo arm64", sw_vers="echo 27.0", id="echo 501", df="echo a; echo a 1 1 ${FREE:-400000000} 1", sleep='echo >> "$HOME/slept"; [ $(wc -l < "$HOME/slept") -lt 40 ]',
         pgrep="exit 1", caffeinate="exit 0", arch='[ -e "$HOME/rosetta" ]', softwareupdate='touch "$HOME/rosetta"', open='echo "$1" >> "$HOME/opened"',
         ioreg="echo", osascript="echo 1 1512 982 2", python3='case "$*" in *--find-game) cat "$HOME/found" 2>/dev/null;; *) echo "RUN $*";; esac',
-        curl='for a; do last=$a; done; echo "$last" >> "$HOME/urls"; case "$last" in *download) cat "$HOME/page";; *) '
-             'while [ $# -gt 1 ]; do [ "$1" = -o ] && printf "${BYTES:-MZ}" > "$2"; shift; done; echo 12000000.5;; esac')
+        curl='for a; do last=$a; [ "$before" = -o ] && file=$a; before=$a; done; echo "$last" >> "$HOME/urls"; '
+             'case "$last" in *download) cp "$HOME/page" "$file";; *) printf "${BYTES:-MZ}" > "$file"; echo 12000000.5;; esac')
     TOOLS["xcode-select"] = 'case $1 in --install) touch "$HOME/asked";; *) [ -e "$HOME/tools" ] || { [ -e "$HOME/asked" ] && touch "$HOME/tools"; exit 1; };; esac'
 
     @classmethod
@@ -637,6 +680,12 @@ class FirstMinute(unittest.TestCase):
         cls.one = Path(tmp.name).resolve() / "tool"
         cls.one.write_text('#!/bin/sh\n. "${0%/*}/../tools/${0##*/}"\n')
         cls.one.chmod(0o700)
+        path, line = HERE.parents[1] / "Play PoE 2.command", 'export PATH="/usr/bin:/bin:/usr/sbin:/sbin"'
+        text = path.read_text()
+        assert os.access(path, os.X_OK) and text.count(line) == 1
+        cls.start = cls.one.with_name(path.name)
+        cls.start.write_text(text.replace(line, 'export PATH="${HOME:A:h}/bin:/usr/bin:/bin:/usr/sbin:/sbin"'))
+        cls.start.chmod(0o700)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -646,6 +695,7 @@ class FirstMinute(unittest.TestCase):
             folder.mkdir()
         for name, text in self.TOOLS.items():
             self.tool(name, text)
+        self.env = dict(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
         (self.home / "page").write_text("nothing here")
         self.project = self.make(self.home / "project")
         self.inputs, self.lab = self.home / "DXMTInputs", self.home / ".poe2-dxmt-lab"
@@ -656,19 +706,14 @@ class FirstMinute(unittest.TestCase):
             (self.bin / name).symlink_to(self.one)
 
     def make(self, folder, mark=""):
-        path = HERE.parents[1] / "Play PoE 2.command"
-        self.assertTrue(os.access(path, os.X_OK))
-        text, line = path.read_text(), 'export PATH="/usr/bin:/bin:/usr/sbin:/sbin"'
-        self.assertEqual(text.count(line), 1)
         (folder / "labs/dxmt").mkdir(parents=True)
         (folder / "labs/dxmt/oneclick.py").write_text(mark)
-        (folder / path.name).write_text(text.replace(line, f'export PATH="{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin"'))
-        (folder / path.name).chmod(0o700)
+        os.link(self.start, folder / self.start.name)
         return folder
 
     def play(self, keys="a", folder=None, good=True, **env):
         done = subprocess.run(["/bin/zsh", "-f", (folder or self.project) / "Play PoE 2.command", "--no-start"], input=keys, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, timeout=10, env=dict(HOME=str(self.home), **env))
+                              stderr=subprocess.STDOUT, text=True, timeout=10, env=dict(self.env, HOME=str(self.home), **env))
         self.assertEqual(done.returncode == 0, good, done.stdout)
         if good:
             self.assertTrue(done.stdout.endswith("labs/dxmt/oneclick.py --no-start\n"), done.stdout)
@@ -704,24 +749,35 @@ class FirstMinute(unittest.TestCase):
             self.assertFalse((self.home / "urls").exists() or (self.home / "asked").exists() or (self.home / "rosetta").exists() or (self.lab / "terms-accepted").exists())
         self.play("A")
 
+    def typed(self, *answers):
+        """The same in a real terminal. Each answer is typed when its question has appeared."""
+        child, line = pty.fork()
+        if not child:
+            os.execve("/bin/zsh", ["zsh", "-f", str(self.project / "Play PoE 2.command")], dict(self.env, TERM="xterm"))
+        out, seen, answers, end = b"", 0, list(answers), time.monotonic() + 10
+        while time.monotonic() < end and select.select([line], [], [], 10)[0]:
+            new = os.read(line, 4096)
+            if not new:  # It ended.
+                break
+            out += new
+            if answers and answers[0][0] in out[seen:]:
+                seen = len(out)
+                os.write(line, answers.pop(0)[1])
+        else:
+            os.kill(child, signal.SIGKILL)
+        os.close(line)
+        return os.waitpid(child, 0)[1] >> 8, out.decode().replace("\r", "")
+
     def test_one_key_is_enough_in_a_real_terminal(self):
         for key, code in ((b"n", 1), (b"a", 0)):
-            child, line = pty.fork()
-            if not child:
-                os.execve("/bin/zsh", ["zsh", "-f", str(self.project / "Play PoE 2.command")], dict(HOME=str(self.home), TERM="xterm"))
-            out, end = b"", time.monotonic() + 10
-            while time.monotonic() < end and select.select([line], [], [], 10)[0]:
-                new = os.read(line, 4096)
-                if not new:  # It ended.
-                    break
-                out += new
-                if key and out.endswith(b"to stop: "):
-                    os.write(line, key)
-                    key = None
-            else:
-                os.kill(child, signal.SIGKILL)
-            os.close(line)
-            self.assertEqual((os.waitpid(child, 0)[1] >> 8, b"RUN" in out), (code, not code), out)
+            status, out = self.typed((b"to stop: ", key))
+            self.assertEqual((status, "RUN" in out), (code, not code), out)
+
+    def test_keys_that_were_typed_too_early_answer_nothing(self):
+        # Apple's own question reads a line. The Return after the first A must not be its answer.
+        self.tool("softwareupdate", 'printf "Agree? "; read answer; [ "$answer" = A ] && touch "$HOME/rosetta"')
+        status, out = self.typed((b"Hi!", b"\r"), (b"to stop: ", b"A\r"), (b"Agree? ", b"A\r"))
+        self.assertEqual((status, "RUN" in out), (0, True), out)
 
     def test_an_installed_game_needs_no_terms_no_installer_and_less_space(self):
         (self.home / "tools").touch()
@@ -730,12 +786,31 @@ class FirstMinute(unittest.TestCase):
         self.assertNotIn("rules", self.play("", FREE="50000000"))
         self.assertFalse(self.inputs.joinpath("PathOfExile2Installer.exe").exists())
         self.assertIn("about 15 GB", self.play(good=False, FREE="10000000"))
-        # Without Apple's tools there is no Python yet, but the usual folder is seen all the same.
-        for name in ("tools", "asked", "found"):
-            (self.home / name).unlink(missing_ok=True)
-        (self.home / "Path of Exile 2").mkdir()
-        (self.home / "Path of Exile 2/Content.ggpk").write_text("x")
-        self.assertNotIn("rules", self.play("", FREE="50000000"))
+
+    def test_without_apples_tools_only_a_complete_game_counts(self):
+        # There is no Python yet, but the usual places are seen all the same.
+        for place in ("Path of Exile 2", "Path of Exile 2 Windows", "Library/Application Support/PoE Wine/Prefix/drive_c/Games/Path of Exile 2", ".wine/drive_c/Games/Path of Exile 2",
+                      "Library/Application Support/CrossOver/Bottles/My PoE/drive_c/Program Files (x86)/Grinding Gear Games/Path of Exile 2"):
+            game = self.home / place
+            game.mkdir(parents=True)
+            for size, extra, found in ((100 * 10**9, None, True), (100 * 10**9 - 1, None, False), (156 * 10**9, "steam_api64.dll", False), (156 * 10**9, "no client", False)):
+                with self.subTest(place, size=size, extra=extra), (game / "Content.ggpk").open("wb") as archive:
+                    archive.truncate(size)
+                    (game / "PathOfExile.exe").touch()
+                    if extra == "no client":
+                        (game / "PathOfExile.exe").unlink()
+                    elif extra:
+                        (game / extra).touch()
+                    # With too little space for either way, the first message shows which way it was.
+                    self.assertIn("about 15 GB" if found else "about 180 GB", self.play("", good=False, FREE="1"))
+                    (game / "steam_api64.dll").unlink(missing_ok=True)
+            shutil.rmtree(game)
+
+    def test_the_setup_can_ask_for_the_installer_later(self):
+        self.saved()
+        (self.lab / "installer-wanted").touch()
+        self.assertIn("rules", self.play())
+        self.assertTrue((self.inputs / "PathOfExile2Installer.exe").exists())
 
     def test_the_wrong_mac(self):
         for name, text, words in (("sysctl", "echo 0", "Apple chip"), ("sysctl", "exit 1", "Apple chip"), ("uname", "echo x86_64", "Open using Rosetta"),
@@ -745,6 +820,7 @@ class FirstMinute(unittest.TestCase):
             self.tool(name, self.TOOLS[name])
         other = self.home / "two words"
         other.mkdir()
+        (self.home / "bin").symlink_to(self.bin)
         self.home = other
         self.assertIn("special letter", self.play(good=False))
 
@@ -767,6 +843,14 @@ class FirstMinute(unittest.TestCase):
         self.assertEqual((self.inputs / "PathOfExile2Installer.exe").stat().st_size, 1000002)
         self.assertEqual(len((self.home / "urls").read_text().split()), 5)
 
+    def test_no_connection_is_not_a_changed_link(self):
+        for code, words in ((6, "Check your internet connection"), (28, "Check your internet connection"), (22, None)):
+            self.tool("curl", f"exit {code}")
+            self.tool("open", "exit 0" if words else 'mkdir -p "$HOME/Downloads"; printf "MZ%01000000d" 7 > "$HOME/Downloads/PathOfExile2Installer.exe"')
+            out = self.play(good=not words)
+            self.assertIn(words or "one click from you", out)
+            self.assertEqual("one click" in out, not words)
+
     def test_the_right_screen_in_the_wrong_state(self):
         inner = '+-o A\n    {\n "x" = {}\n      "DisplayHeight" = 1964\n      "DisplayWidth" = 3024\n    }\n'
         outer = '+-o B\n    {\n      "external" = Yes\n    }\n'
@@ -776,6 +860,10 @@ class FirstMinute(unittest.TestCase):
         self.tool("osascript", "echo 2 1920 1080 1")
         for text in (outer, inner.replace("3024", "3456"), inner.replace("    }", '      "external" = Yes\n    }')):
             self.tool("ioreg", f"cat <<'X'\n{text}{outer}X")
+            self.assertNotIn("unplug", self.play())
+        self.tool("ioreg", f"cat <<'X'\n{inner}X")
+        for text in ("exit 1", "echo"):  # Nobody can unplug a screen that nobody sees.
+            self.tool("osascript", text)
             self.assertNotIn("unplug", self.play())
 
     def test_the_mac_stays_awake_only_during_the_setup(self):
@@ -802,43 +890,85 @@ class FirstMinute(unittest.TestCase):
                 shutil.rmtree(place)
             self.assertEqual(opened, str(place / "Play PoE 2.command") if place else "https://github.com/kramsey458/poe2-wine-mac")
 
+    def fresh(self, mark=""):
+        """What the pasted line unpacks. It must have left that place whenever the start file ends."""
+        return self.make(self.home / "poe2-wine-mac-main", mark)
+
+    def aside(self):
+        return sorted((folder / "labs/dxmt/oneclick.py").read_text() for folder in self.lab.glob("old-project-*"))
+
     def test_a_fresh_copy_takes_its_place(self):
-        fresh, place = self.home / "poe2-wine-mac-main", self.home / "poe2-wine-mac"
-        self.make(fresh, "one")
-        self.assertIn(f"RUN -IB {place}/labs", self.play(folder=fresh))
-        self.assertFalse(fresh.exists())
-        self.make(fresh, "two")
-        self.play(folder=fresh)
-        self.assertEqual((place / "labs/dxmt/oneclick.py").read_text(), "two")
-        old, = self.lab.glob("old-project-*")
-        self.assertEqual((old / "labs/dxmt/oneclick.py").read_text(), "one")
+        place = self.home / "poe2-wine-mac"
+        out = self.play(folder=self.fresh("one"))
+        self.assertIn(f"RUN -IB {place}/labs", out)
+        self.assertNotIn("update", out)
+        self.assertIn("This is an update", self.play(folder=self.fresh("two")))
+        self.assertEqual(((place / "labs/dxmt/oneclick.py").read_text(), self.aside()), ("two", ["one"]))
+        self.assertFalse((self.home / "poe2-wine-mac-main").exists())
 
     def test_a_fresh_copy_never_replaces_anything_else(self):
-        fresh, place = self.make(self.home / "poe2-wine-mac-main"), self.home / "poe2-wine-mac"
-        for make in (lambda: place.mkdir(), lambda: place.write_text("x"), lambda: place.symlink_to(self.project)):
+        place = self.home / "poe2-wine-mac"
+        for make in (lambda: place.mkdir(), lambda: place.write_text("x"), lambda: place.symlink_to(self.project), lambda: (place / ".git").mkdir(parents=True)):
             make()
             before = os.lstat(place)
-            self.assertIn("already another folder", self.play(folder=fresh, good=False))
-            self.assertEqual((os.lstat(place), fresh.is_dir()), (before, True))
-            place.rmdir() if place.is_dir() and not place.is_symlink() else place.unlink()
+            self.assertIn("already another folder", self.play(folder=self.fresh("new"), good=False))
+            self.assertEqual((os.lstat(place), (self.home / "poe2-wine-mac-main").exists()), (before, False))
+            shutil.rmtree(place) if place.is_dir() and not place.is_symlink() else place.unlink()
         self.make(place, "in use")
         self.tool("pgrep", "exit 0")
-        self.assertIn("open in another window", self.play(folder=fresh, good=False))
-        self.assertEqual((place / "labs/dxmt/oneclick.py").read_text(), "in use")
+        self.assertIn("open in another window", self.play(folder=self.fresh("new"), good=False))
+        self.assertEqual(((place / "labs/dxmt/oneclick.py").read_text(), self.aside()), ("in use", ["new"] * 5))
+        # Somewhere else it is a copy that somebody unpacked. It stays there.
+        (self.home / "Downloads").mkdir()
+        elsewhere = self.make(self.home / "Downloads/poe2-wine-mac-main")
+        self.play(folder=elsewhere, good=False)
+        self.assertTrue(elsewhere.exists())
+
+    def git(self, folder, *args):
+        subprocess.run(["/usr/bin/git", "-C", folder, "-c", "user.name=T", "-c", "user.email=t@example.org", *args], env=self.env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def test_a_git_copy_only_moves_forward_when_it_is_clean(self):
-        fresh, place = self.make(self.home / "poe2-wine-mac-main"), self.make(self.home / "poe2-wine-mac", "git")
-        (place / ".git").mkdir()
+        """With the real Git and two invented repositories in the same temporary folder."""
+        source, place = self.make(self.home / "source", "one"), self.home / "poe2-wine-mac"
+        (source / ".gitignore").write_text("*\n!*.py\n!*.command\n!labs/\n!labs/dxmt/\n!.gitignore\n")
+        def release(mark, *names):
+            (source / "labs/dxmt/oneclick.py").write_text(mark)
+            self.git(source, "add", "-f", ".gitignore", "Play PoE 2.command", "labs", *names)
+            self.git(source, "commit", "-qm", mark)
+        self.git(source, "init", "-qb", "main")
+        release("one")
+        self.git(self.home, "clone", "-q", source, place)
         (self.home / "tools").touch()
-        def git(status="", branch="main", pull="exit 0"):
-            self.tool("git", f'case "$*" in *status*) printf "{status}";; *branch*) echo {branch};; *pull*--ff-only) touch "$HOME/pulled"; {pull};; *) exit 9;; esac')
-        for options in (dict(status=" M x"), dict(branch="other"), dict(pull="exit 1")):
-            git(**options)
-            self.assertIn("left alone", self.play(folder=fresh, good=False))
-            self.assertEqual((self.home / "pulled").exists(), "pull" in options)
-        git()
-        self.assertIn(f"RUN -IB {place}/labs", self.play(folder=fresh))
-        self.assertTrue(fresh.is_dir())
+        script = place / "labs/dxmt/oneclick.py"
+
+        release("two")
+        self.assertIn(f"RUN -IB {place}/labs", self.play(folder=self.fresh()))
+        self.assertEqual((script.read_text(), len(self.aside())), ("two", 1))
+
+        release("three")
+        script.write_text("mine")
+        self.assertIn("left alone", self.play(folder=self.fresh(), good=False))
+        self.assertEqual(script.read_text(), "mine")
+        self.git(place, "checkout", "-q", ".")
+        self.git(place, "checkout", "-qb", "other")
+        self.assertIn("another branch", self.play(folder=self.fresh(), good=False))
+        self.git(place, "checkout", "-q", "main")
+        source.rename(self.home / "away")
+        self.assertIn("Check your internet", self.play(folder=self.fresh(), good=False))
+        (self.home / "away").rename(source)
+        self.assertEqual(script.read_text(), "two")
+
+        # The user has a file that Git does not mention, and the next version brings one with the same name.
+        (place / "notes.txt").write_text("mine")
+        (source / "notes.txt").write_text("theirs")
+        release("four", "notes.txt")
+        self.assertIn("left alone", self.play(folder=self.fresh(), good=False))
+        self.assertEqual((script.read_text(), (place / "notes.txt").read_text()), ("two", "mine"))
+        (place / "notes.txt").unlink()
+        self.play(folder=self.fresh())
+        self.assertEqual(script.read_text(), "four")
+        self.assertFalse((self.home / "poe2-wine-mac-main").exists())
 
 
 if __name__ == "__main__":
